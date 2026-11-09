@@ -11,11 +11,11 @@ const alertBanner = document.querySelector("#security-alert-banner");
 const alertSummary = document.querySelector("#alert-summary");
 const alertDetail = document.querySelector("#alert-detail");
 const dismissAlertBtn = document.querySelector("#dismiss-alert-btn");
-const policyToggleBtn = document.querySelector("#policy-toggle-btn");
-const policyModeText = document.querySelector("#policy-mode-text");
 const showAddWlBtn = document.querySelector("#show-add-whitelist-btn");
 const addWlForm = document.querySelector("#add-whitelist-form");
 const cancelWlBtn = document.querySelector("#cancel-whitelist-btn");
+const simulateDropdownBtn = document.querySelector("#simulate-dropdown-btn");
+const simulationMenu = document.querySelector("#simulation-menu");
 const simulateBadusbBtn = document.querySelector("#simulate-badusb-btn");
 const eventSearchInput = document.querySelector("#event-search");
 
@@ -29,53 +29,40 @@ let activityChart = null;
 let dismissedAlertIds = new Set();
 let searchQuery = "";
 
-// Theme handling
-function updateThemeToggle(isDark) {
-  const label = `Switch to ${isDark ? "light" : "dark"} mode`;
-  themeToggle.setAttribute("aria-label", label);
-  themeToggle.setAttribute("title", label);
-  themeToggle.setAttribute("aria-pressed", String(isDark));
+// Permanent Vision UI Light Theme
+document.documentElement.dataset.theme = "light";
+document.documentElement.setAttribute("data-theme", "light");
+try {
+  localStorage.setItem(themeStorageKey, "light");
+} catch (e) {}
+
+// Expansion tracking for inspection and details rows (prevents auto-closing on refresh)
+const expandedInspectionKeys = new Set();
+
+function isEventsDataEqual(a, b) {
+  if (!a || !b || a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (a[i].id !== b[i].id || a[i].time !== b[i].time || a[i].severity !== b[i].severity) {
+      return false;
+    }
+  }
+  return true;
 }
 
-function setTheme(isDark) {
-  const theme = isDark ? "dark" : "light";
-  document.documentElement.dataset.theme = theme;
-  updateThemeToggle(isDark);
-  if (severityChart && activityChart) {
-    updateChartsTheme(isDark);
-  }
-}
-
-function getInitialTheme() {
-  try {
-    const savedTheme = localStorage.getItem(themeStorageKey);
-    if (savedTheme === "dark" || savedTheme === "light") return savedTheme;
-  } catch (error) {
-    console.warn("Theme load error:", error);
-  }
-  return "dark"; // Default to dark for professional SOC styling
-}
-
-setTheme(getInitialTheme() === "dark");
-
-themeToggle.addEventListener("click", () => {
-  const isDark = document.documentElement.dataset.theme !== "dark";
-  setTheme(isDark);
-  try {
-    localStorage.setItem(themeStorageKey, isDark ? "dark" : "light");
-  } catch (error) {
-    console.warn("Theme save error:", error);
-  }
-});
-
-function showMessage(text, isError = false) {
+function showMessage(text, variant = false) {
   if (!message) return;
   message.textContent = text;
-  message.className = `toast-message ${isError ? "error" : "success"}`;
+  let statusClass = "success";
+  if (variant === true || variant === "error" || variant === "danger" || variant === "blocked") {
+    statusClass = "error";
+  } else if (variant === "warning" || variant === "suspicious") {
+    statusClass = "warning";
+  }
+  message.className = `toast-message ${statusClass}`;
   message.hidden = false;
   setTimeout(() => {
     message.hidden = true;
-  }, 4500);
+  }, 5000);
 }
 
 function formatTime(value) {
@@ -88,7 +75,15 @@ function formatTime(value) {
 // Dismiss alert banner
 if (dismissAlertBtn) {
   dismissAlertBtn.addEventListener("click", () => {
-    alertBanner.hidden = true;
+    if (alertBanner) {
+      alertBanner.hidden = true;
+      alertBanner.style.display = "none";
+    }
+    for (const event of allEventsCache) {
+      if (event.severity === "critical") {
+        dismissedAlertIds.add(event.id);
+      }
+    }
   });
 }
 
@@ -242,7 +237,7 @@ function groupEventsByDevice(events) {
 
     if (sev === "critical" || type === "device.blocked" || type === "device.spoofed_identity" || type === "hid.injection_detected") {
       group.highestSeverity = "critical";
-      group.verdict = "DANGER";
+      group.verdict = "BLOCKED";
       if (type === "device.spoofed_identity") {
         group.risk = "Identity Spoofing Detected — Serial mismatch";
         group.actionTaken = "Hardware Blocked (Port Disabled)";
@@ -253,22 +248,22 @@ function groupEventsByDevice(events) {
         group.risk = "Malware / YARA Threat Found on storage drive";
         group.actionTaken = "Volume Quarantined";
       } else {
-        group.risk = event.details?.reason || "Unauthorized Device — Not on security whitelist";
+        group.risk = event.details?.reason || "Security Threat — Hardware Attack Intercepted";
         group.actionTaken = "Hardware Blocked (Port Disabled)";
       }
-      group.summary = event.details?.summary || `${group.name} (${group.deviceType}) — DANGER: ${group.risk}. Action taken: ${group.actionTaken}`;
+      group.summary = event.details?.summary || `${group.name} (${group.deviceType}) — THREAT BLOCKED: ${group.risk}. Action taken: ${group.actionTaken}`;
     } else if (sev === "warning" && group.highestSeverity !== "critical") {
       group.highestSeverity = "warning";
-      group.verdict = "WARNING";
-      group.risk = event.details?.reason || "Unregistered Device (Audit Mode Active)";
-      group.actionTaken = "Audit Logged";
-      group.summary = event.details?.summary || `${group.name} (${group.deviceType}) — WARNING: ${group.risk}. Action taken: ${group.actionTaken}`;
+      group.verdict = "SUSPICIOUS";
+      group.risk = event.details?.reason || "Unregistered Device — Not recognized on whitelist";
+      group.actionTaken = "User Warned";
+      group.summary = event.details?.summary || `${group.name} (${group.deviceType}) — SUSPICIOUS WARNING: ${group.risk}. Action taken: ${group.actionTaken}`;
     } else if (group.highestSeverity === "info") {
       if (type === "device.allowed") {
         group.verdict = "SAFE";
         group.risk = "None — Approved by Whitelist";
         group.actionTaken = "Allowed & Active";
-        group.summary = event.details?.summary || `${group.name} (${group.deviceType}) — SAFE: Authorized by whitelist rule.`;
+        group.summary = event.details?.summary || `${group.name} (${group.deviceType}) — SAFE: Authorized clean device.`;
       } else if (type === "device.disconnected") {
         group.verdict = "INFO";
         group.risk = "None";
@@ -280,31 +275,84 @@ function groupEventsByDevice(events) {
 
   return Array.from(groups.values()).sort((a, b) => new Date(b.lastTime) - new Date(a.lastTime));
 }
-  simulateBadusbBtn.addEventListener("click", async () => {
-    simulateBadusbBtn.disabled = true;
-    simulateBadusbBtn.querySelector("span").textContent = "Simulating...";
-    try {
-      const res = await fetch("/api/v1/simulate/badusb", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          device_id: "USB\\VID_16C0&PID_05DF\\DIGISPARK_DEMO",
-          device_name: "Digispark BadUSB (Live Simulation)",
-          char_count: 35,
-          delay_ms: 3.0,
-        }),
-      });
-      const data = await res.json();
-      showMessage(data.summary, false);
-      await loadEvents(false);
-    } catch (err) {
-      showMessage(`Simulation failed: ${err.message}`, true);
-    } finally {
-      simulateBadusbBtn.disabled = false;
-      simulateBadusbBtn.querySelector("span").textContent = "Simulate BadUSB";
+
+// Multi-Scenario Simulation Handler
+async function triggerScenarioSimulation(scenarioName, buttonEl = null) {
+  let originalContent = "";
+  if (buttonEl) {
+    buttonEl.disabled = true;
+    originalContent = buttonEl.innerHTML;
+    buttonEl.innerHTML = buttonEl.classList.contains("scenario-pill-btn")
+      ? `<span class="pill-name">Simulating...</span>`
+      : `<span>Simulating...</span>`;
+  }
+  try {
+    const res = await fetch("/api/v1/simulate/scenario", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ scenario: scenarioName }),
+    });
+    if (!res.ok) {
+      const errData = await res.json().catch(() => ({}));
+      throw new Error(errData.detail || `Server returned status ${res.status}`);
+    }
+    const data = await res.json();
+    let variant = "success";
+    if (data.outcome === "blocked") {
+      variant = "error";
+    } else if (data.outcome === "warning") {
+      variant = "warning";
+    }
+    showMessage(data.summary, variant);
+    await loadEvents(false);
+  } catch (err) {
+    showMessage(`Simulation failed: ${err.message}`, true);
+  } finally {
+    if (buttonEl) {
+      buttonEl.disabled = false;
+      buttonEl.innerHTML = originalContent;
+    }
+    if (simulationMenu) {
+      simulationMenu.hidden = true;
+      if (simulateDropdownBtn) {
+        simulateDropdownBtn.setAttribute("aria-expanded", "false");
+      }
+    }
+  }
+}
+
+// Dropdown Toggle
+if (simulateDropdownBtn && simulationMenu) {
+  simulateDropdownBtn.addEventListener("click", (e) => {
+    e.stopPropagation();
+    const isHidden = simulationMenu.hidden;
+    simulationMenu.hidden = !isHidden;
+    simulateDropdownBtn.setAttribute("aria-expanded", String(!isHidden));
+  });
+
+  document.addEventListener("click", (e) => {
+    if (
+      !simulationMenu.hidden &&
+      !simulationMenu.contains(e.target) &&
+      e.target !== simulateDropdownBtn &&
+      !simulateDropdownBtn.contains(e.target)
+    ) {
+      simulationMenu.hidden = true;
+      simulateDropdownBtn.setAttribute("aria-expanded", "false");
     }
   });
 }
+
+// Attach simulation handler to all scenario trigger buttons
+document.querySelectorAll("[data-scenario]").forEach((btn) => {
+  btn.addEventListener("click", (e) => {
+    e.stopPropagation();
+    const scenario = btn.getAttribute("data-scenario");
+    if (scenario) {
+      triggerScenarioSimulation(scenario, btn);
+    }
+  });
+});
 
 // Toggle Whitelist Form
 if (showAddWlBtn && addWlForm) {
@@ -349,52 +397,6 @@ if (addWlForm) {
       showMessage(`Failed to save whitelist entry: ${err.message}`, true);
     }
   });
-}
-
-// Policy Mode Toggle
-if (policyToggleBtn) {
-  policyToggleBtn.addEventListener("click", async () => {
-    const targetMode = currentPolicyMode === "enforce" ? "audit_only" : "enforce";
-    try {
-      const res = await fetch("/api/v1/policy/mode", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ mode: targetMode }),
-      });
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      const data = await res.json();
-      currentPolicyMode = data.mode;
-      updatePolicyUI();
-      showMessage(`Security Policy Mode: ${currentPolicyMode.toUpperCase()}`);
-    } catch (err) {
-      showMessage(`Policy mode update failed: ${err.message}`, true);
-    }
-  });
-}
-
-function updatePolicyUI() {
-  if (!policyModeText || !policyToggleBtn) return;
-  if (currentPolicyMode === "enforce") {
-    policyModeText.textContent = "ENFORCE";
-    policyToggleBtn.className = "policy-toggle-btn badge-enforce";
-    policyToggleBtn.title = "Current: ENFORCE (Active Blocking). Click to switch to AUDIT ONLY.";
-  } else {
-    policyModeText.textContent = "AUDIT ONLY";
-    policyToggleBtn.className = "policy-toggle-btn badge-audit";
-    policyToggleBtn.title = "Current: AUDIT ONLY (Passive Logging). Click to switch to ENFORCE.";
-  }
-}
-
-async function loadPolicyStatus() {
-  try {
-    const res = await fetch("/api/v1/policy/status");
-    if (!res.ok) return;
-    const data = await res.json();
-    currentPolicyMode = data.mode;
-    updatePolicyUI();
-  } catch (err) {
-    console.debug("Policy status fetch failed:", err);
-  }
 }
 
 async function loadWhitelist() {
@@ -482,13 +484,12 @@ function filterAndRenderEvents() {
   displayEventRows(filtered);
 }
 
-// Chart.js High-Contrast SOC Theme
+// Chart.js Vision UI Light Theme
 function renderCharts(events) {
   if (typeof Chart === "undefined") return;
 
-  const isDark = document.documentElement.dataset.theme === "dark";
-  const textColor = isDark ? "#94a3b8" : "#475569";
-  const gridColor = isDark ? "rgba(255, 255, 255, 0.05)" : "rgba(0, 0, 0, 0.05)";
+  const textColor = "#707eae";
+  const gridColor = "rgba(0, 0, 0, 0.05)";
 
   const infoCount = events.filter((e) => e.severity === "info").length;
   const warnCount = events.filter((e) => e.severity === "warning").length;
@@ -504,20 +505,20 @@ function renderCharts(events) {
         labels: ["Info (Safe)", "Warning", "Critical"],
         datasets: [{
           data: [infoCount, warnCount, critCount],
-          backgroundColor: ["#38bdf8", "#fbbf24", "#f87171"],
-          borderColor: isDark ? "#111827" : "#ffffff",
+          backgroundColor: ["#0075FF", "#FFB547", "#E31A1A"],
+          borderColor: "#ffffff",
           borderWidth: 3,
-          hoverOffset: 4,
+          hoverOffset: 6,
         }],
       },
       options: {
         responsive: true,
         maintainAspectRatio: false,
-        cutout: "68%",
+        cutout: "70%",
         plugins: {
           legend: {
             position: "bottom",
-            labels: { color: textColor, boxWidth: 12, padding: 14, font: { family: "var(--font-sans)", size: 11 } },
+            labels: { color: textColor, boxWidth: 12, padding: 14, font: { family: "var(--font-sans)", size: 11, weight: "600" } },
           },
         },
       },
@@ -541,8 +542,9 @@ function renderCharts(events) {
         labels: topTypes.map(([k]) => k.toUpperCase()),
         datasets: [{
           data: topTypes.map(([, v]) => v),
-          backgroundColor: "#38bdf8",
-          borderRadius: 4,
+          backgroundColor: "#0075FF",
+          borderRadius: 8,
+          hoverBackgroundColor: "#00d2ff",
         }],
       },
       options: {
@@ -554,7 +556,7 @@ function renderCharts(events) {
         scales: {
           x: {
             grid: { display: false },
-            ticks: { color: textColor, font: { family: "var(--font-mono)", size: 10 } },
+            ticks: { color: textColor, font: { family: "var(--font-sans)", size: 10, weight: "600" } },
           },
           y: {
             beginAtZero: true,
@@ -567,36 +569,39 @@ function renderCharts(events) {
   }
 }
 
-function updateChartsTheme(isDark) {
-  if (severityChart) {
-    severityChart.data.datasets[0].borderColor = isDark ? "#111827" : "#ffffff";
-    severityChart.options.plugins.legend.labels.color = isDark ? "#94a3b8" : "#475569";
-    severityChart.update();
-  }
-  if (activityChart) {
-    const textColor = isDark ? "#94a3b8" : "#475569";
-    const gridColor = isDark ? "rgba(255, 255, 255, 0.05)" : "rgba(0, 0, 0, 0.05)";
-    activityChart.options.scales.x.ticks.color = textColor;
-    activityChart.options.scales.y.ticks.color = textColor;
-    activityChart.options.scales.y.grid.color = gridColor;
-    activityChart.update();
-  }
-}
-
 function checkLiveAlerts(events) {
   if (!alertBanner) return;
   const criticalEvent = events.find(
     (e) => e.severity === "critical" && !dismissedAlertIds.has(e.id)
   );
+  const warningEvent = !criticalEvent
+    ? events.find((e) => e.severity === "warning" && !dismissedAlertIds.has(e.id))
+    : null;
 
   if (criticalEvent) {
     alertBanner.hidden = false;
-    alertSummary.textContent = `${criticalEvent.event_type.toUpperCase()}: ${criticalEvent.details?.reason || criticalEvent.details?.summary || criticalEvent.details?.threat || "High-risk hardware event intercepted"}`;
-    alertDetail.textContent = `Target: ${criticalEvent.device_id} • Telemetry recorded at ${formatTime(criticalEvent.time)}`;
+    alertBanner.style.display = "flex";
+    alertBanner.classList.remove("alert-warning");
+    alertBanner.classList.add("alert-critical");
+    const summary = criticalEvent.details?.reason || criticalEvent.details?.summary || criticalEvent.details?.threat || "High-risk hardware attack intercepted";
+    alertSummary.textContent = `THREAT BLOCKED: ${summary}`;
+    alertDetail.textContent = `Target: ${criticalEvent.device_id} • Hardware port isolated to protect endpoint.`;
+  } else if (warningEvent) {
+    alertBanner.hidden = false;
+    alertBanner.style.display = "flex";
+    alertBanner.classList.remove("alert-critical");
+    alertBanner.classList.add("alert-warning");
+    const summary = warningEvent.details?.reason || warningEvent.details?.summary || "Suspicious unverified hardware attached";
+    alertSummary.textContent = `SUSPICIOUS DEVICE WARNING: ${summary}`;
+    alertDetail.textContent = `Target: ${warningEvent.device_id} • Device is not on your trusted whitelist. Verify before opening files.`;
+  } else {
+    alertBanner.hidden = true;
+    alertBanner.style.display = "none";
   }
 }
 
 function renderEvents(events) {
+  const hasChanged = !isEventsDataEqual(events, allEventsCache);
   allEventsCache = events;
 
   document.querySelector("#total-events").textContent = events.length;
@@ -619,8 +624,10 @@ function renderEvents(events) {
   }
 
   checkLiveAlerts(events);
-  renderCharts(events);
-  filterAndRenderEvents();
+  if (hasChanged) {
+    renderCharts(events);
+    filterAndRenderEvents();
+  }
 }
 
 function displayEventRows(events) {
@@ -632,6 +639,104 @@ function displayEventRows(events) {
   } else {
     displayRawEvents(events);
   }
+}
+
+function generateInfosecSummary(item) {
+  const isGroup = Array.isArray(item.events);
+  const events = isGroup ? item.events : [item];
+  const verdict = item.verdict || (item.severity === "critical" ? "DANGER" : item.severity === "warning" ? "WARNING" : "SAFE");
+  const deviceType = item.deviceType || item.details?.device_type || "USB Peripheral";
+
+  // Check event types
+  const hasSpoof = events.some((e) => e.event_type === "device.spoofed_identity");
+  const hasBadUsb = events.some((e) => e.event_type === "hid.injection_detected");
+  const scanEvent = events.find((e) => e.event_type === "scan.completed" || e.event_type === "scan.started");
+  const hasMalware = Boolean(scanEvent?.details?.flagged && scanEvent.details.flagged.length > 0);
+  const isBlocked = events.some((e) => e.event_type === "device.blocked");
+  const isAllowed = events.some((e) => e.event_type === "device.allowed");
+  const isViolation = verdict === "WARNING" || events.some((e) => e.event_type === "policy.violation");
+
+  let statusText = "INFOSEC ASSESSMENT";
+  let badgeClass = "badge-safe";
+  let category = "Device Connected";
+  let reason = "The device was inspected on the USB controller bus.";
+  let actionJustification = "Allowed under continuous telemetry monitoring.";
+  let recommendation = "Standard monitoring active. No administrative intervention required.";
+
+  if (hasBadUsb) {
+    statusText = "HIGH-SEVERITY HARDWARE ATTACK";
+    badgeClass = "badge-danger";
+    category = "Keystroke Injection Threat (BadUSB / Rubber Ducky)";
+    reason = `This device identifies as a '${deviceType}', but hardware timing analysis detected rapid automated keystrokes typed with an artificial cadence (< 4ms inter-key delay, 0ms variance). Attackers program rogue microcontrollers to inject pre-compiled terminal commands, scripts, or reverse shells at machine speed.`;
+    actionJustification = "Hardware Blocked: The system immediately detached and disabled the USB port to cut off automated keystroke execution before payloads could execute.";
+    recommendation = "Do not connect this peripheral to other systems. Physically confiscate and inspect the hardware for covert programmable microcontrollers.";
+  } else if (hasMalware) {
+    statusText = "MALICIOUS REMOVABLE MEDIA";
+    badgeClass = "badge-danger";
+    category = "Storage Volume Containing Malware / YARA Signatures";
+    reason = `Storage scanning on this drive intercepted dangerous files matching malicious signatures, autorun scripts, or YARA heuristic threat indicators. Removable drives are a primary vector for ransomware infection, air-gap crossing, and data harvesting.`;
+    actionJustification = "Volume Quarantined: The drive was unmounted and access was restricted to prevent local execution or propagation over the organization's network.";
+    recommendation = "Quarantine the removable drive. Do not open or execute files from it. Submit flagged files to an isolated sandbox or the SOC team for reverse engineering.";
+  } else if (hasSpoof) {
+    statusText = "HARDWARE IDENTITY SPOOFING";
+    badgeClass = "badge-danger";
+    category = "Peripheral Impersonation / Serial Number Mismatch";
+    reason = `The connected device claimed a trusted Vendor ID (VID) and Product ID (PID) matching an authorized organization asset, but broadcasted an unregistered or counterfeit physical serial number. Attackers frequently clone public VID/PID pairs to fool simple device filters.`;
+    actionJustification = "Hardware Blocked: The analyzer enforced strict Zero-Trust serial validation and disabled the port to prevent unauthorized hardware from operating under a false identity.";
+    recommendation = "Investigate the physical origin of this hardware. Check if the device is a cloned counterfeit or an unauthorized substitute.";
+  } else if (isBlocked) {
+    statusText = "HARDWARE THREAT BLOCKED";
+    badgeClass = "badge-danger";
+    category = "Threat Containment & Device Isolation";
+    reason = `This '${deviceType}' was identified as a hardware threat or dangerous peripheral. The analyzer automatically isolated the device to protect endpoint data and bus integrity.`;
+    actionJustification = "Hardware Blocked: The system disabled the USB port, cutting off bus communication immediately.";
+    recommendation = "Do not connect this peripheral to other computers. Submit for security evaluation.";
+  } else if (isViolation) {
+    statusText = "SUSPICIOUS DEVICE WARNING";
+    badgeClass = "badge-warning";
+    category = "Unrecognized Hardware — User Warned";
+    reason = `The connected peripheral is not registered on the trusted device whitelist. Unrecognized devices can carry firmware risks or unapproved hardware functions.`;
+    actionJustification = "User Warned: A high-visibility security alert was generated to notify the user of unverified hardware.";
+    recommendation = "Verify the physical origin of this device. If this is a trusted device, click '+ Authorize New Device' to whitelist it as Safe.";
+  } else if (isAllowed) {
+    statusText = "AUTHORIZED SAFE PERIPHERAL";
+    badgeClass = "badge-safe";
+    category = "Approved Trusted Peripheral";
+    reason = `The peripheral's Vendor ID, Product ID, and Hardware Serial matched an authorized organizational whitelist rule. The device passed zero-trust authentication checks.`;
+    actionJustification = "Allowed & Active: Normal peripheral access granted under continuous behavioral and typing monitoring.";
+    recommendation = "Peripheral is behaving normally. No security action is necessary.";
+  }
+
+  return { statusText, badgeClass, category, reason, actionJustification, recommendation };
+}
+
+function createInfosecCard(item) {
+  const info = generateInfosecSummary(item);
+  const card = document.createElement("div");
+  card.className = `infosec-card ${info.badgeClass}`;
+  card.innerHTML = `
+    <div class="infosec-header">
+      <div class="infosec-title-group">
+        <span class="infosec-badge">${escapeHtml(info.statusText)}</span>
+        <h3 class="infosec-category">${escapeHtml(info.category)}</h3>
+      </div>
+    </div>
+    <div class="infosec-body">
+      <div class="infosec-section">
+        <span class="infosec-label">Why was this device flagged / blocked?</span>
+        <p class="infosec-text">${escapeHtml(info.reason)}</p>
+      </div>
+      <div class="infosec-section">
+        <span class="infosec-label">Information Security Action Taken:</span>
+        <p class="infosec-text">${escapeHtml(info.actionJustification)}</p>
+      </div>
+      <div class="infosec-section">
+        <span class="infosec-label">Cybersecurity Recommendation:</span>
+        <p class="infosec-text">${escapeHtml(info.recommendation)}</p>
+      </div>
+    </div>
+  `;
+  return card;
 }
 
 function displayConsolidatedDevices(groups) {
@@ -693,13 +798,16 @@ function displayConsolidatedDevices(groups) {
     btnGroup.style.display = "inline-flex";
     btnGroup.style.gap = "6px";
 
+    const isExpanded = expandedInspectionKeys.has(group.primaryDeviceId);
+
     const inspectBtn = document.createElement("button");
     inspectBtn.className = "btn btn-sm btn-secondary";
     inspectBtn.type = "button";
     inspectBtn.dataset.detailToggle = "";
-    inspectBtn.setAttribute("aria-expanded", "false");
+    inspectBtn.dataset.detailKey = group.primaryDeviceId;
+    inspectBtn.setAttribute("aria-expanded", String(isExpanded));
     inspectBtn.setAttribute("aria-controls", `device-details-${index}`);
-    inspectBtn.textContent = "Inspect";
+    inspectBtn.textContent = isExpanded ? "Close" : "Inspect";
     btnGroup.appendChild(inspectBtn);
 
     if (group.verdict === "DANGER" || group.verdict === "WARNING") {
@@ -726,12 +834,15 @@ function displayConsolidatedDevices(groups) {
     const detailsRow = document.createElement("tr");
     detailsRow.className = "details-row";
     detailsRow.id = `device-details-${index}`;
-    detailsRow.hidden = true;
+    detailsRow.hidden = !isExpanded;
 
     const detailsTd = document.createElement("td");
     detailsTd.colSpan = 6;
     const panel = document.createElement("div");
     panel.className = "details-panel";
+
+    // InfoSec Assessment Card
+    panel.appendChild(createInfosecCard(group));
 
     // Summary callout
     if (group.summary) {
@@ -813,12 +924,14 @@ function displayRawEvents(events) {
     timeTd.textContent = formatTime(event.time);
 
     // 2. Activity Toggle
+    const isExpanded = expandedInspectionKeys.has(event.id);
     const actTd = document.createElement("td");
     const toggle = document.createElement("button");
     toggle.className = "activity-toggle";
     toggle.type = "button";
     toggle.dataset.detailToggle = "";
-    toggle.setAttribute("aria-expanded", "false");
+    toggle.dataset.detailKey = event.id;
+    toggle.setAttribute("aria-expanded", String(isExpanded));
     toggle.setAttribute("aria-controls", `raw-event-details-${index}`);
     toggle.innerHTML = `<strong>${escapeHtml(event.event_type)}</strong><span class="activity-chevron" aria-hidden="true"></span>`;
     actTd.appendChild(toggle);
@@ -872,12 +985,15 @@ function displayRawEvents(events) {
     const detailsRow = document.createElement("tr");
     detailsRow.className = "details-row";
     detailsRow.id = `raw-event-details-${index}`;
-    detailsRow.hidden = true;
+    detailsRow.hidden = !isExpanded;
 
     const detailsTd = document.createElement("td");
     detailsTd.colSpan = 6;
     const panel = document.createElement("div");
     panel.className = "details-panel";
+
+    // InfoSec Assessment Card
+    panel.appendChild(createInfosecCard(event));
 
     // Regression requirement: preserve filename-based indicators caveat
     if (event.event_type === "scan.completed") {
@@ -923,10 +1039,26 @@ function displayRawEvents(events) {
 eventsBody.addEventListener("click", (event) => {
   const toggle = event.target.closest("[data-detail-toggle]");
   if (!toggle) return;
+  const key = toggle.dataset.detailKey;
   const details = document.getElementById(toggle.getAttribute("aria-controls"));
-  const isExpanded = toggle.getAttribute("aria-expanded") === "true";
-  toggle.setAttribute("aria-expanded", String(!isExpanded));
-  details.hidden = isExpanded;
+  if (!details) return;
+  const currentlyExpanded = toggle.getAttribute("aria-expanded") === "true";
+  const willExpand = !currentlyExpanded;
+
+  toggle.setAttribute("aria-expanded", String(willExpand));
+  details.hidden = !willExpand;
+
+  if (toggle.textContent.trim() === "Inspect" || toggle.textContent.trim() === "Close") {
+    toggle.textContent = willExpand ? "Close" : "Inspect";
+  }
+
+  if (key) {
+    if (willExpand) {
+      expandedInspectionKeys.add(key);
+    } else {
+      expandedInspectionKeys.delete(key);
+    }
+  }
 });
 
 async function loadEvents(showStatus = true) {
@@ -955,8 +1087,23 @@ async function loadEvents(showStatus = true) {
 
 document.querySelector("#refresh-events")?.addEventListener("click", () => loadEvents(true));
 
+const clearEventsBtn = document.querySelector("#clear-events-btn");
+if (clearEventsBtn) {
+  clearEventsBtn.addEventListener("click", async () => {
+    if (!confirm("Are you sure you want to clear all recorded USB events from the database?")) return;
+    try {
+      const response = await fetch("/api/v1/events", { method: "DELETE" });
+      if (!response.ok) throw new Error(`API returned ${response.status}`);
+      const data = await response.json();
+      showMessage(`Cleared ${data.deleted || 0} event${data.deleted === 1 ? "" : "s"} from database.`);
+      await loadEvents(false);
+    } catch (err) {
+      showMessage(`Failed to clear events: ${err.message}`, true);
+    }
+  });
+}
+
 // Initial bootstrap
-loadPolicyStatus();
 loadWhitelist();
 loadEvents(false);
 
