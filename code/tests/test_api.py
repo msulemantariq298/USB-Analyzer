@@ -78,3 +78,34 @@ def test_simulate_scenario_invalid() -> None:
     response = client.post("/api/v1/simulate/scenario", json={"scenario": "invalid_attack"})
     assert response.status_code == 400
 
+
+def test_export_events_csv_endpoint() -> None:
+    client = TestClient(app)
+    response = client.get("/api/v1/reports/events.csv")
+    assert response.status_code == 200
+    assert "text/csv" in response.headers["content-type"]
+    assert "Event ID" in response.text
+    assert "Device ID" in response.text
+
+
+def test_export_events_json_endpoint() -> None:
+    client = TestClient(app)
+    response = client.get("/api/v1/reports/events.json")
+    assert response.status_code == 200
+    assert "application/json" in response.headers["content-type"]
+    assert isinstance(response.json(), list)
+
+
+def test_manual_block_device_endpoint() -> None:
+    client = TestClient(app)
+    response = client.post(
+        "/api/v1/devices/block",
+        json={"device_id": "USB\\VID_9999&PID_8888\\TEST_MANUAL", "reason": "Untrusted accessory"},
+    )
+    assert response.status_code == 200
+    data = response.json()
+    assert data["status"] == "blocked"
+    assert data["device_id"] == "USB\\VID_9999&PID_8888\\TEST_MANUAL"
+    assert "isolated" in data["summary"].lower()
+
+
