@@ -1,11 +1,13 @@
 import csv
 import io
 import json
+import time
+import urllib.parse
 from pathlib import Path
 from typing import Any
 from uuid import UUID
 
-from fastapi import FastAPI, HTTPException, Query, Response
+from fastapi import FastAPI, HTTPException, Query, Response, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
@@ -36,6 +38,39 @@ hid_detector = BadUsbDetector(event_sink=event_store, policy_engine=policy_engin
 app = FastAPI(title=settings.app_name, version="0.1.0")
 
 
+class ConnectionManager:
+    """Manages active WebSocket telemetry streaming clients."""
+
+    def __init__(self) -> None:
+        self.active_connections: list[WebSocket] = []
+
+    async def connect(self, websocket: WebSocket) -> None:
+        await websocket.accept()
+        self.active_connections.append(websocket)
+
+    def disconnect(self, websocket: WebSocket) -> None:
+        if websocket in self.active_connections:
+            self.active_connections.remove(websocket)
+
+    async def broadcast(self, message: dict[str, Any]) -> None:
+        for connection in list(self.active_connections):
+            try:
+                await connection.send_json(message)
+            except Exception:
+                self.disconnect(connection)
+
+
+ws_manager = ConnectionManager()
+
+
+async def broadcast_telemetry(msg_type: str = "telemetry_update", payload: Any = None) -> None:
+    await ws_manager.broadcast({
+        "type": msg_type,
+        "payload": payload,
+        "timestamp": time.time(),
+    })
+
+
 @app.middleware("http")
 async def add_cache_control_headers(request, call_next):
     response = await call_next(request)
@@ -53,14 +88,125 @@ class PolicyModeUpdateRequest(BaseModel):
     mode: PolicyMode
 
 
+class NotificationActionPayload(BaseModel):
+    action: str | None = None
+    device_id: str | None = None
+    triage: bool = False
+
+
+# In-memory queue / broadcast for notification actions consumed by active dashboard tab(s)
+_pending_notification_actions: list[dict[str, Any]] = []
+
+
 @app.get("/", include_in_schema=False)
 def dashboard() -> FileResponse:
     return FileResponse(static_directory / "index.html")
 
 
+@app.get("/open", include_in_schema=False)
+def open_dashboard_redirect(
+    toast_action: str | None = None,
+    inspect_device: str | None = None,
+    device_id: str | None = None,
+    triage: str | None = None,
+) -> Response:
+    """Entrypoint launched by Windows desktop notifications.
+    
+    If the dashboard is already open in a browser tab, signals that tab
+    via SSE/polling and returns a self-closing response to prevent duplicate tabs.
+    If no tab is currently open, redirects to the dashboard root with query parameters.
+    """
+    target_device = device_id or inspect_device
+    is_triage = triage in ("1", "true", "yes")
+
+    if toast_action or target_device or is_triage:
+        _pending_notification_actions.append({
+            "action": toast_action,
+            "device_id": target_device,
+            "triage": is_triage,
+            "timestamp": time.time(),
+        })
+        # Keep queue bounded
+        del _pending_notification_actions[:-20]
+
+    # Check if a client dashboard tab is currently connected (heartbeat within 8s)
+    has_active_client = bool(
+        _active_dashboard_clients
+        and any(time.time() - t < 8.0 for t in _active_dashboard_clients.values())
+    )
+
+    if has_active_client:
+        # Client tab is already open: serve minimal self-closing HTML
+        html_content = """<!doctype html>
+<html>
+<head><title>USB Analyzer</title></head>
+<body>
+<script>
+window.focus();
+try { window.close(); } catch(e) {}
+setTimeout(function() { window.close(); }, 350);
+</script>
+</body>
+</html>"""
+        return Response(content=html_content, media_type="text/html")
+
+    # No dashboard tab currently open: redirect to open dashboard with parameters
+    params = []
+    if toast_action:
+        params.append(f"toast_action={urllib.parse.quote(toast_action)}")
+    if target_device:
+        params.append(f"inspect_device={urllib.parse.quote(target_device)}")
+    if is_triage:
+        params.append("triage=1")
+
+    query_str = f"?{'&'.join(params)}" if params else ""
+    return Response(
+        status_code=307,
+        headers={"Location": f"/{query_str}"},
+    )
+
+
+_active_dashboard_clients: dict[str, float] = {}
+
+
+@app.post(f"{settings.api_prefix}/dashboard/heartbeat")
+def dashboard_heartbeat(client_id: str = Query(...)) -> dict[str, Any]:
+    """Track active dashboard browser tabs to prevent opening duplicate tabs."""
+    now = time.time()
+    _active_dashboard_clients[client_id] = now
+    # Clean stale clients (> 30s)
+    stale = [cid for cid, last in _active_dashboard_clients.items() if now - last > 30.0]
+    for cid in stale:
+        _active_dashboard_clients.pop(cid, None)
+
+    # Return any pending notification actions
+    actions = list(_pending_notification_actions)
+    _pending_notification_actions.clear()
+    return {"status": "ok", "actions": actions}
+
+
 @app.get(f"{settings.api_prefix}/health")
 def health() -> dict[str, str]:
     return {"status": "ok"}
+
+
+@app.websocket(f"{settings.api_prefix}/ws/telemetry")
+async def websocket_telemetry_endpoint(websocket: WebSocket) -> None:
+    await ws_manager.connect(websocket)
+    try:
+        await websocket.send_json({
+            "type": "connected",
+            "message": "USB Analyzer Real-Time Telemetry Stream Connected",
+            "timestamp": time.time(),
+        })
+        while True:
+            data = await websocket.receive_text()
+            if data == "ping":
+                await websocket.send_text("pong")
+    except WebSocketDisconnect:
+        ws_manager.disconnect(websocket)
+    except Exception:
+        ws_manager.disconnect(websocket)
 
 
 @app.get(f"{settings.api_prefix}/events", response_model=list[DeviceEvent])
@@ -75,14 +221,25 @@ def list_events(
     response_model=DeviceEvent,
     status_code=201,
 )
-def create_event(event: DeviceEvent) -> DeviceEvent:
+async def create_event(event: DeviceEvent) -> DeviceEvent:
     added = event_store.add(event)
+    await broadcast_telemetry("event_added", added.model_dump(mode="json"))
     if event.severity == EventSeverity.CRITICAL:
         summary = event.details.get("summary") or event.details.get("reason") or "Critical hardware threat intercepted"
-        send_desktop_notification("USB Analyzer — Threat Neutralized", f"Action taken: Port disabled. {summary}", severity="critical")
+        send_desktop_notification(
+            "USB Analyzer — Threat Neutralized",
+            f"Action taken: Port disabled. {summary}",
+            severity="critical",
+            device_id=event.device_id,
+        )
     elif event.severity == EventSeverity.WARNING:
         summary = event.details.get("summary") or event.details.get("reason") or "Unregistered device connected"
-        send_desktop_notification("USB Analyzer — Suspicious Device Alert", f"Problem: {summary}. Open dashboard to Leave or Block.", severity="warning")
+        send_desktop_notification(
+            "USB Analyzer — Suspicious Device Alert",
+            f"Problem: {summary}",
+            severity="warning",
+            device_id=event.device_id,
+        )
     return added
 
 
@@ -91,8 +248,13 @@ class DeviceBlockRequest(BaseModel):
     reason: str = "Blocked by user decision following suspicious hardware alert"
 
 
+class DeviceAllowRequest(BaseModel):
+    device_id: str
+    reason: str = "User chose to let device run following suspicious hardware alert"
+
+
 @app.post(f"{settings.api_prefix}/devices/block")
-def block_device_manually(req: DeviceBlockRequest) -> dict[str, Any]:
+async def block_device_manually(req: DeviceBlockRequest) -> dict[str, Any]:
     decision, block_event = policy_engine.block_threat(
         device_id=req.device_id,
         reason=req.reason,
@@ -100,10 +262,12 @@ def block_device_manually(req: DeviceBlockRequest) -> dict[str, Any]:
         details={"action": "blocked_by_user"},
     )
     event_store.add(block_event)
+    await broadcast_telemetry("device_blocked", {"device_id": req.device_id, "reason": req.reason})
     send_desktop_notification(
         "USB Analyzer — Device Blocked",
         f"Action taken: Port disabled for {req.device_id}.",
         severity="critical",
+        device_id=req.device_id,
     )
     return {
         "status": "blocked",
@@ -113,9 +277,37 @@ def block_device_manually(req: DeviceBlockRequest) -> dict[str, Any]:
     }
 
 
+@app.post(f"{settings.api_prefix}/devices/allow")
+async def allow_device_manually(req: DeviceAllowRequest) -> dict[str, Any]:
+    policy_engine.unblock_device(req.device_id, reason=req.reason)
+    allow_event = DeviceEvent(
+        device_id=req.device_id,
+        source="user-decision",
+        severity=EventSeverity.INFO,
+        event_type="device.allowed",
+        details={
+            "action": "allowed_by_user",
+            "decision": "let_run",
+            "reason": req.reason,
+            "verdict": "SAFE",
+            "risk": "None (Authorized by User)",
+            "action_taken": "Allowed & Active",
+            "summary": f"Device {req.device_id} was permitted to run by user.",
+        },
+    )
+    event_store.add(allow_event)
+    await broadcast_telemetry("device_allowed", {"device_id": req.device_id, "reason": req.reason})
+    return {
+        "status": "allowed",
+        "device_id": req.device_id,
+        "summary": f"Device {req.device_id} was permitted to run by user.",
+    }
+
+
 @app.delete(f"{settings.api_prefix}/events", status_code=200)
-def clear_all_events() -> dict[str, int]:
+async def clear_all_events() -> dict[str, int]:
     count = event_store.clear()
+    await broadcast_telemetry("events_cleared", {"deleted": count})
     return {"deleted": count}
 
 
@@ -132,17 +324,20 @@ def list_whitelist() -> list[WhitelistEntry]:
     response_model=WhitelistEntry,
     status_code=201,
 )
-def add_whitelist_entry(entry: WhitelistEntry) -> WhitelistEntry:
-    return whitelist_store.add(entry)
+async def add_whitelist_entry(entry: WhitelistEntry) -> WhitelistEntry:
+    added = whitelist_store.add(entry)
+    await broadcast_telemetry("whitelist_updated")
+    return added
 
 
 @app.delete(
     f"{settings.api_prefix}/policy/whitelist/{{entry_id}}",
     status_code=204,
 )
-def delete_whitelist_entry(entry_id: UUID) -> None:
+async def delete_whitelist_entry(entry_id: UUID) -> None:
     if not whitelist_store.remove(entry_id):
         raise HTTPException(status_code=404, detail="Whitelist entry not found")
+    await broadcast_telemetry("whitelist_updated")
 
 
 @app.get(f"{settings.api_prefix}/policy/status")
@@ -236,12 +431,13 @@ class BadUsbSimulationRequest(BaseModel):
 
 
 @app.post(f"{settings.api_prefix}/simulate/badusb")
-def simulate_badusb(req: BadUsbSimulationRequest) -> dict[str, Any]:
+async def simulate_badusb(req: BadUsbSimulationRequest) -> dict[str, Any]:
     hid_detector.register_hid_device(req.device_id, req.device_name)
     alert = hid_detector.simulate_injection(
         char_count=req.char_count,
         delay_per_char_seconds=req.delay_ms / 1000.0,
     )
+    await broadcast_telemetry("badusb_simulated", {"detected": alert is not None})
     return {
         "status": "simulated",
         "detected": alert is not None,
@@ -254,7 +450,7 @@ class ScenarioSimulationRequest(BaseModel):
 
 
 @app.post(f"{settings.api_prefix}/simulate/scenario")
-def simulate_scenario(req: ScenarioSimulationRequest) -> dict[str, Any]:
+async def simulate_scenario(req: ScenarioSimulationRequest) -> dict[str, Any]:
     scenario = req.scenario.strip().lower()
 
     if scenario == "safe_usb":
@@ -314,6 +510,7 @@ def simulate_scenario(req: ScenarioSimulationRequest) -> dict[str, Any]:
                 },
             )
         )
+        await broadcast_telemetry("scenario_simulated", {"scenario": "safe_usb"})
         return {
             "status": "simulated",
             "scenario": "safe_usb",
@@ -340,7 +537,13 @@ def simulate_scenario(req: ScenarioSimulationRequest) -> dict[str, Any]:
         )
         hid_detector.register_hid_device(device_id, "Digispark BadUSB Attacker")
         alert = hid_detector.simulate_injection(char_count=35, delay_per_char_seconds=0.003)
-        send_desktop_notification("USB Analyzer — Threat Neutralized", "BadUSB keystroke injection intercepted. Action taken: Hardware port disabled.", severity="critical")
+        send_desktop_notification(
+            "USB Analyzer — Threat Neutralized",
+            "BadUSB keystroke injection intercepted. Action taken: Hardware port disabled.",
+            severity="critical",
+            device_id=device_id,
+        )
+        await broadcast_telemetry("threat_alert", {"scenario": "badusb", "device_id": device_id})
         return {
             "status": "simulated",
             "scenario": "badusb",
@@ -403,7 +606,13 @@ def simulate_scenario(req: ScenarioSimulationRequest) -> dict[str, Any]:
             details={"action": "quarantine_and_block", "volume": "E:\\"},
         )
         event_store.add(block_ev)
-        send_desktop_notification("USB Analyzer — Threat Neutralized", "Malware trojan dropper intercepted. Action taken: Storage volume quarantined & blocked.", severity="critical")
+        send_desktop_notification(
+            "USB Analyzer — Threat Neutralized",
+            "Malware trojan dropper intercepted. Action taken: Storage volume quarantined & blocked.",
+            severity="critical",
+            device_id=device_id,
+        )
+        await broadcast_telemetry("threat_alert", {"scenario": "malware_drive", "device_id": device_id})
         return {
             "status": "simulated",
             "scenario": "malware_drive",
@@ -412,7 +621,7 @@ def simulate_scenario(req: ScenarioSimulationRequest) -> dict[str, Any]:
         }
 
     elif scenario == "unauthorized_device":
-        # 4. Unknown / Rogue USB Device (Suspicious Warning)
+        # 4. Unknown / Rogue USB Device (Suspicious -> Default Blocked in Containment until user allows)
         device_id = "USB\\VID_9999&PID_8888\\UNAUTHORIZED_SN_999"
         event_store.add(
             DeviceEvent(
@@ -426,6 +635,10 @@ def simulate_scenario(req: ScenarioSimulationRequest) -> dict[str, Any]:
                     "product_id": "8888",
                     "serial_number": "UNAUTHORIZED_SN_999",
                     "device_type": "Unrecognized USB Peripheral",
+                    "verdict": "WARNING",
+                    "risk": "Unrecognized Peripheral (Contained)",
+                    "action_taken": "Contained (Blocked until Allowed)",
+                    "summary": "Unrecognized USB peripheral connected. Held in zero-trust containment until user authorization.",
                 },
             )
         )
@@ -436,19 +649,28 @@ def simulate_scenario(req: ScenarioSimulationRequest) -> dict[str, Any]:
                 severity=EventSeverity.WARNING,
                 event_type="device.suspicious",
                 details={
-                    "action": "warn_user",
-                    "reason": "Suspicious hardware connected: Device ID is not on the trusted whitelist.",
+                    "action": "containment_block",
+                    "verdict": "WARNING",
+                    "risk": "Unrecognized Peripheral (Contained)",
+                    "action_taken": "Contained (Blocked until Allowed)",
+                    "reason": "Suspicious unregistered hardware detected. Held in zero-trust containment (blocked) until explicitly authorized by operator.",
                     "violation": "unregistered_hardware_detected",
-                    "summary": "Suspicious USB peripheral connected (unregistered hardware). User notified with warning.",
+                    "summary": "Suspicious USB peripheral held in zero-trust containment (blocked) until user explicitly authorizes it to run.",
                 },
             )
         )
-        send_desktop_notification("USB Analyzer — Suspicious Device Alert", "Problem: Unregistered USB hardware connected. Choose whether to Trust or Block.", severity="warning")
+        send_desktop_notification(
+            "USB Analyzer — Suspicious Device Contained",
+            "Unrecognized hardware held in zero-trust containment (blocked). Review in dashboard to authorize.",
+            severity="warning",
+            device_id=device_id,
+        )
+        await broadcast_telemetry("device_contained", {"scenario": "unauthorized_device", "device_id": device_id})
         return {
             "status": "simulated",
             "scenario": "unauthorized_device",
             "outcome": "warning",
-            "summary": "Suspicious device detected: Unregistered USB hardware flagged. User notified with a warning to verify the peripheral.",
+            "summary": "Suspicious device detected: Unregistered USB hardware placed in zero-trust containment (blocked) until user authorizes.",
         }
 
     elif scenario == "spoofed_identity":
@@ -507,11 +729,17 @@ def simulate_scenario(req: ScenarioSimulationRequest) -> dict[str, Any]:
                 threat_type="spoofed_identity",
             )
             event_store.add(block_ev)
-            send_desktop_notification("USB Analyzer — Threat Neutralized", "Hardware identity spoofing detected. Action taken: Hardware port isolated.", severity="critical")
+            send_desktop_notification(
+                "USB Analyzer — Threat Neutralized",
+                "Hardware identity spoofing detected. Action taken: Hardware port isolated.",
+                severity="critical",
+                device_id=device_id,
+            )
             summary = f"Identity Spoofing detected! Cloned VID 1050:PID 0407 with unauthorized serial '{cloned_serial}'. Hardware completely blocked."
         else:
             summary = "Spoof check did not trigger."
 
+        await broadcast_telemetry("threat_alert", {"scenario": "spoofed_identity", "device_id": device_id})
         return {
             "status": "simulated",
             "scenario": "spoofed_identity",

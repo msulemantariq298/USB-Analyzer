@@ -39,10 +39,23 @@ class WindowsWmiProvider(DeviceProvider):
         self._connection = wmi.WMI()
 
     def list_devices(self) -> dict[str, UsbDevice]:
+        try:
+            import pythoncom
+            pythoncom.CoInitialize()
+        except Exception:
+            pass
+
         devices: dict[str, UsbDevice] = {}
-        entities = self._connection.query(
-            "SELECT * FROM Win32_PnPEntity WHERE Present = TRUE"
-        )
+        try:
+            entities = self._connection.query(
+                "SELECT * FROM Win32_PnPEntity WHERE Present = TRUE"
+            )
+        except Exception:
+            import wmi
+            self._connection = wmi.WMI()
+            entities = self._connection.query(
+                "SELECT * FROM Win32_PnPEntity WHERE Present = TRUE"
+            )
 
         # Collect child HID and interface metadata for role and brand identification
         hid_info_by_vid_pid: dict[tuple[str, str], dict[str, set[str]]] = {}
@@ -288,6 +301,7 @@ def main() -> None:
                         storage_scan_scheduler=scan_service,
                         policy_engine=policy_engine,
                         hid_detector=hid_detector,
+                        populate_initial=True,
                     )
             finally:
                 hid_detector.stop_listener()
