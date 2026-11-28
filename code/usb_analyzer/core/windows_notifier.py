@@ -9,18 +9,14 @@ ToastNotificationManager:
 
 from __future__ import annotations
 
-import base64
 import html
 import logging
 import os
-import platform
-import subprocess
-import threading
 import urllib.parse
+from typing import Any
 
 logger = logging.getLogger(__name__)
 
-POWERSHELL_APP_ID = r"{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\WindowsPowerShell\v1.0\powershell.exe"
 DEFAULT_DASHBOARD_URL = "http://127.0.0.1:8000/"
 
 
@@ -125,86 +121,13 @@ def build_toast_xml(
     )
 
 
-def _run_powershell_toast(
-    title: str,
-    message: str,
-    severity: str = "info",
-    device_id: str | None = None,
-    interactive: bool | None = None,
-    dashboard_url: str = DEFAULT_DASHBOARD_URL,
-) -> None:
-    if platform.system() != "Windows" or os.environ.get("PYTEST_CURRENT_TEST"):
-        return
-
-    xml_str = build_toast_xml(
-        title=title,
-        message=message,
-        severity=severity,
-        device_id=device_id,
-        interactive=interactive,
-        dashboard_url=dashboard_url,
-    )
-    urls = build_notification_urls(
-        device_id=device_id,
-        severity=severity,
-        dashboard_url=dashboard_url,
-    )
-
-    ps_script = "\n".join([
-        "[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] | Out-Null",
-        "[Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom.XmlDocument, ContentType = WindowsRuntime] | Out-Null",
-        f"$AppId = '{POWERSHELL_APP_ID}'",
-        f"$xmlText = @'\n{xml_str}\n'@",
-        "$xml = New-Object Windows.Data.Xml.Dom.XmlDocument",
-        "$xml.LoadXml($xmlText)",
-        "$toast = New-Object Windows.UI.Notifications.ToastNotification $xml",
-        "[Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier($AppId).Show($toast)",
-    ])
-    encoded_cmd = base64.b64encode(ps_script.encode("utf-16-le")).decode("ascii")
-
-    creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) if os.name == "nt" else 0
-    try:
-        res = subprocess.run(
-            ["powershell", "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded_cmd],
-            capture_output=True,
-            text=True,
-            timeout=10.0,
-            check=False,
-            creationflags=creationflags,
-        )
-        if res.returncode != 0:
-            logger.debug("WinRT toast returned %s (%s); falling back to NotifyIcon.", res.returncode, res.stderr.strip())
-            _fallback_balloon_notification(title, message, severity, urls["inspect"])
-    except Exception as exc:
-        logger.debug("Windows toast notification failed: %s", exc)
+_notification_handlers: list[Any] = []
 
 
-def _fallback_balloon_notification(title: str, message: str, severity: str, open_url: str) -> None:
-    """Fallback balloon tip with click-to-open if WinRT Toast fails."""
-    icon_type = "Error" if severity.lower() == "critical" else ("Warning" if severity.lower() == "warning" else "Info")
-    ps_script = "\n".join([
-        "Add-Type -AssemblyName System.Windows.Forms",
-        "$notify = New-Object System.Windows.Forms.NotifyIcon",
-        "$notify.Icon = [System.Drawing.SystemIcons]::Shield",
-        "$notify.Visible = $true",
-        f"$targetUrl = '{open_url.replace(chr(39), chr(39)*2)}'",
-        "$notify.add_BalloonTipClicked({ Start-Process $targetUrl })",
-        f"$notify.ShowBalloonTip(8000, '{title.replace(chr(39), chr(39)*2)}', '{message.replace(chr(39), chr(39)*2)}', [System.Windows.Forms.ToolTipIcon]::{icon_type})",
-        "for ($i = 0; $i -lt 80; $i++) { [System.Windows.Forms.Application]::DoEvents(); Start-Sleep -Milliseconds 100 }",
-        "$notify.Dispose()",
-    ])
-    encoded_cmd = base64.b64encode(ps_script.encode("utf-16-le")).decode("ascii")
-    creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) if os.name == "nt" else 0
-    try:
-        subprocess.run(
-            ["powershell", "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded_cmd],
-            capture_output=True,
-            timeout=12.0,
-            check=False,
-            creationflags=creationflags,
-        )
-    except Exception as exc:
-        logger.debug("Fallback Windows balloon notification failed: %s", exc)
+def register_notification_handler(handler: Any) -> None:
+    """Register an in-app callback to receive notification payloads."""
+    if handler not in _notification_handlers:
+        _notification_handlers.append(handler)
 
 
 def send_desktop_notification(
@@ -215,11 +138,19 @@ def send_desktop_notification(
     interactive: bool | None = None,
     dashboard_url: str = DEFAULT_DASHBOARD_URL,
 ) -> None:
-    """Send a non-blocking, clickable Windows desktop notification."""
+    """Dispatch an in-app styled notification without spawning Windows PowerShell toasts."""
     if os.environ.get("USB_ANALYZER_DISABLE_NOTIFICATIONS") == "1":
         return
-    threading.Thread(
-        target=_run_powershell_toast,
-        args=(title, message, severity, device_id, interactive, dashboard_url),
-        daemon=True,
-    ).start()
+
+    payload = {
+        "title": title,
+        "message": message,
+        "severity": (severity or "info").lower(),
+        "device_id": device_id,
+        "interactive": interactive,
+    }
+    for handler in list(_notification_handlers):
+        try:
+            handler(payload)
+        except Exception as exc:
+            logger.debug("In-app notification handler failed: %s", exc)
