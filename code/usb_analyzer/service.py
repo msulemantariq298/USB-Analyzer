@@ -15,8 +15,7 @@ import urllib.error
 import urllib.request
 import webbrowser
 from pathlib import Path
-
-from usb_analyzer.core.windows_notifier import send_desktop_notification
+from typing import Any
 
 PID_FILE = Path(__file__).resolve().parents[2] / "data" / "service_pids.json"
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -72,12 +71,8 @@ def start_service() -> None:
         print("[!] USB Analyzer is ALREADY active and running in the background.")
         print(f"    - Web Dashboard: {DASHBOARD_URL}")
         print(f"    - Stored PIDs:   {stored}")
-        send_desktop_notification(
-            "USB Analyzer Active",
-            "Background protection is already running.",
-            severity="info",
-        )
-        time.sleep(2)
+        webbrowser.open(DASHBOARD_URL)
+        time.sleep(1)
         return
 
     # Prepare env
@@ -166,19 +161,15 @@ def start_service() -> None:
     PID_FILE.parent.mkdir(parents=True, exist_ok=True)
     PID_FILE.write_text(json.dumps(pids, indent=2), encoding="utf-8")
 
-    # Send native Windows notification
-    send_desktop_notification(
-        "USB Analyzer Active",
-        "Real-time endpoint defense is running silently in the background.",
-        severity="info",
-    )
+    # Open web dashboard in default browser
+    webbrowser.open(DASHBOARD_URL)
 
     print("\n" + "=" * 72)
     print("  [SUCCESS] USB Analyzer is running in the background.")
-    print("  - To view dashboard: Run `open_dashboard.bat`")
+    print(f"  - Dashboard URL:     {DASHBOARD_URL}")
     print("  - To stop service:   Run `stop_usb_analyzer.bat`")
     print("=" * 72)
-    time.sleep(2)
+    time.sleep(1)
 
 
 def stop_service() -> None:
@@ -231,13 +222,6 @@ def stop_service() -> None:
             PID_FILE.unlink()
         except Exception:
             pass
-
-    send_desktop_notification(
-        "USB Analyzer Stopped",
-        "Endpoint defense has been paused.",
-        severity="warning",
-        interactive=False,
-    )
 
     print("\n" + "=" * 72)
     print("  [STOPPED] USB Analyzer background service has been shut down.")
