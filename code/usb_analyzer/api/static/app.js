@@ -94,40 +94,118 @@
       .replace(/'/g, '&#039;');
   }
 
-  function showToast(message, type = 'info', duration = 3600) {
+  function showToast(messageOrOpts, type = 'info', duration = 3800) {
     const container = document.getElementById('toast-container');
     if (!container) return;
 
+    const opts = typeof messageOrOpts === 'object' && messageOrOpts !== null
+      ? messageOrOpts
+      : { message: String(messageOrOpts), type, duration };
+
+    const rawType = (opts.type || opts.severity || 'info').toLowerCase();
+    const normType = rawType === 'critical' ? 'danger' : rawType;
+    const ttl = opts.duration ?? (normType === 'warning' || normType === 'danger' ? 7500 : 4000);
+
+    // Cap visible stack to 4 notifications
+    while (container.children.length >= 4) {
+      container.firstElementChild.remove();
+    }
+
     const toast = document.createElement('div');
-    toast.className = `toast toast-${type}`;
+    toast.className = `toast toast-${normType}`;
 
     let iconName = 'info';
-    let iconColor = 'var(--primary-blue)';
-    if (type === 'safe') {
-      iconName = 'check-circle-2';
-      iconColor = 'var(--safe)';
-    } else if (type === 'danger') {
+    let defaultTitle = 'System Notice';
+    if (normType === 'safe') {
+      iconName = 'shield-check';
+      defaultTitle = 'Verified Safe';
+    } else if (normType === 'danger') {
       iconName = 'shield-alert';
-      iconColor = 'var(--danger)';
-    } else if (type === 'warning') {
+      defaultTitle = 'Threat Intercepted';
+    } else if (normType === 'warning') {
       iconName = 'alert-triangle';
-      iconColor = 'var(--warning)';
+      defaultTitle = 'Containment Alert';
+    }
+
+    const titleText = opts.title || defaultTitle;
+    const msgText = opts.message || '';
+    const deviceId = opts.deviceId || opts.device_id || null;
+
+    let actionsHtml = '';
+    if (deviceId) {
+      const showTriage = normType === 'warning';
+      actionsHtml = `
+        <div class="toast-actions">
+          <button type="button" class="btn-secondary btn-sm toast-act-inspect" style="height:26px;padding:0 9px;font-size:11px;">Inspect</button>
+          ${showTriage ? `
+            <button type="button" class="btn-primary btn-sm toast-act-allow" style="height:26px;padding:0 9px;font-size:11px;">Allow</button>
+            <button type="button" class="btn-accent btn-sm toast-act-block" style="height:26px;padding:0 9px;font-size:11px;">Block</button>
+          ` : ''}
+        </div>
+      `;
     }
 
     toast.innerHTML = `
-      <i data-lucide="${iconName}" style="width: 16px; height: 16px; color: ${iconColor}; flex-shrink: 0;"></i>
-      <span style="flex: 1; line-height: 1.4;">${escapeHtml(message)}</span>
+      <span class="toast-icon-badge" aria-hidden="true">
+        <i data-lucide="${iconName}" style="width: 15px; height: 15px;"></i>
+      </span>
+      <div class="toast-body">
+        <div class="toast-title-row">
+          <span class="toast-title">${escapeHtml(titleText)}</span>
+          <button type="button" class="toast-close-btn" aria-label="Dismiss notification">
+            <i data-lucide="x" style="width: 13px; height: 13px;"></i>
+          </button>
+        </div>
+        ${msgText ? `<div class="toast-message">${escapeHtml(msgText)}</div>` : ''}
+        ${actionsHtml}
+      </div>
+      <div class="toast-progress" aria-hidden="true"></div>
     `;
+
+    const dismiss = () => {
+      if (!toast.isConnected) return;
+      toast.style.opacity = '0';
+      toast.style.transform = 'translateY(8px) scale(0.98)';
+      toast.style.transition = 'all 180ms ease-out';
+      setTimeout(() => toast.remove(), 190);
+    };
+
+    toast.querySelector('.toast-close-btn')?.addEventListener('click', dismiss);
+
+    if (deviceId) {
+      toast.querySelector('.toast-act-inspect')?.addEventListener('click', () => {
+        openDeviceInspection(deviceId);
+        dismiss();
+      });
+      toast.querySelector('.toast-act-allow')?.addEventListener('click', async () => {
+        await allowDevice(deviceId);
+        dismiss();
+      });
+      toast.querySelector('.toast-act-block')?.addEventListener('click', async () => {
+        await blockDevice(deviceId);
+        dismiss();
+      });
+    }
 
     container.appendChild(toast);
     refreshIcons();
 
-    setTimeout(() => {
-      toast.style.opacity = '0';
-      toast.style.transform = 'translateY(6px)';
-      toast.style.transition = 'all 0.18s ease-out';
-      setTimeout(() => toast.remove(), 200);
-    }, duration);
+    const progressEl = toast.querySelector('.toast-progress');
+    if (progressEl) {
+      progressEl.style.transition = `transform ${ttl}ms linear`;
+      requestAnimationFrame(() => {
+        progressEl.style.transform = 'scaleX(0)';
+      });
+    }
+
+    let timerId = setTimeout(dismiss, ttl);
+    toast.addEventListener('mouseenter', () => {
+      clearTimeout(timerId);
+      if (progressEl) progressEl.style.transition = 'none';
+    });
+    toast.addEventListener('mouseleave', () => {
+      timerId = setTimeout(dismiss, 2200);
+    });
   }
 
   // --- Segmented Tab Gliders & View Cross-Fades ---
@@ -266,38 +344,18 @@
     });
   }
 
-  // --- Theme Controller ---
-  function applyTheme(theme) {
-    state.theme = theme === 'dark' ? 'dark' : 'light';
-    document.documentElement.setAttribute('data-theme', state.theme);
-    try {
-      localStorage.setItem(THEME_STORAGE_KEY, state.theme);
-    } catch {
-      // Ignored
-    }
-
-    const themeIcon = document.getElementById('theme-toggle-icon');
-    if (themeIcon) {
-      themeIcon.setAttribute('data-lucide', state.theme === 'dark' ? 'sun' : 'moon');
-      refreshIcons();
-    }
-
-    updateChartTheme();
-  }
-
   // --- Chart.js Controllers (Zero Gradients, Montserrat Typography) ---
   let activityChart = null;
   let threatChart = null;
 
   function chartColorsForTheme() {
-    const isDark = state.theme === 'dark';
     return {
-      tickColor: isDark ? '#94A3B8' : '#64748B',
-      gridColor: isDark ? 'rgba(148, 163, 184, 0.14)' : 'rgba(15, 23, 42, 0.07)',
-      lineColor: isDark ? '#3B82F6' : '#1D4ED8',
-      fillColor: isDark ? 'rgba(59, 130, 246, 0.14)' : 'rgba(29, 78, 216, 0.09)',
-      tooltipBg: isDark ? '#070C17' : '#0F172A',
-      emptySlice: isDark ? '#1E293B' : '#E2E8F0',
+      tickColor: '#65726B',
+      gridColor: 'rgba(29, 66, 46, 0.08)',
+      lineColor: '#1D422E',
+      fillColor: 'rgba(29, 66, 46, 0.10)',
+      tooltipBg: '#16231C',
+      emptySlice: 'rgba(252, 251, 248, 0.25)',
     };
   }
 
@@ -412,13 +470,19 @@
           datasets: [{
             data: [1],
             backgroundColor: [palette.emptySlice],
-            borderWidth: 0,
+            borderColor: '#122B1D',
+            borderWidth: 2,
+            borderRadius: 4,
             hoverOffset: 2,
           }]
         },
         options: {
           responsive: true,
           maintainAspectRatio: false,
+          animation: {
+            duration: 650,
+            easing: 'easeOutQuart',
+          },
           plugins: {
             legend: { display: false },
             tooltip: {
@@ -449,9 +513,42 @@
     }
   }
 
+  let lastPostureKey = null;
+  let lastPosturePct = 100;
+  let postureTweenFrame = null;
+
+  function animateScoreValue(el, fromVal, toVal, durationMs = 600) {
+    if (!el) return;
+    if (postureTweenFrame) {
+      cancelAnimationFrame(postureTweenFrame);
+      postureTweenFrame = null;
+    }
+    if (fromVal === toVal) {
+      el.textContent = `${toVal}%`;
+      return;
+    }
+    const start = performance.now();
+    function step(now) {
+      const elapsed = now - start;
+      const t = Math.min(1, elapsed / durationMs);
+      const eased = 1 - Math.pow(1 - t, 4); // easeOutQuart
+      const current = Math.round(fromVal + (toVal - fromVal) * eased);
+      el.textContent = `${current}%`;
+      if (t < 1) {
+        postureTweenFrame = requestAnimationFrame(step);
+      } else {
+        postureTweenFrame = null;
+      }
+    }
+    postureTweenFrame = requestAnimationFrame(step);
+  }
+
   function updateHealthDonut(safeDevices, warningDevices, blockedDevices) {
     const palette = chartColorsForTheme();
     const total = safeDevices + warningDevices + blockedDevices;
+    const postureKey = `${safeDevices}:${warningDevices}:${blockedDevices}`;
+    const changed = postureKey !== lastPostureKey;
+    lastPostureKey = postureKey;
 
     if (threatChart) {
       if (total === 0) {
@@ -461,14 +558,23 @@
       } else {
         threatChart.data.labels = ['Safe', 'Warnings', 'Blocked'];
         threatChart.data.datasets[0].data = [safeDevices, warningDevices, blockedDevices];
-        threatChart.data.datasets[0].backgroundColor = ['#059669', '#D97706', '#DC2626'];
+        threatChart.data.datasets[0].backgroundColor = ['#8AD4AC', '#F59E0B', '#F0422A'];
       }
-      threatChart.update('none');
+      if (changed) {
+        threatChart.update();
+      }
     }
 
     const pct = total > 0 ? Math.round((safeDevices / total) * 100) : 100;
     const scoreEl = document.getElementById('overview-health-score');
-    if (scoreEl) scoreEl.textContent = `${pct}%`;
+    if (scoreEl) {
+      if (changed) {
+        animateScoreValue(scoreEl, lastPosturePct, pct, 600);
+      } else {
+        scoreEl.textContent = `${pct}%`;
+      }
+    }
+    lastPosturePct = pct;
 
     const safeEl = document.getElementById('legend-safe-count');
     const monEl = document.getElementById('legend-monitored-count');
@@ -483,7 +589,7 @@
       healthBadge.classList.remove('is-warning', 'is-danger');
       if (blockedDevices > 0) {
         healthBadge.classList.add('is-danger');
-        healthText.textContent = 'Threats Blocked';
+        healthText.textContent = 'Threats Contained';
       } else if (warningDevices > 0) {
         healthBadge.classList.add('is-warning');
         healthText.textContent = 'Needs Review';
@@ -1429,7 +1535,7 @@
     if (state.whitelist.length === 0) {
       tbody.innerHTML = `
         <tr class="table-empty-row">
-          <td colspan="6" style="padding: 24px; text-align: center; color: var(--text-muted);">
+          <td colspan="3" style="padding: 24px; text-align: center; color: var(--text-muted);">
             No whitelisted devices registered yet. Click "Add Device" to authorize one.
           </td>
         </tr>
@@ -1439,11 +1545,13 @@
 
     tbody.innerHTML = state.whitelist.map(entry => `
       <tr>
-        <td style="font-weight: 600; color: var(--text-main);">${escapeHtml(entry.name)}</td>
-        <td class="mono-cell" style="font-size: 12px;">${escapeHtml(formatHex(entry.vendor_id))}</td>
-        <td class="mono-cell" style="font-size: 12px;">${escapeHtml(formatHex(entry.product_id))}</td>
-        <td class="mono-cell" style="font-size: 12px;">${escapeHtml(entry.serial_number || 'ANY')}</td>
-        <td style="font-size: 12px; color: var(--text-muted);">${escapeHtml(entry.notes || 'Authorized device')}</td>
+        <td>
+          <div style="font-weight: 600; color: var(--text-main); line-height: 1.35;">${escapeHtml(entry.name)}</div>
+          <div class="mono-cell" style="font-size: 11.5px; color: var(--text-muted); margin-top: 3px;">
+            VID: ${escapeHtml(formatHex(entry.vendor_id))} &nbsp;|&nbsp; PID: ${escapeHtml(formatHex(entry.product_id))} &nbsp;|&nbsp; SN: ${escapeHtml(entry.serial_number || 'ANY')}
+          </div>
+        </td>
+        <td style="font-size: 12.5px; color: var(--text-body); line-height: 1.4;">${escapeHtml(entry.notes || 'Authorized device')}</td>
         <td style="text-align: right;">
           <button type="button" class="btn-secondary btn-danger-ghost btn-sm btn-delete-whitelist" data-entry-id="${escapeHtml(String(entry.id))}" data-entry-name="${escapeHtml(entry.name)}">Revoke</button>
         </td>
@@ -2095,7 +2203,17 @@
         ws.onmessage = (event) => {
           try {
             const data = JSON.parse(event.data);
-            if (data.type === 'threat_alert' || data.type === 'device_blocked') {
+            if (data.type === 'notification' && data.payload) {
+              const p = data.payload;
+              showToast({
+                title: p.title,
+                message: p.message,
+                severity: p.severity,
+                deviceId: p.device_id,
+              });
+              if (p.severity === 'critical') soundEngine.playThreatAlert();
+              else if (p.severity === 'safe') soundEngine.playSuccessChime();
+            } else if (data.type === 'threat_alert' || data.type === 'device_blocked') {
               soundEngine.playThreatAlert();
             } else if (data.type === 'device_allowed') {
               soundEngine.playSuccessChime();
@@ -2490,16 +2608,7 @@
       });
     }
 
-    // 11. Theme & Sound Toggles
-    const themeToggleBtn = document.getElementById('theme-toggle');
-    if (themeToggleBtn) {
-      themeToggleBtn.addEventListener('click', () => {
-        const nextTheme = state.theme === 'light' ? 'dark' : 'light';
-        applyTheme(nextTheme);
-        showToast(`Switched to ${nextTheme} theme.`, 'info');
-      });
-    }
-
+    // 11. Sound Toggle
     const soundToggleBtn = document.getElementById('sound-toggle');
     if (soundToggleBtn) {
       soundToggleBtn.addEventListener('click', () => {
@@ -2566,13 +2675,7 @@
 
   // --- Initialize Application ---
   async function init() {
-    let savedTheme = 'light';
-    try {
-      savedTheme = localStorage.getItem(THEME_STORAGE_KEY) || 'light';
-    } catch {
-      savedTheme = 'light';
-    }
-    applyTheme(savedTheme);
+    document.documentElement.setAttribute('data-theme', 'light');
     initSidebarDrawer();
     initCharts();
     setupEventListeners();

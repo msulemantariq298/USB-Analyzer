@@ -20,13 +20,14 @@ def test_dashboard_is_served() -> None:
     assert "status-pulse-dot" not in response.text
     assert "monitor-pulse-dot" not in response.text
     assert "linearGradient" not in response.text
-    assert 'id="theme-toggle"' in response.text
+    assert 'id="theme-toggle"' not in response.text
     assert 'id="active-scans"' in response.text
     assert 'id="flagged-files"' in response.text
     assert 'id="wl-mode-connected-btn"' in response.text
     assert 'id="wl-mode-manual-btn"' in response.text
     assert 'id="wl-device-picker"' in response.text
-    assert "kpi-strip" in response.text
+    assert "bento-kpi-grid" in response.text
+    assert "bento-health-hero" in response.text
     assert "custom-menu-panel" in response.text
     assert "<select" not in response.text
     assert 'id="audit-filter-menu-wrap"' in response.text
@@ -46,7 +47,9 @@ def test_dashboard_is_served() -> None:
     assert "radial-gradient" not in css.text
     assert "action-dot-" not in css.text
     assert "border-left: 3px solid var(--danger);" not in css.text
-    assert "--sidebar-bg: #FFFFFF" in css.text
+    assert "--sidebar-bg: #F6F2EA" in css.text
+    assert "--loden-900: #1D422E" in css.text
+    assert "--pachino-red: #F0422A" in css.text
     assert "::-webkit-scrollbar" in css.text
     assert ".custom-menu-panel" in css.text
     assert ".custom-checkbox-box" in css.text
