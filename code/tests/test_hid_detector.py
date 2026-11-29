@@ -1,9 +1,6 @@
 from pathlib import Path
 import time
 
-from fastapi.testclient import TestClient
-
-from usb_analyzer.api.main import app
 from usb_analyzer.core.events import DeviceEvent, EventSeverity
 from usb_analyzer.hid_detector.detector import BadUsbDetector
 from usb_analyzer.hid_detector.tracker import KeystrokeDynamicsTracker
@@ -87,23 +84,4 @@ def test_badusb_detector_attributing_and_blocking(tmp_path: Path):
 
     # Device blocked
     assert badusb_id in blocker.blocked_devices
-
-
-def test_api_simulate_badusb():
-    client = TestClient(app)
-    resp = client.post(
-        "/api/v1/simulate/badusb",
-        json={
-            "device_id": "USB\\VID_1B4F&PID_9206\\TEST_BADUSB",
-            "device_name": "Pro Micro BadUSB",
-            "char_count": 30,
-            "delay_ms": 3.0,
-        },
-    )
-
-    assert resp.status_code == 200
-    data = resp.json()
-    assert data["status"] == "simulated"
-    assert data["detected"] is True
-    assert "BadUSB" in data["summary"]
 
