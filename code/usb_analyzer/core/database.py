@@ -15,12 +15,14 @@ class EventStore:
         self._initialize()
 
     def _connect(self) -> sqlite3.Connection:
-        connection = sqlite3.connect(self.database_path)
+        connection = sqlite3.connect(self.database_path, timeout=10.0)
         connection.row_factory = sqlite3.Row
         return connection
 
     def _initialize(self) -> None:
         with self._connect() as connection:
+            connection.execute("PRAGMA journal_mode=WAL")
+            connection.execute("PRAGMA synchronous=NORMAL")
             connection.execute(
                 """
                 CREATE TABLE IF NOT EXISTS events (
@@ -36,6 +38,9 @@ class EventStore:
             )
             connection.execute(
                 "CREATE INDEX IF NOT EXISTS idx_events_time ON events(time DESC)"
+            )
+            connection.execute(
+                "CREATE INDEX IF NOT EXISTS idx_events_device_id ON events(device_id)"
             )
 
     def add(self, event: DeviceEvent) -> DeviceEvent:
