@@ -1,6 +1,7 @@
 import re
+from collections.abc import Iterable
 from dataclasses import dataclass, field
-from typing import Any, Iterable
+from typing import Any
 
 from usb_analyzer.policy.models import WhitelistEntry
 
@@ -43,6 +44,9 @@ class DeviceFingerprint:
     friendly_name: str | None = None
     interfaces: tuple[str, ...] = ()
     is_composite: bool = False
+    serial_is_synthesized: bool = False
+    confidence: float = 1.0
+    provenance: dict[str, str] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -55,30 +59,74 @@ class DeviceFingerprint:
             "friendly_name": self.friendly_name,
             "interfaces": list(self.interfaces),
             "is_composite": self.is_composite,
+            "serial_is_synthesized": self.serial_is_synthesized,
+            "confidence": self.confidence,
+            "provenance": dict(self.provenance),
         }
 
 
-def extract_serial_number(device_id: str) -> str | None:
-    """Extract serial number from USB / USBSTOR device instance ID.
-    
-    Windows instance IDs:
-      USB\\VID_0951&PID_1666\\0014D12345678 -> 0014D12345678
-      USBSTOR\\DISK&VEN_...\\0014D12345678&0 -> 0014D12345678
-      USB\\VID_046D&PID_C52B\\6&1234567&0 (location-synthesized ID, no true serial)
+def is_synthesized_serial(value: str | None) -> bool:
+    """Return True when a serial string is a Windows location-synthesized PnP instance ID."""
+    if not value:
+        return False
+    cleaned = value.strip()
+    if not cleaned:
+        return False
+    if cleaned.lower().startswith(("port:", "bus:", "synthesized:")):
+        return True
+    # Windows location-synthesized instance IDs take the form e.g. '6&1234567&0' or '6&1234567&0&1'
+    return len(cleaned.split("&")) >= 3
+
+
+def analyze_serial_number(
+    device_id: str,
+    explicit_serial: str | None = None,
+) -> tuple[str | None, bool, str]:
+    """Extract serial number, synthesized flag, and provenance source from a device ID.
+
+    Handles:
+      USB\\VID_0951&PID_1666\\0014D12345678 -> ('0014D12345678', False, 'pnp_instance_serial')
+      USBSTOR\\DISK&VEN_...\\0014D12345678&0 -> ('0014D12345678', False, 'usbstor_lun_serial')
+      USB\\VID_046D&PID_C52B\\6&1234567&0 -> ('6&1234567&0', True, 'windows_location_synthesized')
+      USB/1-1/VID_0951&PID_1666/SN0951 -> ('SN0951', False, 'linux_sysfs_serial')
     """
-    parts = device_id.strip().split("\\")
+    cleaned_id = device_id.strip()
+    if cleaned_id.upper().startswith("USB/"):
+        linux_parts = cleaned_id.split("/")
+        if len(linux_parts) >= 4 and linux_parts[3].strip():
+            raw = linux_parts[3].strip()
+            return raw, is_synthesized_serial(raw), "linux_sysfs_serial"
+        if explicit_serial and explicit_serial.strip():
+            raw = explicit_serial.strip()
+            return raw, is_synthesized_serial(raw), "explicit_serial"
+        return None, False, "none"
+
+    parts = cleaned_id.split("\\")
     if len(parts) >= 3:
         raw_serial = parts[2].strip()
-        # If it has trailing volume index like &0
+        if not raw_serial:
+            return None, False, "none"
         if "&" in raw_serial:
-            sub = raw_serial.split("&")[0]
-            # If the original raw serial contained only one & followed by a number (e.g. SN&0)
-            if len(raw_serial.split("&")) == 2 and raw_serial.split("&")[1].isdigit():
-                return sub
-            # Otherwise if it has multiple & like 6&1234567&0, it is a synthesized ID
-            return raw_serial
-        return raw_serial
-    return None
+            amp_parts = raw_serial.split("&")
+            # USBSTOR LUN suffix like SERIAL&0
+            if len(amp_parts) == 2 and amp_parts[1].isdigit():
+                return amp_parts[0], False, "usbstor_lun_serial"
+            if len(amp_parts) >= 3:
+                return raw_serial, True, "windows_location_synthesized"
+            return raw_serial, False, "pnp_instance_serial"
+        return raw_serial, False, "pnp_instance_serial"
+
+    if explicit_serial and explicit_serial.strip():
+        raw = explicit_serial.strip()
+        return raw, is_synthesized_serial(raw), "explicit_serial"
+
+    return None, False, "none"
+
+
+def extract_serial_number(device_id: str) -> str | None:
+    """Extract serial number from USB / USBSTOR / Linux sysfs device instance ID."""
+    serial, _, _ = analyze_serial_number(device_id)
+    return serial
 
 
 def infer_device_category(
@@ -155,25 +203,25 @@ def infer_friendly_name(
         "unnamed device",
     }
 
-    # 1. Look for a brand/model name in sub-names or name
     candidates = [name, *sub_names]
-    # Filter out generic names
     meaningful = [
-        c.strip() for c in candidates
+        c.strip()
+        for c in candidates
         if c and c.strip().lower() not in generic_names and not c.strip().lower().startswith("hid-compliant")
     ]
 
-    # Prioritize specific model names (e.g. "HP True Vision FHD Camera", "Kingston DataTraveler")
     for cand in meaningful:
         if not cand.lower().startswith("hid keyboard") and not cand.lower().startswith("hid-compliant"):
             return cand
 
-    # 2. Check manufacturer + category
     mfg = (manufacturer or "").strip()
-    if mfg and not mfg.startswith("(") and mfg.lower() not in ("generic", "microsoft", "standard", "standard usb host controller"):
+    if (
+        mfg
+        and not mfg.startswith("(")
+        and mfg.lower() not in ("generic", "microsoft", "standard", "standard usb host controller")
+    ):
         return f"{mfg} {device_category}"
 
-    # 3. If there's a specific peripheral type
     if meaningful:
         return meaningful[0]
 
@@ -194,29 +242,38 @@ def extract_fingerprint(
     manufacturer: str | None = None,
     sub_names: Iterable[str] = (),
     sub_classes: Iterable[str] = (),
+    explicit_serial: str | None = None,
 ) -> DeviceFingerprint:
-    """Extract complete USB fingerprint including VID, PID, serial, class, and interfaces."""
+    """Extract complete USB fingerprint including VID, PID, serial, class, provenance, and confidence."""
     identifiers: dict[str, str] = {}
     interfaces: list[str] = []
     is_composite = False
+    vid_pid_source = "missing"
 
-    search_pool = [device_id, *hardware_ids]
-    for value in search_pool:
+    for idx, value in enumerate([device_id, *hardware_ids]):
         for match in _USB_ID_PATTERN.finditer(value):
-            identifiers.setdefault(match.group(1).lower(), match.group(2).upper())
+            key = match.group(1).lower()
+            if key not in identifiers:
+                identifiers[key] = match.group(2).upper()
+                if vid_pid_source == "missing":
+                    vid_pid_source = "device_id" if idx == 0 else "hardware_ids"
         rev_match = _REV_PATTERN.search(value)
         if rev_match:
             identifiers.setdefault("rev", rev_match.group(1).upper())
         for mi_match in _MI_PATTERN.finditer(value):
-            if mi_match.group(1) not in interfaces:
+            if f"Interface_{mi_match.group(1)}" not in interfaces:
                 interfaces.append(f"Interface_{mi_match.group(1)}")
                 is_composite = True
 
-    serial = extract_serial_number(device_id)
+    serial, serial_is_synthesized, serial_source = analyze_serial_number(
+        device_id,
+        explicit_serial=explicit_serial,
+    )
 
-    # Class classification
     normalized_class = None
+    category_source = "fallback"
     if pnp_class:
+        category_source = "pnp_class"
         if pnp_class.upper() in ("DISKDRIVE", "STORAGE"):
             normalized_class = "Mass Storage"
         elif pnp_class.upper() in ("KEYBOARD", "MOUSE", "HIDCLASS"):
@@ -226,12 +283,15 @@ def extract_fingerprint(
         else:
             normalized_class = pnp_class
     elif service:
+        category_source = "service"
         if "USBSTOR" in service.upper() or "DISK" in service.upper():
             normalized_class = "Mass Storage"
         elif "KBD" in service.upper() or "HID" in service.upper():
             normalized_class = "Human Interface Device (HID)"
         else:
             normalized_class = service
+    elif name or hardware_ids:
+        category_source = "heuristic"
 
     category = infer_device_category(
         device_id=device_id,
@@ -250,6 +310,27 @@ def extract_fingerprint(
         sub_names=sub_names,
     )
 
+    provenance: dict[str, str] = {
+        "vid_pid_source": vid_pid_source,
+        "serial_source": serial_source,
+        "category_source": category_source,
+    }
+    if device_id.strip().upper().startswith("USB/"):
+        linux_parts = device_id.strip().split("/")
+        if len(linux_parts) >= 2 and linux_parts[1].strip():
+            provenance["port_location"] = linux_parts[1].strip()
+
+    confidence = 1.0
+    if not identifiers.get("vid") or not identifiers.get("pid"):
+        confidence -= 0.35
+    if serial_is_synthesized:
+        confidence -= 0.25
+    elif not serial:
+        confidence -= 0.20
+    if category == "Unrecognized USB Peripheral":
+        confidence -= 0.15
+    confidence = round(max(0.1, min(1.0, confidence)), 2)
+
     return DeviceFingerprint(
         vendor_id=identifiers.get("vid"),
         product_id=identifiers.get("pid"),
@@ -260,6 +341,9 @@ def extract_fingerprint(
         friendly_name=friendly,
         interfaces=tuple(sorted(interfaces)),
         is_composite=is_composite,
+        serial_is_synthesized=serial_is_synthesized,
+        confidence=confidence,
+        provenance=provenance,
     )
 
 
@@ -267,39 +351,46 @@ def detect_spoofed_identity(
     fingerprint: DeviceFingerprint,
     trusted_entries: Iterable[WhitelistEntry],
 ) -> tuple[bool, str | None, dict[str, Any]]:
-    """Detect if a connected device has a trusted VID/PID but a mismatched serial number.
-    
-    This implements Attack Scenario 5 from the proposal:
-    'Trusted VID/PID, different serial -> Mismatch alert'.
+    """Detect if a connected device has a trusted VID/PID but a mismatched factory serial number.
+
+    Port-synthesized Windows PnP instance IDs (e.g. '6&1234567&0') are NOT hardware
+    serial numbers and therefore must never be flagged as identity spoofing.
     """
     if not fingerprint.vendor_id or not fingerprint.product_id:
         return False, None, {}
 
+    if (
+        not fingerprint.serial_number
+        or fingerprint.serial_is_synthesized
+        or is_synthesized_serial(fingerprint.serial_number)
+    ):
+        return False, None, {}
+
+    observed_serial = fingerprint.serial_number.strip()
     for entry in trusted_entries:
-        # Check if entry has same VID and PID and a registered legitimate serial
         if (
             entry.vendor_id
             and entry.product_id
             and entry.serial_number
+            and not is_synthesized_serial(entry.serial_number)
             and entry.vendor_id.strip().upper() == fingerprint.vendor_id.upper()
             and entry.product_id.strip().upper() == fingerprint.product_id.upper()
+            and observed_serial.casefold() != entry.serial_number.strip().casefold()
         ):
-            # Same VID/PID! Now check serial number
-            if fingerprint.serial_number and fingerprint.serial_number.strip().casefold() != entry.serial_number.strip().casefold():
-                reason = (
-                    f"Identity spoofing detected: device claims trusted VID {fingerprint.vendor_id}:"
-                    f"PID {fingerprint.product_id} ({entry.name}), but presents unauthorized serial "
-                    f"'{fingerprint.serial_number}' instead of registered serial '{entry.serial_number}'."
-                )
-                details = {
-                    "trusted_entry_id": str(entry.id),
-                    "trusted_name": entry.name,
-                    "claimed_vid": fingerprint.vendor_id,
-                    "claimed_pid": fingerprint.product_id,
-                    "expected_serial": entry.serial_number,
-                    "observed_serial": fingerprint.serial_number,
-                }
-                return True, reason, details
+            reason = (
+                f"Identity spoofing detected: device claims trusted VID {fingerprint.vendor_id}:"
+                f"PID {fingerprint.product_id} ({entry.name}), but presents unauthorized serial "
+                f"'{fingerprint.serial_number}' instead of registered serial '{entry.serial_number}'."
+            )
+            details = {
+                "trusted_entry_id": str(entry.id),
+                "trusted_name": entry.name,
+                "claimed_vid": fingerprint.vendor_id,
+                "claimed_pid": fingerprint.product_id,
+                "expected_serial": entry.serial_number,
+                "observed_serial": fingerprint.serial_number,
+            }
+            return True, reason, details
 
     return False, None, {}
 
@@ -342,5 +433,3 @@ def is_known_attacker_hardware(fingerprint: DeviceFingerprint) -> tuple[bool, st
 def is_standard_peripheral(category: str) -> bool:
     """Return True if the category represents a standard, legitimate everyday peripheral."""
     return category in STANDARD_PERIPHERAL_CATEGORIES
-
-
