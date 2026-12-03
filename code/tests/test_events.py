@@ -1,4 +1,4 @@
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 from usb_analyzer.core.events import DeviceEvent, EventSeverity
 
@@ -10,13 +10,13 @@ def test_device_event_uses_utc_timestamp() -> None:
         event_type="device.connected",
     )
 
-    assert event.time.tzinfo == timezone.utc
+    assert event.time.tzinfo == UTC
     assert event.severity is EventSeverity.INFO
 
 
 def test_device_event_preserves_structured_details() -> None:
     event = DeviceEvent(
-        time=datetime(2026, 10, 11, tzinfo=timezone.utc),
+        time=datetime(2026, 10, 11, tzinfo=UTC),
         device_id="usb:1234:5678:serial",
         source="storage-scanner",
         severity=EventSeverity.WARNING,
