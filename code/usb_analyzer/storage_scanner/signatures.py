@@ -1,20 +1,31 @@
-"""Malware signatures, `.yar` YARA rule parser/evaluator, and known hash matching.
+"""Malware signatures, VirusTotal YARA-X compilation/scanning, and known hash matching.
 
-Loads real `.yar` YARA signature files bundled in ``rules/``, supports custom
-``YaraRule`` definitions and SHA-256 malware digest lookups, and bridges to
-``yara-python`` automatically when available.
+Compiles real ``.yar`` YARA signature files bundled in ``rules/`` alongside
+built-in filename masquerading rules using VirusTotal ``yara_x`` (zero
+``eval()``), caches compiled rule sets across scans, and provides bounded
+ZIP archive inspection resistant to ZIP bombs and ZipSlip traversal.
 """
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
 import hashlib
-from pathlib import Path
+import io
 import re
-from typing import Any
+import threading
 import zipfile
+import zlib
+from dataclasses import dataclass, field
+from pathlib import Path, PurePosixPath, PureWindowsPath
+from typing import IO, Any
 
-from usb_analyzer.storage_scanner.analyzer import FLAG_KEYWORD_INDICATOR
+import yara_x
+
+from usb_analyzer.storage_scanner.analyzer import (
+    FLAG_ARCHIVE_LIMIT,
+    FLAG_KEYWORD_INDICATOR,
+    FLAG_ZIP_BOMB,
+    FLAG_ZIP_SLIP,
+)
 
 EICAR_SHA256 = "275a021bbfb6489e54d471899f7db9d1663fc695ec2fe2a2c4538aabf651fd0f"
 EICAR_MD5 = "44d88612fea8a8f36de82e1278abb02f"
@@ -28,49 +39,47 @@ KNOWN_MALWARE_HASHES: dict[str, str] = {
 
 DEFAULT_RULES_DIR = Path(__file__).resolve().parent / "rules"
 _KEYWORD_HINT_RE = re.compile(rb"(?i)\b(trojan|ransomware|eicar|keylogger|backdoor|dropper)\b", re.IGNORECASE)
-_DOUBLE_EXT_RE = re.compile(
-    rb"(?i)\.(pdf|docx?|xlsx?|pptx?|txt|jpg|png)\.(exe|scr|bat|cmd|vbs|ps1|hta|pif)$",
-    re.IGNORECASE,
-)
-_RTLO_RE = re.compile(rb"\xe2\x80\xae")
 
+_BUILTIN_YARA_SOURCE = r"""
+rule Double_Extension_Masquerade
+{
+    meta:
+        description = "File using double extension trick to disguise executable payload"
+        severity = "critical"
+        tactic = "T1036.007 - Double File Extension"
+    condition:
+        filename matches /\.(pdf|docx?|xlsx?|pptx?|txt|jpg|png)\.(exe|scr|bat|cmd|vbs|ps1|hta|pif)$/i
+}
 
-@dataclass(frozen=True)
-class YaraStringSpec:
-    """Single compiled string pattern inside a YARA rule."""
+rule RTLO_Character_Spoof
+{
+    meta:
+        description = "Right-to-Left Override (U+202E) unicode spoofing detected in filename"
+        severity = "critical"
+        tactic = "T1036.002 - Right-to-Left Override"
+    condition:
+        filename matches /\x{202e}/
+}
 
-    identifier: str
-    literal: bytes | None = None
-    regex: re.Pattern[bytes] | None = None
-    ascii_enabled: bool = True
-    wide_enabled: bool = False
-    nocase: bool = False
-
-    def matches(self, content: bytes) -> bool:
-        if self.regex is not None:
-            return bool(self.regex.search(content))
-        if self.literal is None:
-            return False
-
-        candidates: list[bytes] = []
-        if self.ascii_enabled:
-            candidates.append(self.literal)
-        if self.wide_enabled:
-            try:
-                wide_bytes = self.literal.decode("latin-1").encode("utf-16-le")
-                candidates.append(wide_bytes)
-            except UnicodeError:
-                pass
-
-        if self.nocase:
-            lowered_content = content.lower()
-            return any(cand.lower() in lowered_content for cand in candidates)
-        return any(cand in content for cand in candidates)
+rule Disguised_PE_Executable
+{
+    meta:
+        description = "Windows PE (MZ) executable disguised under a non-executable extension"
+        severity = "critical"
+        tactic = "T1036.008 - Masquerading (Masquerade File Type)"
+    condition:
+        filesize >= 64 and
+        uint16(0) == 0x5A4D and
+        (uint16(2) == 0 or uint32(0x3C) < filesize - 4 and uint32(uint32(0x3C)) == 0x00004550) and
+        filename matches /\.[A-Za-z0-9]+$/ and
+        not (filename matches /\.(exe|dll|sys|scr|com|efi|drv|ocx)$/i)
+}
+"""
 
 
 @dataclass
 class YaraRule:
-    """YARA-compatible signature rule definition."""
+    """YARA-compatible signature rule definition and metadata descriptor."""
 
     name: str
     description: str
@@ -79,226 +88,42 @@ class YaraRule:
     source: str = "builtin"
     patterns: list[bytes] = field(default_factory=list)
     regexes: list[re.Pattern[bytes]] = field(default_factory=list)
-    condition: str = "any"  # "any", "all", or parsed YARA expression
-    string_specs: dict[str, YaraStringSpec] = field(default_factory=dict)
+    condition: str = "any"  # "any" or "all"
 
     def match(self, content: bytes, filename: str = "") -> bool:
-        if self.string_specs:
-            matched_vars = {
-                ident: spec.matches(content)
-                for ident, spec in self.string_specs.items()
-            }
-            if filename:
-                fn_bytes = filename.encode("utf-8", errors="ignore")
-                for ident, spec in self.string_specs.items():
-                    if not matched_vars[ident] and spec.matches(fn_bytes):
-                        matched_vars[ident] = True
-            return _evaluate_yara_condition(self.condition, matched_vars)
-
-        matches = 0
+        """Evaluate custom programmatic patterns/regexes without dynamic eval()."""
         total_checks = len(self.patterns) + len(self.regexes)
         if total_checks == 0:
             return False
 
+        matched = 0
+        fn_bytes = filename.encode("utf-8", errors="ignore") if filename else b""
+
         for pattern in self.patterns:
-            if pattern in content:
-                matches += 1
+            if pattern in content or (fn_bytes and pattern in fn_bytes):
+                matched += 1
                 if self.condition == "any":
                     return True
 
         for regex in self.regexes:
-            if regex.search(content):
-                matches += 1
+            if regex.search(content) or (fn_bytes and regex.search(fn_bytes)):
+                matched += 1
                 if self.condition == "any":
                     return True
 
-        if filename:
-            fn_bytes = filename.encode("utf-8", errors="ignore")
-            for regex in self.regexes:
-                if regex.search(fn_bytes):
-                    matches += 1
-                    if self.condition == "any":
-                        return True
-
-        return matches == total_checks if self.condition == "all" else False
+        return matched == total_checks if self.condition == "all" else False
 
 
-def _evaluate_yara_condition(condition: str, matched_vars: dict[str, bool]) -> bool:
-    cond = condition.strip()
-    lowered = cond.lower()
-    if lowered == "any of them" or lowered == "any":
-        return any(matched_vars.values())
-    if lowered == "all of them" or lowered == "all":
-        return bool(matched_vars) and all(matched_vars.values())
-
-    # Evaluate safe boolean expressions referencing $ident tokens, parentheses, `and`, `or`, `not`
-    tokens = re.findall(r"\$[A-Za-z_][A-Za-z0-9_]*|\(|\)|\band\b|\bor\b|\bnot\b", cond, flags=re.IGNORECASE)
-    if not tokens:
-        return any(matched_vars.values())
-
-    expr_parts: list[str] = []
-    for tok in tokens:
-        low = tok.lower()
-        if tok in ("(", ")"):
-            expr_parts.append(tok)
-        elif low in ("and", "or", "not"):
-            expr_parts.append(low)
-        elif tok.startswith("$"):
-            expr_parts.append("True" if matched_vars.get(tok, False) else "False")
-        else:
-            return False
-
-    try:
-        return bool(eval(" ".join(expr_parts), {"__builtins__": {}}, {}))
-    except Exception:
-        return False
+@dataclass(frozen=True)
+class _CompiledRuleBundle:
+    compiled_rules: yara_x.Rules
+    rule_set_version: str
+    base_rules: tuple[YaraRule, ...]
+    base_hashes: dict[str, str]
 
 
-def _unescape_yara_literal(raw: str) -> bytes:
-    """Convert YARA quoted string escapes (\\\\, \\\", \\r, \\n, \\t, \\xHH) into bytes."""
-    out = bytearray()
-    i = 0
-    while i < len(raw):
-        ch = raw[i]
-        if ch == "\\" and i + 1 < len(raw):
-            nxt = raw[i + 1]
-            if nxt == "\\":
-                out.extend(b"\\")
-                i += 2
-            elif nxt == '"':
-                out.extend(b'"')
-                i += 2
-            elif nxt == "r":
-                out.extend(b"\r")
-                i += 2
-            elif nxt == "n":
-                out.extend(b"\n")
-                i += 2
-            elif nxt == "t":
-                out.extend(b"\t")
-                i += 2
-            elif nxt == "x" and i + 3 < len(raw):
-                out.append(int(raw[i + 2 : i + 4], 16))
-                i += 4
-            else:
-                out.extend(nxt.encode("latin-1"))
-                i += 2
-        else:
-            out.extend(ch.encode("utf-8"))
-            i += 1
-    return bytes(out)
-
-
-def _strip_yar_comments(text: str) -> str:
-    text = re.sub(r"/\*[\s\S]*?\*/", "", text)
-    lines = []
-    for line in text.splitlines():
-        # Strip // comments only when outside /regex/ or "..." literals
-        stripped = line.lstrip()
-        if stripped.startswith("//"):
-            continue
-        lines.append(line)
-    return "\n".join(lines)
-
-
-def load_yara_rules_from_file(path: Path) -> list[YaraRule]:
-    """Parse standard `.yar` rules cleanly into executable ``YaraRule`` objects."""
-    if not path.is_file():
-        return []
-    raw_text = _strip_yar_comments(path.read_text(encoding="utf-8"))
-    rules: list[YaraRule] = []
-
-    rule_block_re = re.compile(r"rule\s+([A-Za-z_][A-Za-z0-9_]*)\s*\{([\s\S]*?)\n\}", re.MULTILINE)
-    for match in rule_block_re.finditer(raw_text):
-        rule_name = match.group(1)
-        body = match.group(2)
-
-        meta_match = re.search(r"\bmeta:\s*([\s\S]*?)(?=\bstrings:|\bcondition:)", body)
-        strings_match = re.search(r"\bstrings:\s*([\s\S]*?)(?=\bcondition:)", body)
-        cond_match = re.search(r"\bcondition:\s*([\s\S]*)$", body)
-
-        meta: dict[str, str] = {}
-        if meta_match:
-            for m_line in meta_match.group(1).splitlines():
-                kv = re.match(r'\s*([A-Za-z_][A-Za-z0-9_]*)\s*=\s*"([^"]*)"', m_line)
-                if kv:
-                    meta[kv.group(1)] = kv.group(2)
-
-        specs: dict[str, YaraStringSpec] = {}
-        if strings_match:
-            for s_line in strings_match.group(1).splitlines():
-                line = s_line.strip()
-                if not line or not line.startswith("$"):
-                    continue
-                # Quoted literal: $id = "..." [modifiers]
-                q_match = re.match(r'^(\$[A-Za-z_][A-Za-z0-9_]*)\s*=\s*"((?:\\.|[^"\\])*)"\s*(.*)$', line)
-                if q_match:
-                    ident, lit_raw, mods = q_match.groups()
-                    mod_tokens = {t.lower() for t in mods.split()}
-                    specs[ident] = YaraStringSpec(
-                        identifier=ident,
-                        literal=_unescape_yara_literal(lit_raw),
-                        ascii_enabled=("ascii" in mod_tokens) or ("wide" not in mod_tokens),
-                        wide_enabled=("wide" in mod_tokens),
-                        nocase=("nocase" in mod_tokens),
-                    )
-                    continue
-                # Hex byte pattern: $id = { 4C 00 ... }
-                h_match = re.match(r"^(\$[A-Za-z_][A-Za-z0-9_]*)\s*=\s*\{([0-9A-Fa-f\s]+)\}", line)
-                if h_match:
-                    ident, hex_body = h_match.groups()
-                    raw_bytes = bytes.fromhex(re.sub(r"\s+", "", hex_body))
-                    specs[ident] = YaraStringSpec(identifier=ident, literal=raw_bytes)
-                    continue
-                # Regex literal: $id = /pattern/ [nocase]
-                r_match = re.match(r"^(\$[A-Za-z_][A-Za-z0-9_]*)\s*=\s*/((?:\\/|[^/])*)/([is]*)\s*(.*)$", line)
-                if r_match:
-                    ident, pat_raw, inline_flags, mods = r_match.groups()
-                    flags = 0
-                    if "i" in inline_flags.lower() or "nocase" in mods.lower():
-                        flags |= re.IGNORECASE
-                    if "s" in inline_flags.lower():
-                        flags |= re.DOTALL
-                    compiled = re.compile(pat_raw.encode("utf-8"), flags)
-                    specs[ident] = YaraStringSpec(identifier=ident, regex=compiled)
-
-        condition = cond_match.group(1).strip() if cond_match else "any of them"
-        rules.append(
-            YaraRule(
-                name=rule_name,
-                description=meta.get("description", rule_name.replace("_", " ")),
-                severity=meta.get("severity", "critical"),
-                tactic=meta.get("tactic", "USB Malware Detection"),
-                source=path.name,
-                condition=condition,
-                string_specs=specs,
-            )
-        )
-    return rules
-
-
-def _build_filename_heuristic_rules() -> list[YaraRule]:
-    """Filename-level YARA rules that inspect filenames alongside file payloads."""
-    return [
-        YaraRule(
-            name="Double_Extension_Masquerade",
-            description="File using double extension trick to disguise executable payload",
-            severity="critical",
-            tactic="T1036.007 - Double File Extension",
-            source="builtin",
-            regexes=[_DOUBLE_EXT_RE],
-            condition="any",
-        ),
-        YaraRule(
-            name="RTLO_Character_Spoof",
-            description="Right-to-Left Override (U+202E) unicode spoofing detected in filename",
-            severity="critical",
-            tactic="T1036.002 - Right-to-Left Override",
-            source="builtin",
-            regexes=[_RTLO_RE],
-            condition="any",
-        ),
-    ]
+_BUNDLE_CACHE_LOCK = threading.Lock()
+_BUNDLE_CACHE: dict[tuple[str, tuple[tuple[str, int, int], ...]], _CompiledRuleBundle] = {}
 
 
 def load_hash_iocs_from_file(path: Path) -> dict[str, str]:
@@ -322,8 +147,101 @@ def load_hash_iocs_from_file(path: Path) -> dict[str, str]:
     return loaded
 
 
+def _fingerprint_rules_dir(target_dir: Path) -> tuple[tuple[str, int, int], ...]:
+    if not target_dir.is_dir():
+        return ()
+    entries: list[tuple[str, int, int]] = []
+    for pattern in ("*.yar", "*hashes*.txt"):
+        for file_path in sorted(target_dir.glob(pattern)):
+            try:
+                st = file_path.stat()
+                entries.append((file_path.name, st.st_mtime_ns, st.st_size))
+            except OSError:
+                continue
+    return tuple(entries)
+
+
+def _compile_rule_bundle(target_dir: Path) -> _CompiledRuleBundle:
+    resolved_dir = str(target_dir.resolve()) if target_dir.exists() else str(target_dir)
+    fingerprint = _fingerprint_rules_dir(target_dir)
+    cache_key = (resolved_dir, fingerprint)
+
+    with _BUNDLE_CACHE_LOCK:
+        cached = _BUNDLE_CACHE.get(cache_key)
+        if cached is not None:
+            return cached
+
+    known_hashes = {k.lower(): v for k, v in KNOWN_MALWARE_HASHES.items()}
+    version_hasher = hashlib.sha256()
+
+    compiler = yara_x.Compiler()
+    compiler.define_global("filename", "")
+
+    if target_dir.is_dir():
+        for hash_file in sorted(target_dir.glob("*hashes*.txt")):
+            known_hashes.update(load_hash_iocs_from_file(hash_file))
+
+        for yar_file in sorted(target_dir.glob("*.yar")):
+            if not yar_file.is_file():
+                continue
+            raw_bytes = yar_file.read_bytes()
+            version_hasher.update(yar_file.name.encode("utf-8"))
+            version_hasher.update(b"\x00")
+            version_hasher.update(raw_bytes)
+            version_hasher.update(b"\x00")
+            compiler.new_namespace(yar_file.name)
+            compiler.add_source(raw_bytes.decode("utf-8"))
+
+    version_hasher.update(b"builtin\x00")
+    version_hasher.update(_BUILTIN_YARA_SOURCE.encode("utf-8"))
+    compiler.new_namespace("builtin")
+    compiler.add_source(_BUILTIN_YARA_SOURCE)
+
+    compiled_rules = compiler.build()
+    base_rules: list[YaraRule] = []
+    for compiled_rule in compiled_rules:
+        meta = dict(compiled_rule.metadata)
+        base_rules.append(
+            YaraRule(
+                name=compiled_rule.identifier,
+                description=str(meta.get("description", compiled_rule.identifier.replace("_", " "))),
+                severity=str(meta.get("severity", "critical")),
+                tactic=str(meta.get("tactic", "USB Malware Detection")),
+                source=compiled_rule.namespace or "builtin",
+            )
+        )
+
+    bundle = _CompiledRuleBundle(
+        compiled_rules=compiled_rules,
+        rule_set_version=version_hasher.hexdigest(),
+        base_rules=tuple(base_rules),
+        base_hashes=known_hashes,
+    )
+
+    with _BUNDLE_CACHE_LOCK:
+        _BUNDLE_CACHE[cache_key] = bundle
+    return bundle
+
+
+def _append_unique(target: list[str], value: str) -> None:
+    if value not in target:
+        target.append(value)
+
+
+def _is_unsafe_zip_member_path(member_name: str) -> bool:
+    if not member_name or "\x00" in member_name:
+        return True
+    if member_name.startswith(("/", "\\")):
+        return True
+    if PureWindowsPath(member_name).drive:
+        return True
+    normalized = member_name.replace("\\", "/")
+    parts = PurePosixPath(normalized).parts
+    return ".." in parts
+
+
 class SignatureEngine:
-    """Matches files against known malware SHA-256/MD5 digests and YARA signature rules."""
+    """Matches files against known malware SHA-256/MD5 digests and YARA-X signature rules."""
 
     def __init__(
         self,
@@ -332,29 +250,22 @@ class SignatureEngine:
         rules_dir: Path | None = None,
     ) -> None:
         target_dir = rules_dir if rules_dir is not None else DEFAULT_RULES_DIR
+        bundle = _compile_rule_bundle(target_dir)
 
-        self.known_hashes = {k.lower(): v for k, v in KNOWN_MALWARE_HASHES.items()}
-        if target_dir.is_dir():
-            for hash_file in sorted(target_dir.glob("*hashes*.txt")):
-                self.known_hashes.update(load_hash_iocs_from_file(hash_file))
+        self.known_hashes: dict[str, str] = dict(bundle.base_hashes)
         if known_hashes:
             self.known_hashes.update({k.lower(): v for k, v in known_hashes.items()})
 
-        self.rules: list[YaraRule] = []
-        if target_dir.is_dir():
-            for yar_file in sorted(target_dir.glob("*.yar")):
-                self.rules.extend(load_yara_rules_from_file(yar_file))
-        self.rules.extend(_build_filename_heuristic_rules())
+        self._compiled_rules: yara_x.Rules = bundle.compiled_rules
+        self._custom_rules: list[YaraRule] = list(custom_rules) if custom_rules else []
+        self.rules: list[YaraRule] = [*bundle.base_rules, *self._custom_rules]
+        self.yara_x_active: bool = True
+        self.rule_set_version: str = bundle.rule_set_version
 
-        if custom_rules:
-            self.rules.extend(custom_rules)
-
-        self._has_native_yara = False
-        try:
-            import yara  # noqa: F401
-            self._has_native_yara = True
-        except ImportError:
-            pass
+    @property
+    def _has_native_yara(self) -> bool:
+        """Backwards-compatible alias indicating VirusTotal YARA-X engine is active."""
+        return self.yara_x_active
 
     def check_hash(self, sha256: str, md5: str = "") -> str | None:
         """Return threat name if SHA-256 or MD5 matches the known malware IOC list."""
@@ -384,9 +295,62 @@ class SignatureEngine:
         target = content[:65536]
         if _KEYWORD_HINT_RE.search(target):
             return True
-        if filename and _KEYWORD_HINT_RE.search(filename.encode("utf-8", errors="ignore")):
-            return True
-        return False
+        return bool(filename and _KEYWORD_HINT_RE.search(filename.encode("utf-8", errors="ignore")))
+
+    def scan_content_detailed(
+        self,
+        content: bytes,
+        filename: str = "",
+    ) -> list[dict[str, Any]]:
+        """Scan bytes with YARA-X and custom rules, returning rich match evidence dicts."""
+        matches: list[dict[str, Any]] = []
+        seen_rules: set[str] = set()
+
+        scanner = yara_x.Scanner(self._compiled_rules)
+        scanner.set_global("filename", filename)
+        scan_results = scanner.scan(content)
+
+        for rule in scan_results.matching_rules:
+            meta = dict(rule.metadata)
+            matched_patterns = [
+                {
+                    "identifier": pattern.identifier,
+                    "count": len(pattern.matches),
+                    "offsets": [m.offset for m in list(pattern.matches)[:10]],
+                    "lengths": [m.length for m in list(pattern.matches)[:10]],
+                }
+                for pattern in rule.patterns
+                if pattern.matches
+            ]
+            seen_rules.add(rule.identifier)
+            matches.append(
+                {
+                    "rule": rule.identifier,
+                    "tactic": str(meta.get("tactic", "USB Malware Detection")),
+                    "severity": str(meta.get("severity", "critical")),
+                    "description": str(meta.get("description", rule.identifier.replace("_", " "))),
+                    "source": rule.namespace or "builtin",
+                    "matched_patterns": matched_patterns,
+                }
+            )
+
+        for custom in self._custom_rules:
+            if custom.name in seen_rules:
+                continue
+            if custom.match(content, filename):
+                seen_rules.add(custom.name)
+                matches.append(
+                    {
+                        "rule": custom.name,
+                        "tactic": custom.tactic,
+                        "severity": custom.severity,
+                        "description": custom.description,
+                        "source": custom.source,
+                        "matched_patterns": [],
+                    }
+                )
+
+        return matches
 
     def scan_content(
         self,
@@ -394,50 +358,177 @@ class SignatureEngine:
         filename: str = "",
     ) -> list[tuple[str, str, str]]:
         """Scan file bytes against loaded YARA rules, returning (rule_name, severity, description)."""
-        matches: list[tuple[str, str, str]] = []
-        for rule in self.rules:
-            if rule.match(content, filename):
-                matches.append((rule.name, rule.severity, rule.description))
-        return matches
+        return [
+            (str(m["rule"]), str(m["severity"]), str(m["description"]))
+            for m in self.scan_content_detailed(content, filename=filename)
+        ]
+
+    def _scan_zip_stream(
+        self,
+        source: Path | IO[bytes],
+        *,
+        max_members: int,
+        max_total_bytes: int,
+        max_ratio: float,
+        max_depth: int,
+        depth: int,
+        budget: list[int],
+        flags: list[str],
+        yara_matches_out: list[dict[str, Any]] | None,
+    ) -> None:
+        try:
+            with zipfile.ZipFile(source, "r") as zf:
+                infolist = zf.infolist()
+                if len(infolist) > max_members:
+                    _append_unique(flags, FLAG_ARCHIVE_LIMIT)
+
+                for info in infolist[:max_members]:
+                    if info.is_dir():
+                        continue
+                    if _is_unsafe_zip_member_path(info.filename):
+                        _append_unique(flags, FLAG_ZIP_SLIP)
+                    if info.flag_bits & 0x1:
+                        continue
+
+                    member_buf = bytearray()
+                    member_read = 0
+                    compress_size = max(int(info.compress_size), 1)
+                    try:
+                        with zf.open(info, "r") as member_fp:
+                            while True:
+                                to_read = min(65536, max(budget[0], 0) + 1)
+                                chunk = member_fp.read(to_read)
+                                if not chunk:
+                                    break
+                                member_read += len(chunk)
+                                budget[0] -= len(chunk)
+
+                                if member_read >= 65536 and (member_read / compress_size) > max_ratio:
+                                    _append_unique(flags, FLAG_ZIP_BOMB)
+                                    _append_unique(flags, FLAG_ARCHIVE_LIMIT)
+                                    return
+
+                                if (
+                                    (info.file_size > 0 and member_read > max(info.file_size * 2, 65536))
+                                    or (info.file_size == 0 and member_read > 65536)
+                                ):
+                                    _append_unique(flags, FLAG_ZIP_BOMB)
+                                    return
+
+                                if budget[0] < 0 or member_read > max_total_bytes:
+                                    _append_unique(flags, FLAG_ARCHIVE_LIMIT)
+                                    if member_read >= 65536 and (member_read / compress_size) > 10.0:
+                                        _append_unique(flags, FLAG_ZIP_BOMB)
+                                    return
+
+                                member_buf.extend(chunk)
+                    except (RuntimeError, zipfile.BadZipFile, zlib.error, EOFError, OSError):
+                        continue
+
+                    member_bytes = bytes(member_buf)
+                    member_sha = hashlib.sha256(member_bytes).hexdigest()
+                    member_md5 = hashlib.md5(member_bytes, usedforsecurity=False).hexdigest()
+                    threat = self.check_hash(member_sha, member_md5)
+                    if threat:
+                        _append_unique(flags, f"malware_hash:{threat}")
+                        if "eicar" in threat.lower():
+                            _append_unique(flags, "eicar_test_file")
+
+                    inner_name = Path(info.filename.replace("\\", "/")).name
+                    for match_info in self.scan_content_detailed(member_bytes, filename=inner_name):
+                        rule_name = str(match_info["rule"])
+                        _append_unique(flags, f"yara:{rule_name}")
+                        if rule_name == "EICAR_Test_File":
+                            _append_unique(flags, "eicar_test_file")
+                        if yara_matches_out is not None:
+                            enriched = dict(match_info)
+                            enriched["archive_member"] = info.filename
+                            yara_matches_out.append(enriched)
+
+                    if member_bytes.startswith(b"PK\x03\x04") or inner_name.lower().endswith(".zip"):
+                        if depth + 1 >= max_depth:
+                            _append_unique(flags, FLAG_ARCHIVE_LIMIT)
+                        else:
+                            self._scan_zip_stream(
+                                io.BytesIO(member_bytes),
+                                max_members=max_members,
+                                max_total_bytes=max_total_bytes,
+                                max_ratio=max_ratio,
+                                max_depth=max_depth,
+                                depth=depth + 1,
+                                budget=budget,
+                                flags=flags,
+                                yara_matches_out=yara_matches_out,
+                            )
+        except (zipfile.BadZipFile, OSError, EOFError):
+            pass
 
     def _scan_zip_members(
         self,
         file_path: Path,
         max_members: int = 64,
         max_total_bytes: int = 8 * 1024 * 1024,
+        max_ratio: float = 100.0,
+        max_depth: int = 2,
+        yara_matches_out: list[dict[str, Any]] | None = None,
     ) -> list[str]:
-        """Safely inspect uncompressed ZIP entries for malware hashes and YARA signatures."""
+        """Safely inspect ZIP entries using streaming bounded reads and bomb/traversal defenses."""
         flags: list[str] = []
-        try:
-            with zipfile.ZipFile(file_path, "r") as zf:
-                bytes_budget = max_total_bytes
-                for info in zf.infolist()[:max_members]:
-                    if info.is_dir() or info.file_size <= 0 or info.file_size > bytes_budget:
-                        continue
-                    try:
-                        member_bytes = zf.read(info.filename)
-                    except (RuntimeError, zipfile.BadZipFile, OSError):
-                        continue
-                    bytes_budget -= len(member_bytes)
-                    member_sha = hashlib.sha256(member_bytes).hexdigest()
-                    member_md5 = hashlib.md5(member_bytes).hexdigest()
-                    threat = self.check_hash(member_sha, member_md5)
-                    if threat:
-                        flag = f"malware_hash:{threat}"
-                        if flag not in flags:
-                            flags.append(flag)
-                        if "eicar" in threat.lower() and "eicar_test_file" not in flags:
-                            flags.append("eicar_test_file")
-                    inner_name = Path(info.filename).name
-                    for rule_name, _, _ in self.scan_content(member_bytes, filename=inner_name):
-                        flag = f"yara:{rule_name}"
-                        if flag not in flags:
-                            flags.append(flag)
-                        if rule_name == "EICAR_Test_File" and "eicar_test_file" not in flags:
-                            flags.append("eicar_test_file")
-        except (zipfile.BadZipFile, OSError):
-            pass
+        self._scan_zip_stream(
+            file_path,
+            max_members=max_members,
+            max_total_bytes=max_total_bytes,
+            max_ratio=max_ratio,
+            max_depth=max_depth,
+            depth=0,
+            budget=[max_total_bytes],
+            flags=flags,
+            yara_matches_out=yara_matches_out,
+        )
         return flags
+
+    def scan_file_detailed(
+        self,
+        file_path: Path,
+        sha256: str,
+        max_bytes: int = 5 * 1024 * 1024,
+        md5: str = "",
+    ) -> tuple[list[str], list[dict[str, Any]]]:
+        """Inspect a file by hash (SHA-256/MD5), YARA-X signatures, and safe ZIP member scan."""
+        flags: list[str] = []
+        yara_matches: list[dict[str, Any]] = []
+
+        threat_name = self.check_hash(sha256, md5=md5)
+        if threat_name:
+            _append_unique(flags, f"malware_hash:{threat_name}")
+            if "eicar" in threat_name.lower():
+                _append_unique(flags, "eicar_test_file")
+
+        try:
+            with open(file_path, "rb") as f:
+                content = f.read(max_bytes)
+
+            detailed_matches = self.scan_content_detailed(content, filename=file_path.name)
+            for match_info in detailed_matches:
+                rule_name = str(match_info["rule"])
+                _append_unique(flags, f"yara:{rule_name}")
+                if rule_name == "EICAR_Test_File":
+                    _append_unique(flags, "eicar_test_file")
+                yara_matches.append(match_info)
+
+            if file_path.suffix.lower() == ".zip" and content.startswith(b"PK\x03\x04"):
+                for zf_flag in self._scan_zip_members(file_path, yara_matches_out=yara_matches):
+                    _append_unique(flags, zf_flag)
+
+            if not any(
+                fl.startswith(("yara:", "malware_hash:")) or fl == "eicar_test_file"
+                for fl in flags
+            ) and self.detect_keyword_indicator(content, filename=file_path.name):
+                _append_unique(flags, FLAG_KEYWORD_INDICATOR)
+        except OSError:
+            pass
+
+        return flags, yara_matches
 
     def scan_file(
         self,
@@ -446,45 +537,6 @@ class SignatureEngine:
         max_bytes: int = 5 * 1024 * 1024,
         md5: str = "",
     ) -> list[str]:
-        """Inspect a file by hash (SHA-256/MD5), YARA signatures, and safe ZIP member scan."""
-        flags: list[str] = []
-
-        # 1. Hash check
-        threat_name = self.check_hash(sha256, md5=md5)
-        if threat_name:
-            flags.append(f"malware_hash:{threat_name}")
-            if "eicar" in threat_name.lower():
-                flags.append("eicar_test_file")
-
-        # 2. Content scan (read up to max_bytes to avoid loading gigantic files)
-        try:
-            with open(file_path, "rb") as f:
-                content = f.read(max_bytes)
-
-            rule_matches = self.scan_content(content, filename=file_path.name)
-            for rule_name, _, _ in rule_matches:
-                flags.append(f"yara:{rule_name}")
-                if rule_name == "EICAR_Test_File" and "eicar_test_file" not in flags:
-                    flags.append("eicar_test_file")
-
-            # Check for disguised PE executable (starts with MZ, non-executable extension)
-            if len(content) >= 64 and content.startswith(b"MZ"):
-                ext = file_path.suffix.lower()
-                if ext not in {".exe", ".dll", ".sys", ".scr", ".com", ".efi", ".drv", ".ocx", ""}:
-                    if "yara:Disguised_PE_Executable" not in flags:
-                        flags.append("yara:Disguised_PE_Executable")
-
-            # Safe archive inspection on .zip packages (catches zipped payloads like eicar_com.zip)
-            if file_path.suffix.lower() == ".zip" and content.startswith(b"PK\x03\x04"):
-                for zf_flag in self._scan_zip_members(file_path):
-                    if zf_flag not in flags:
-                        flags.append(zf_flag)
-
-            # Add non-destructive behavioral warning flag on suspicious terminology
-            if not any(fl.startswith("yara:") or fl == "eicar_test_file" for fl in flags):
-                if self.detect_keyword_indicator(content, filename=file_path.name):
-                    flags.append(FLAG_KEYWORD_INDICATOR)
-        except OSError:
-            pass
-
+        """Inspect a file by hash (SHA-256/MD5), YARA-X signatures, and safe ZIP member scan."""
+        flags, _ = self.scan_file_detailed(file_path, sha256, max_bytes=max_bytes, md5=md5)
         return flags
