@@ -1,4 +1,4 @@
-"""Read-only storage scanner: SHA-256/MD5 hashing, magic file types, entropy, metadata, YARA, and risk scoring.
+"""Read-only storage scanner: SHA-256/MD5 hashing, magic file types, entropy, metadata, YARA-X, and risk scoring.
 
 The scanner never mounts drives or modifies/deletes files during inspection. It
 walks a target directory safely (skipping symlinks/reparse points and OS metadata
@@ -7,19 +7,21 @@ folders) and computes comprehensive static and behavioral characteristics.
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
 import hashlib
-from pathlib import Path
 import stat
+from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
 from usb_analyzer.storage_scanner.analyzer import (
     FLAG_EXTENSION_MISMATCH,
     FLAG_HIDDEN_SYSTEM,
     FLAG_HIGH_ENTROPY,
-    FLAG_KEYWORD_INDICATOR,
     FLAG_OBFUSCATED_SCRIPT_ENTROPY,
+    FLAG_ZIP_BOMB,
+    FLAG_ZIP_SLIP,
     analyze_file_stream,
+    classify_file_finding,
     detect_magic_file_type,
     extract_file_metadata,
     score_file_risk,
@@ -68,6 +70,7 @@ FLAG_RISKY_EXTENSION = "risky_extension"
 FLAG_DOUBLE_EXTENSION = "double_extension_masquerade"
 FLAG_RTLO_SPOOF = "rtlo_filename_spoof"
 _FILE_ATTRIBUTE_REPARSE_POINT = 0x400
+_NON_THREAT_YARA_WARNINGS: frozenset[str] = frozenset({"yara:Macro_AutoExec", "yara:UPX_Packed_PE_Binary"})
 
 
 @dataclass(frozen=True)
@@ -84,6 +87,9 @@ class FileFinding:
     risk_level: str = "clean"
     risk_factors: tuple[dict[str, Any], ...] = ()
     change_status: str = "initial"  # "new" | "modified" | "existing" | "initial"
+    classification: str = "informational"
+    confidence: str = "low"
+    yara_matches: tuple[dict[str, Any], ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -97,6 +103,9 @@ class FileFinding:
             "flags": list(self.flags),
             "risk_score": self.risk_score,
             "risk_level": self.risk_level,
+            "classification": self.classification,
+            "confidence": self.confidence,
+            "yara_matches": list(self.yara_matches),
             "risk_factors": list(self.risk_factors),
             "change_status": self.change_status,
         }
@@ -129,26 +138,28 @@ class ScanResult:
 
     @property
     def has_threats(self) -> bool:
-        """Return True if any high-severity malware, masquerade, or signature match was detected."""
+        """Return True if any high-severity malware, masquerade, or critical signature match was detected."""
         threat_prefixes = (
             "malware_hash:",
-            "yara:",
             "eicar_test_file",
             "os_detected_malware",
             "double_extension_masquerade",
             "rtlo_filename_spoof",
             FLAG_EXTENSION_MISMATCH,
+            FLAG_ZIP_BOMB,
+            FLAG_ZIP_SLIP,
         )
         for finding in self.files:
+            if finding.classification in ("high_suspicious", "confirmed_malicious"):
+                return True
             if finding.risk_score >= 70:
                 return True
             for flag in finding.flags:
+                if flag.startswith("yara:") and flag not in _NON_THREAT_YARA_WARNINGS:
+                    return True
                 if any(flag == p or flag.startswith(p) for p in threat_prefixes):
                     return True
-        for err in self.errors:
-            if err.get("threat"):
-                return True
-        return False
+        return any(err.get("threat") for err in self.errors)
 
     def to_details(self) -> dict[str, Any]:
         """JSON-serialisable dict suitable for ``DeviceEvent.details``."""
@@ -209,7 +220,7 @@ def scan_path(
     skip_system_dirs: bool = True,
     changed_files: dict[str, str] | None = None,
 ) -> ScanResult:
-    """Scan a folder/volume root without following symlinks or reparse points."""
+    """Read-only scan of a folder/volume root without following symlinks or reparse points."""
     if chunk_size <= 0:
         raise ValueError("chunk_size must be greater than zero")
     root_path = Path(root)
@@ -268,8 +279,12 @@ def scan_path(
                     ):
                         flags.append(FLAG_HIDDEN_SYSTEM)
 
+                    yara_matches: list[dict[str, Any]] = []
                     if signature_engine is not None:
-                        sig_flags = signature_engine.scan_file(entry, sha256, md5=md5)
+                        if hasattr(signature_engine, "scan_file_detailed"):
+                            sig_flags, yara_matches = signature_engine.scan_file_detailed(entry, sha256, md5=md5)
+                        else:
+                            sig_flags = signature_engine.scan_file(entry, sha256, md5=md5)
                         for sf in sig_flags:
                             if sf not in flags:
                                 flags.append(sf)
@@ -280,6 +295,12 @@ def scan_path(
                         file_type=type_info,
                         metadata=metadata,
                         size_bytes=total_size,
+                        yara_matches=yara_matches,
+                    )
+                    classification, confidence = classify_file_finding(
+                        flags=flags,
+                        risk_score=risk_score,
+                        yara_matches=yara_matches,
                     )
 
                     change_status = changed_files.get(rel_path, "existing") if changed_files is not None else "initial"
@@ -298,6 +319,9 @@ def scan_path(
                             risk_level=risk_level,
                             risk_factors=risk_factors,
                             change_status=change_status,
+                            classification=classification,
+                            confidence=confidence,
+                            yara_matches=tuple(yara_matches),
                         )
                     )
             except OSError as exc:
@@ -338,6 +362,9 @@ def scan_path(
                                 },
                             ),
                             change_status=change_status,
+                            classification="confirmed_malicious",
+                            confidence="high",
+                            yara_matches=(),
                         )
                     )
                 result.errors.append(err_dict)
