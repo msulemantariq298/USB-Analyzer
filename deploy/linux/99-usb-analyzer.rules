@@ -1,0 +1,15 @@
+# USB Analyzer Linux udev rules (syntax-checked; validate on target Linux hardware)
+#
+# Purpose:
+#   1. Grant the 'usb_analyzer' group write access to /sys/bus/usb/devices/*/authorized
+#      so LinuxSysfsBlocker can pre-authorize / de-authorize USB devices without running
+#      the Python monitor daemon as UID 0 (root).
+#   2. Grant the 'usb_analyzer' group read-only access to keyboard /dev/input/event*
+#      devices (for timing-only BadUSB evdev cadence checks) while preserving standard
+#      desktop 'input' group ownership.
+
+# 1. USB device sysfs authorization attribute (/sys/bus/usb/devices/<port>/authorized)
+ACTION=="add|change", SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", TEST=="authorized", RUN+="/bin/sh -c 'chgrp usb_analyzer /sys$devpath/authorized && chmod 0664 /sys$devpath/authorized'"
+
+# 2. Keyboard evdev nodes (/dev/input/event*) for non-logging timing capture
+ACTION=="add|change", SUBSYSTEM=="input", KERNEL=="event[0-9]*", ENV{ID_INPUT_KEYBOARD}=="1", GROUP="input", MODE="0660", RUN+="/bin/sh -c 'command -v setfacl >/dev/null 2>&1 && setfacl -m g:usb_analyzer:r $devnode || chgrp usb_analyzer $devnode'"
