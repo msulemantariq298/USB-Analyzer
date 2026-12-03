@@ -1,8 +1,8 @@
 """Shared telemetry summarization and formatting helpers for CSV and PDF reports."""
 
-from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
 import re
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from usb_analyzer.core.events import DeviceEvent, EventSeverity
@@ -182,7 +182,7 @@ def classify_event_verdict(ev: DeviceEvent) -> tuple[str, str, str]:
 
 
 def _ensure_utc(dt: datetime) -> datetime:
-    return dt if dt.tzinfo is not None else dt.replace(tzinfo=timezone.utc)
+    return dt if dt.tzinfo is not None else dt.replace(tzinfo=UTC)
 
 
 def _summarize_single_device(device_id: str, ev_list: list[DeviceEvent]) -> DeviceReportState:
@@ -281,7 +281,7 @@ def _summarize_single_device(device_id: str, ev_list: list[DeviceEvent]) -> Devi
     dev_type = str(merged_details.get("device_type") or "USB Peripheral")
 
     reason_det = reason_ev.details or {}
-    if is_allowed:
+    if is_allowed and latest_decision is not None:
         reason = str((latest_decision.details or {}).get("reason") or "Approved by operator")
     elif is_blocked or is_warning:
         reason = str(
@@ -297,7 +297,7 @@ def _summarize_single_device(device_id: str, ev_list: list[DeviceEvent]) -> Devi
     else:
         reason = "Standard peripheral verified"
 
-    if is_allowed:
+    if is_allowed and latest_decision is not None:
         action = str((latest_decision.details or {}).get("action_taken") or "Allowed & Active")
     elif is_blocked:
         if last_block_ev and (last_block_ev.details or {}).get("blocked") is False:
@@ -367,7 +367,7 @@ def summarize_telemetry(events: list[DeviceEvent]) -> ReportSummary:
                 flagged_files += 1
 
     # 6-bucket 1h recent activity chart aligned with analytics endpoint
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     step = timedelta(minutes=10)
     window_start = now - timedelta(hours=1)
     activity_labels = [
