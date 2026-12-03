@@ -1,20 +1,56 @@
-# Local Python environment created for the project
+# Local Python virtual environments
 .venv/
 venv/
+code/.venv/
 
-# Python and editor artifacts
+# Python, test, coverage, and static-analysis caches
 __pycache__/
 *.py[cod]
+*.egg-info/
 .pytest_cache/
-.vscode/
+.mypy_cache/
+.ruff_cache/
+.coverage
+coverage.xml
+htmlcov/
 
-# Local configuration and generated database
+# Local environment files and runtime API bearer tokens
+.env
+.env.*
+!.env.example
 code/.env
+code/.env.*
+!code/.env.example
+.api_token
+**/.api_token
+
+# SQLite runtime files, WAL sidecars, logs, quarantine vault, offline spool, and backups
+*.db-wal
+*.db-shm
+*.sqlite-wal
+*.sqlite-shm
+/data/
+data/*.db
+data/*.sqlite
+data/logs/
+data/quarantine/
+data/spool/
+data/backups/
+data/service_pids.json
 code/data/*.db
 code/data/*.sqlite
-/data/
+code/data/logs/
+code/data/quarantine/
+code/data/spool/
+code/data/backups/
+code/data/service_pids.json
 
-# Agent tools
+# Frontend Node dependencies (note: code/usb_analyzer/api/static/dist/ remains tracked for offline launch)
+node_modules/
+code/frontend/node_modules/
+
+# Editor & agent tooling
+.vscode/
 .agents/
 skills-lock.json
 
