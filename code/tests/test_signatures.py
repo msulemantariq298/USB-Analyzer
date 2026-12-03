@@ -1,8 +1,8 @@
 from pathlib import Path
 
 from usb_analyzer.core.events import DeviceEvent, EventSeverity
-from usb_analyzer.policy.engine import PolicyEngine
 from usb_analyzer.policy.enforcement import MockDeviceBlocker
+from usb_analyzer.policy.engine import PolicyEngine
 from usb_analyzer.policy.models import PolicyMode
 from usb_analyzer.policy.store import WhitelistStore
 from usb_analyzer.storage_scanner.scanner import scan_path
@@ -189,6 +189,7 @@ def test_yar_rules_file_loading_and_lnk_reverse_shell_detection(tmp_path: Path) 
 
 def test_md5_ioc_file_pe_yar_rules_and_zip_member_inspection(tmp_path: Path) -> None:
     import zipfile
+
     from usb_analyzer.storage_scanner.signatures import EICAR_MD5
 
     engine = SignatureEngine()
@@ -207,3 +208,141 @@ def test_md5_ioc_file_pe_yar_rules_and_zip_member_inspection(tmp_path: Path) -> 
         zf.writestr("inner_dropper.vbs", 'Set x = CreateObject("WScript.Shell"): Set a = CreateObject("ADODB.Stream")')
     z_flags = engine.scan_file(z_path, sha256="0" * 64, md5="0" * 32)
     assert "yara:VBS_WScript_Download_Dropper" in z_flags
+
+
+def test_yara_x_active_rule_set_version_and_detailed_matches(tmp_path: Path) -> None:
+    import ast
+    import inspect
+
+    from usb_analyzer.storage_scanner import signatures as sig_mod
+
+    tree = ast.parse(inspect.getsource(sig_mod))
+    call_names = {
+        node.func.id
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+    }
+    assert "eval" not in call_names
+    assert "exec" not in call_names
+
+    engine = SignatureEngine()
+    assert engine.yara_x_active is True
+    assert engine._has_native_yara is True
+    assert len(engine.rule_set_version) == 64
+
+    # Singleton cache returns identical compiled Rules object on repeat construction
+    engine2 = SignatureEngine()
+    assert engine2._compiled_rules is engine._compiled_rules
+    assert engine2.rule_set_version == engine.rule_set_version
+
+    ps_payload = b"powershell.exe -NoProfile -enc SQBuAHYAbwBrAGUALQBXAGUAYgBSAGUAcQB1AGUAcwB0AA=="
+    detailed = engine.scan_content_detailed(ps_payload, filename="payload.ps1")
+    assert len(detailed) >= 1
+    match = next(m for m in detailed if m["rule"] == "PowerShell_Encoded_Command")
+    assert match["severity"] == "critical"
+    assert "T1027" in match["tactic"]
+    assert match["description"]
+    assert len(match["matched_patterns"]) >= 1
+    assert match["matched_patterns"][0]["identifier"] == "$enc"
+
+
+def test_benign_files_with_action_directives_never_match_or_get_deleted(tmp_path: Path) -> None:
+    engine = SignatureEngine()
+
+    assert engine.scan_content(b"[settings]\naction = allow\naction = run\n", filename="config.ini") == []
+    assert engine.scan_content(b"action=run\naction=allow\nopen=notes.txt\n", filename="README.md") == []
+    assert engine.scan_content(b"[AutoRun]\nopen=setup.exe\n", filename="autorun_guide.txt") == []
+    assert engine.scan_content(b"[AutoRun]\r\nicon=usb.ico\r\nlabel=WorkDrive\r\n", filename="autorun.inf") == []
+
+    # Verify full scan + service run preserves benign files untouched with SAFE verdict
+    usb_dir = tmp_path / "clean_usb"
+    usb_dir.mkdir()
+    cfg = usb_dir / "config.ini"
+    cfg_data = b"[rules]\naction = allow\naction = run\n"
+    cfg.write_bytes(cfg_data)
+    readme = usb_dir / "README.md"
+    readme_data = b"# Usage\nSet action = run in settings.\n"
+    readme.write_bytes(readme_data)
+
+    res = scan_path(usb_dir, signature_engine=engine)
+    assert res.has_threats is False
+    assert res.flagged == []
+    assert all(f.classification == "informational" for f in res.files)
+
+    sink = FakeEventSink()
+    with StorageScanService(sink) as service:
+        service.schedule("USBSTOR\\DISK\\BENIGN", str(usb_dir))
+
+    assert cfg.read_bytes() == cfg_data
+    assert readme.read_bytes() == readme_data
+    completed = next(e for e in sink.events if e.event_type == "scan.completed")
+    assert completed.details["verdict"] == "SAFE"
+    assert completed.details["deleted_threats"] == []
+
+
+def test_zip_bomb_nested_depth_member_cap_and_zipslip_defense(tmp_path: Path) -> None:
+    import io
+    import zipfile
+
+    engine = SignatureEngine()
+
+    # 1. High-ratio ZIP bomb (> 100x compression ratio) must be blocked cleanly
+    bomb_path = tmp_path / "bomb.zip"
+    with zipfile.ZipFile(bomb_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("zeros.txt", b"\x00" * (2 * 1024 * 1024))
+    bomb_flags = engine._scan_zip_members(bomb_path)
+    assert "zip_bomb_blocked" in bomb_flags
+
+    # 2. Spoofed huge ZipInfo.file_size header (claims 100 MB) must NOT bypass scanning, and budget cap bounds reads
+    spoof_big = tmp_path / "spoof_big.zip"
+    vbs_payload = b'CreateObject("WScript.Shell"): CreateObject("ADODB.Stream")'
+    with zipfile.ZipFile(spoof_big, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("dropper.vbs", vbs_payload)
+    patched_big = bytearray(spoof_big.read_bytes()).replace(
+        len(vbs_payload).to_bytes(4, "little"),
+        (100_000_000).to_bytes(4, "little"),
+    )
+    spoof_big.write_bytes(patched_big)
+    spoof_flags = engine._scan_zip_members(spoof_big)
+    assert "yara:VBS_WScript_Download_Dropper" in spoof_flags
+
+    budget_zip = tmp_path / "budget_limit.zip"
+    with zipfile.ZipFile(budget_zip, "w", compression=zipfile.ZIP_STORED) as zf:
+        zf.writestr("large.bin", b"A" * (200 * 1024))
+    budget_flags = engine._scan_zip_members(budget_zip, max_total_bytes=64 * 1024)
+    assert "archive_limit_exceeded" in budget_flags
+
+    # 3. Nested archive depth limit: 1 nested level scans payload, 2+ nested levels hit archive_limit_exceeded
+    inner_buf = io.BytesIO()
+    with zipfile.ZipFile(inner_buf, "w") as z_inner:
+        z_inner.writestr("dropper.vbs", 'CreateObject("WScript.Shell"): CreateObject("ADODB.Stream")')
+    one_deep = tmp_path / "one_deep.zip"
+    with zipfile.ZipFile(one_deep, "w") as z_outer:
+        z_outer.writestr("nested.zip", inner_buf.getvalue())
+    one_deep_flags = engine._scan_zip_members(one_deep, max_depth=2)
+    assert "yara:VBS_WScript_Download_Dropper" in one_deep_flags
+
+    lvl2_buf = io.BytesIO()
+    with zipfile.ZipFile(lvl2_buf, "w") as z2:
+        z2.writestr("inner.zip", inner_buf.getvalue())
+    three_deep = tmp_path / "three_deep.zip"
+    with zipfile.ZipFile(three_deep, "w") as z_top:
+        z_top.writestr("mid.zip", lvl2_buf.getvalue())
+    deep_flags = engine._scan_zip_members(three_deep, max_depth=2)
+    assert "archive_limit_exceeded" in deep_flags
+
+    # 4. Member count cap (> max_members)
+    many_path = tmp_path / "many.zip"
+    with zipfile.ZipFile(many_path, "w") as zf:
+        for i in range(70):
+            zf.writestr(f"f{i}.txt", b"ok")
+    many_flags = engine._scan_zip_members(many_path, max_members=64)
+    assert "archive_limit_exceeded" in many_flags
+
+    # 5. ZipSlip traversal entry name
+    slip_path = tmp_path / "slip.zip"
+    with zipfile.ZipFile(slip_path, "w") as zf:
+        zf.writestr("../../evil.txt", b"hello")
+    slip_flags = engine._scan_zip_members(slip_path)
+    assert "zip_slip_path_traversal" in slip_flags
+    assert not (tmp_path.parent / "evil.txt").exists()
