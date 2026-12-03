@@ -1,0 +1,113 @@
+"""Pydantic v2 request and response schemas for the USB Analyzer HTTP API."""
+
+from __future__ import annotations
+
+from datetime import datetime
+from typing import Any
+
+from pydantic import BaseModel, Field
+
+from usb_analyzer.policy.models import PolicyMode
+
+
+class SessionBootstrapResponse(BaseModel):
+    csrf_token: str
+    auth_enabled: bool
+
+
+class HealthResponse(BaseModel):
+    status: str
+    app_version: str
+    schema_version: int
+    database_ok: bool
+    integrity: str
+
+
+class PolicyModeUpdateRequest(BaseModel):
+    mode: PolicyMode
+
+
+class DeviceBlockRequest(BaseModel):
+    device_id: str
+    reason: str = "Blocked by user decision following suspicious hardware alert"
+
+
+class DeviceAllowRequest(BaseModel):
+    device_id: str
+    reason: str = "User chose to let device run following suspicious hardware alert"
+
+
+class StorageScanRequest(BaseModel):
+    volume_path: str | None = None
+    device_id: str | None = None
+
+
+class QuarantineCreateRequest(BaseModel):
+    source_path: str
+    device_id: str
+    reason: str = "Operator isolated suspicious artifact"
+    classification: str = "high_suspicious"
+    confidence: str = "high"
+    evidence: list[dict[str, Any]] = Field(default_factory=list)
+
+
+class SummaryDeviceItem(BaseModel):
+    device_id: str
+    name: str
+    device_type: str
+    vendor_id: str
+    product_id: str
+    serial_number: str
+    verdict: str
+    severity: str
+    reason: str
+    action: str
+    is_disconnected: bool
+    latest_time: datetime
+
+
+class SummaryResponse(BaseModel):
+    total_events: int
+    connected_devices: int
+    critical_alerts: int
+    warning_alerts: int
+    blocked_devices: int
+    warning_devices: int
+    safe_devices: int
+    storage_scans: int
+    active_scans: int
+    flagged_files: int
+    quarantined_count: int
+    health_score_pct: int
+    policy_mode: str
+    devices: list[SummaryDeviceItem]
+    recent_events_truncated: bool
+    activity_labels: list[str]
+    activity_counts: list[int]
+    window_events: int
+    window_alerts: int
+
+
+class EventsIntegrityResponse(BaseModel):
+    valid: bool
+    checked_count: int
+    broken_ids: list[str]
+    head_hash: str
+
+
+class StorageResultsResponse(BaseModel):
+    scans: list[dict[str, Any]]
+    file_analyses: list[dict[str, Any]]
+
+
+class DatabaseBackupRequest(BaseModel):
+    filename: str | None = None
+
+
+class DatabaseBackupResponse(BaseModel):
+    status: str
+    backup_file: str
+    backup_path: str
+    schema_version: int
+    integrity: str
+    size_bytes: int
