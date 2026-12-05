@@ -8,22 +8,26 @@ folders) and computes comprehensive static and behavioral characteristics.
 from __future__ import annotations
 
 import hashlib
+import os
 import stat
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from usb_analyzer.core.config import get_settings
 from usb_analyzer.storage_scanner.analyzer import (
     FLAG_EXTENSION_MISMATCH,
     FLAG_HIDDEN_SYSTEM,
     FLAG_HIGH_ENTROPY,
     FLAG_OBFUSCATED_SCRIPT_ENTROPY,
+    FLAG_UNREADABLE_FILE,
     FLAG_ZIP_BOMB,
     FLAG_ZIP_SLIP,
     analyze_file_stream,
     classify_file_finding,
     detect_magic_file_type,
     extract_file_metadata,
+    run_host_antivirus_scan,
     score_file_risk,
 )
 from usb_analyzer.storage_scanner.signatures import SignatureEngine
@@ -70,7 +74,14 @@ FLAG_RISKY_EXTENSION = "risky_extension"
 FLAG_DOUBLE_EXTENSION = "double_extension_masquerade"
 FLAG_RTLO_SPOOF = "rtlo_filename_spoof"
 _FILE_ATTRIBUTE_REPARSE_POINT = 0x400
-_NON_THREAT_YARA_WARNINGS: frozenset[str] = frozenset({"yara:Macro_AutoExec", "yara:UPX_Packed_PE_Binary"})
+_NON_THREAT_YARA_WARNINGS: frozenset[str] = frozenset(
+    {
+        "yara:Macro_AutoExec",
+        "yara:UPX_Packed_PE_Binary",
+        "yara:Suspicious_PE_Injection_APIs",
+        "yara:Suspicious_PE_Keylogger_APIs",
+    }
+)
 
 
 @dataclass(frozen=True)
@@ -212,6 +223,47 @@ def flag_file(name: str, risky_extensions: frozenset[str] = RISKY_EXTENSIONS) ->
     return tuple(flags)
 
 
+def _enumerate_ntfs_alternate_streams(path: Path) -> list[str]:
+    """Enumerate non-default NTFS Alternate Data Streams (excluding default ::$DATA and :Zone.Identifier)."""
+    if os.name != "nt":
+        return []
+    import ctypes
+    from ctypes import wintypes
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+
+    class _WIN32_FIND_STREAM_DATA(ctypes.Structure):
+        _fields_ = [
+            ("StreamSize", ctypes.c_longlong),
+            ("cStreamName", wintypes.WCHAR * 296),
+        ]
+
+    kernel32.FindFirstStreamW.argtypes = [wintypes.LPCWSTR, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD]
+    kernel32.FindFirstStreamW.restype = wintypes.HANDLE
+    kernel32.FindNextStreamW.argtypes = [wintypes.HANDLE, ctypes.c_void_p]
+    kernel32.FindNextStreamW.restype = wintypes.BOOL
+    kernel32.FindClose.argtypes = [wintypes.HANDLE]
+    kernel32.FindClose.restype = wintypes.BOOL
+
+    data = _WIN32_FIND_STREAM_DATA()
+    invalid_handle = ctypes.c_void_p(-1).value
+    handle = kernel32.FindFirstStreamW(str(path), 0, ctypes.byref(data), 0)
+    if handle in (None, 0, -1, invalid_handle):
+        return []
+
+    suspicious_streams: list[str] = []
+    try:
+        while True:
+            sname = str(data.cStreamName or "")
+            if sname and sname.upper() not in ("::$DATA", ":ZONE.IDENTIFIER:$DATA"):
+                suspicious_streams.append(sname)
+            if not kernel32.FindNextStreamW(handle, ctypes.byref(data)):
+                break
+    finally:
+        kernel32.FindClose(handle)
+    return suspicious_streams
+
+
 def scan_path(
     root: str | Path,
     risky_extensions: frozenset[str] = RISKY_EXTENSIONS,
@@ -289,6 +341,31 @@ def scan_path(
                             if sf not in flags:
                                 flags.append(sf)
 
+                    hidden_ads = _enumerate_ntfs_alternate_streams(entry)
+                    if hidden_ads:
+                        metadata["alternate_data_streams"] = hidden_ads
+                        if "ntfs_alternate_data_stream" not in flags:
+                            flags.append("ntfs_alternate_data_stream")
+                        if signature_engine is not None and hasattr(signature_engine, "scan_content_detailed"):
+                            for stream_name in hidden_ads[:8]:
+                                clean_stream = stream_name[:-6] if stream_name.upper().endswith(":$DATA") else stream_name
+                                try:
+                                    with open(f"{entry}{clean_stream}", "rb") as ads_fp:
+                                        ads_bytes = ads_fp.read(1024 * 1024)
+                                    for match_info in signature_engine.scan_content_detailed(
+                                        ads_bytes,
+                                        filename=clean_stream.lstrip(":"),
+                                    ):
+                                        rname = str(match_info["rule"])
+                                        yflag = f"yara:{rname}"
+                                        if yflag not in flags:
+                                            flags.append(yflag)
+                                        enriched = dict(match_info)
+                                        enriched["alternate_data_stream"] = clean_stream
+                                        yara_matches.append(enriched)
+                                except OSError:
+                                    continue
+
                     risk_score, risk_level, risk_factors = score_file_risk(
                         flags=flags,
                         entropy=entropy,
@@ -302,6 +379,32 @@ def scan_path(
                         risk_score=risk_score,
                         yara_matches=yara_matches,
                     )
+
+                    # Optional operator-enabled Host AV CLI corroboration for suspicious/executable artifacts
+                    if (
+                        (flags or risk_score >= 25 or ext_lower in {".exe", ".dll", ".scr", ".docm", ".xlsm", ".ps1"})
+                        and classification != "confirmed_malicious"
+                        and get_settings().host_av_scan_enabled
+                    ):
+                        av_res = run_host_antivirus_scan(entry)
+                        if av_res is not None:
+                            metadata["host_av_scan"] = av_res
+                            if av_res.get("malicious"):
+                                if "os_detected_malware" not in flags:
+                                    flags.append("os_detected_malware")
+                                risk_score, risk_level, risk_factors = score_file_risk(
+                                    flags=flags,
+                                    entropy=entropy,
+                                    file_type=type_info,
+                                    metadata=metadata,
+                                    size_bytes=total_size,
+                                    yara_matches=yara_matches,
+                                )
+                                classification, confidence = classify_file_finding(
+                                    flags=flags,
+                                    risk_score=risk_score,
+                                    yara_matches=yara_matches,
+                                )
 
                     change_status = changed_files.get(rel_path, "existing") if changed_files is not None else "initial"
 
@@ -326,8 +429,9 @@ def scan_path(
                     )
             except OSError as exc:
                 rel_err_path = _rel(root_path, entry)
-                err_dict = {"path": rel_err_path, "error": type(exc).__name__}
-                if getattr(exc, "winerror", None) in (225, 226):
+                err_dict = {"path": rel_err_path, "error": type(exc).__name__, "detail": str(exc)}
+                win_err = getattr(exc, "winerror", None)
+                if win_err in (225, 226):
                     err_dict["threat"] = "antivirus_quarantined_by_os"
                     try:
                         l_st = entry.lstat()
@@ -358,12 +462,55 @@ def scan_path(
                                     "indicator": "os_detected_malware",
                                     "category": "signature",
                                     "points": 100,
-                                    "detail": f"OS kernel/Defender blocked file read (WinError {getattr(exc, 'winerror', '')}): virus or unwanted software detected",
+                                    "detail": f"OS kernel/Defender blocked file read (WinError {win_err}): virus or unwanted software detected",
                                 },
                             ),
                             change_status=change_status,
                             classification="confirmed_malicious",
                             confidence="high",
+                            yara_matches=(),
+                        )
+                    )
+                elif not root_path.exists():
+                    # Volume unplugged mid-scan — record cleanly as aborted scan context without accusing files
+                    err_dict["volume_disconnected"] = "true"
+                elif isinstance(exc, PermissionError) or getattr(exc, "errno", None) in (13, 32):
+                    # Locked/in-use/unreadable file must never silently vanish as CLEAN
+                    try:
+                        l_st = entry.lstat()
+                        l_size = int(l_st.st_size)
+                    except OSError:
+                        l_size = 0
+                    change_status = changed_files.get(rel_err_path, "existing") if changed_files is not None else "initial"
+                    result.files.append(
+                        FileFinding(
+                            path=rel_err_path,
+                            size=l_size,
+                            sha256="(unreadable)",
+                            md5="(unreadable)",
+                            flags=(FLAG_UNREADABLE_FILE,),
+                            file_type="Locked / Unreadable File",
+                            entropy=0.0,
+                            metadata={
+                                "extension": entry.suffix.lower() or "(none)",
+                                "magic_type": "Locked / Unreadable File",
+                                "hidden": entry.name.startswith("."),
+                                "system": False,
+                                "readonly": False,
+                            },
+                            risk_score=20,
+                            risk_level="suspicious",
+                            risk_factors=(
+                                {
+                                    "indicator": FLAG_UNREADABLE_FILE,
+                                    "category": "access",
+                                    "points": 20,
+                                    "detail": f"File read blocked ({type(exc).__name__}): unable to inspect contents",
+                                },
+                            ),
+                            change_status=change_status,
+                            classification="unable_to_scan",
+                            confidence="low",
                             yara_matches=(),
                         )
                     )

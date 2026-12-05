@@ -11,12 +11,12 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
 import sqlite3
 import stat
-import subprocess
-from collections.abc import Iterable, Sequence
-from contextlib import closing, suppress
+from collections.abc import Iterable, Iterator, Sequence
+from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -24,9 +24,12 @@ from uuid import uuid4
 
 from pydantic import BaseModel, Field
 
+from usb_analyzer.core.config import restrict_path_permissions
+from usb_analyzer.core.migrations import migrate_database, sqlite_connection
 from usb_analyzer.policy.models import PolicyMode
 from usb_analyzer.storage_scanner.scanner import _is_reparse_point, sha256_file
 
+logger = logging.getLogger(__name__)
 _COPY_CHUNK_SIZE = 1024 * 1024
 
 
@@ -67,59 +70,18 @@ class QuarantineVault:
         self.database_path = Path(database_path)
         self.quarantine_dir.mkdir(parents=True, exist_ok=True)
         self.database_path.parent.mkdir(parents=True, exist_ok=True)
+        self._restrict_directory_permissions(self.quarantine_dir)
         self._initialize()
 
-    def _connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(self.database_path, timeout=10.0)
-        conn.row_factory = sqlite3.Row
-        return conn
+    @contextmanager
+    def _connect(self) -> Iterator[sqlite3.Connection]:
+        """Open a SQLite connection via unified migrations/WAL context manager."""
+        with sqlite_connection(self.database_path) as conn:
+            yield conn
 
     def _initialize(self) -> None:
-        with closing(self._connect()) as conn, conn:
-            conn.execute("PRAGMA journal_mode=WAL")
-            conn.execute("PRAGMA synchronous=NORMAL")
-            conn.execute(
-                """
-                CREATE TABLE IF NOT EXISTS quarantine_records (
-                    id TEXT PRIMARY KEY,
-                    original_path TEXT NOT NULL,
-                    original_filename TEXT NOT NULL,
-                    volume_path TEXT NOT NULL,
-                    device_id TEXT NOT NULL,
-                    quarantine_path TEXT NOT NULL,
-                    sha256 TEXT NOT NULL,
-                    size_bytes INTEGER NOT NULL,
-                    quarantined_at TEXT NOT NULL,
-                    threat_classification TEXT NOT NULL,
-                    confidence TEXT NOT NULL,
-                    evidence_json TEXT NOT NULL,
-                    reason TEXT NOT NULL,
-                    status TEXT NOT NULL,
-                    restored_at TEXT,
-                    deleted_at TEXT
-                )
-                """
-            )
-            conn.execute(
-                "CREATE INDEX IF NOT EXISTS idx_quarantine_status ON quarantine_records(status)"
-            )
-            conn.execute(
-                "CREATE INDEX IF NOT EXISTS idx_quarantine_device ON quarantine_records(device_id)"
-            )
-            conn.execute(
-                """
-                CREATE TABLE IF NOT EXISTS audit_log (
-                    id TEXT PRIMARY KEY,
-                    time TEXT NOT NULL,
-                    actor TEXT NOT NULL,
-                    action TEXT NOT NULL,
-                    target_type TEXT NOT NULL,
-                    target_id TEXT NOT NULL,
-                    status TEXT NOT NULL,
-                    details_json TEXT NOT NULL
-                )
-                """
-            )
+        with sqlite_connection(self.database_path) as conn:
+            migrate_database(conn)
 
     @staticmethod
     def _normalize_policy_mode(policy_mode: PolicyMode | str) -> str:
@@ -150,7 +112,7 @@ class QuarantineVault:
     def _assert_no_intermediate_reparse(path: Path, stop_root: Path) -> None:
         cur = path
         while True:
-            if cur.exists() and _is_reparse_point(cur):
+            if (cur.exists() or cur.is_symlink()) and _is_reparse_point(cur):
                 raise ValueError(f"Refusing path containing symlink or reparse point: {cur}")
             if cur.exists() and cur.resolve(strict=True) == stop_root:
                 break
@@ -160,22 +122,19 @@ class QuarantineVault:
             cur = parent
 
     @staticmethod
-    def _restrict_permissions(path: Path) -> None:
-        with suppress(OSError):
-            os.chmod(path, 0o600)
-        if os.name == "nt":
-            user = os.environ.get("USERNAME", "").strip()
-            if user:
-                icacls_exe = Path(os.environ.get("SYSTEMROOT", r"C:\Windows")) / "System32" / "icacls.exe"
-                if icacls_exe.is_file():
-                    with suppress(OSError, subprocess.SubprocessError):
-                        subprocess.run(  # noqa: S603
-                            [str(icacls_exe), str(path), "/inheritance:r", "/grant:r", f"{user}:(R,W,D)"],
-                            capture_output=True,
-                            text=True,
-                            timeout=3.0,
-                            check=False,
-                        )
+    def _apply_acls(path: Path, *, is_dir: bool) -> None:
+        restrict_path_permissions(path, is_dir=is_dir)
+
+    @classmethod
+    def _restrict_directory_permissions(cls, path: Path) -> None:
+        try:
+            cls._apply_acls(path, is_dir=True)
+        except (OSError, PermissionError) as exc:
+            logger.warning("Could not harden quarantine directory ACLs on %s: %s", path, exc)
+
+    @classmethod
+    def _restrict_permissions(cls, path: Path) -> None:
+        cls._apply_acls(path, is_dir=False)
 
     @staticmethod
     def _copy_exclusive_and_hash(src: Path, dest: Path) -> tuple[str, int]:
@@ -197,7 +156,7 @@ class QuarantineVault:
                             raise OSError("Short write while writing quarantine file")
                         written += n
             os.fsync(fd)
-        except Exception:
+        except (OSError, ValueError):
             os.close(fd)
             dest.unlink(missing_ok=True)
             raise
@@ -330,69 +289,68 @@ class QuarantineVault:
                 status="quarantined",
             )
 
-            with closing(self._connect()) as conn, conn:
-                conn.execute(
-                    """
-                    INSERT INTO quarantine_records (
-                        id, original_path, original_filename, volume_path, device_id,
-                        quarantine_path, sha256, size_bytes, quarantined_at,
-                        threat_classification, confidence, evidence_json, reason,
-                        status, restored_at, deleted_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    (
-                        record.id,
-                        record.original_path,
-                        record.original_filename,
-                        record.volume_path,
-                        record.device_id,
-                        record.quarantine_path,
-                        record.sha256,
-                        record.size_bytes,
-                        record.quarantined_at,
-                        record.threat_classification,
-                        record.confidence,
-                        json.dumps(record.evidence),
-                        record.reason,
-                        record.status,
-                        record.restored_at,
-                        record.deleted_at,
-                    ),
-                )
-                self._insert_audit_log(
-                    conn,
-                    actor=actor,
-                    action="quarantine.isolate",
-                    target_id=record.id,
-                    status="success",
-                    details={
-                        "original_path": record.original_path,
-                        "device_id": record.device_id,
-                        "sha256": record.sha256,
-                        "reason": record.reason,
-                    },
-                )
-        except Exception:
-            dest_path.unlink(missing_ok=True)
-            raise
-
-        try:
+            # Unlink removable source BEFORE committing DB record so crash/error cannot leave phantom DB entries
             try:
                 resolved_src.unlink()
             except PermissionError:
                 os.chmod(resolved_src, stat.S_IWRITE | stat.S_IREAD)
                 resolved_src.unlink()
-        except Exception:
-            with closing(self._connect()) as conn, conn:
-                conn.execute("DELETE FROM quarantine_records WHERE id = ?", (record.id,))
-                self._insert_audit_log(
-                    conn,
-                    actor=actor,
-                    action="quarantine.isolate",
-                    target_id=record.id,
-                    status="rolled_back",
-                    details={"original_path": record.original_path, "error": "Failed to remove original file"},
-                )
+
+            try:
+                with self._connect() as conn:
+                    conn.execute(
+                        """
+                        INSERT INTO quarantine_records (
+                            id, original_path, original_filename, volume_path, device_id,
+                            quarantine_path, sha256, size_bytes, quarantined_at,
+                            threat_classification, confidence, evidence_json, reason,
+                            status, restored_at, deleted_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            record.id,
+                            record.original_path,
+                            record.original_filename,
+                            record.volume_path,
+                            record.device_id,
+                            record.quarantine_path,
+                            record.sha256,
+                            record.size_bytes,
+                            record.quarantined_at,
+                            record.threat_classification,
+                            record.confidence,
+                            json.dumps(record.evidence),
+                            record.reason,
+                            record.status,
+                            record.restored_at,
+                            record.deleted_at,
+                        ),
+                    )
+                    self._insert_audit_log(
+                        conn,
+                        actor=actor,
+                        action="quarantine.isolate",
+                        target_id=record.id,
+                        status="success",
+                        details={
+                            "original_path": record.original_path,
+                            "device_id": record.device_id,
+                            "sha256": record.sha256,
+                            "reason": record.reason,
+                        },
+                    )
+            except sqlite3.Error:
+                # Source is already unlinked while dest_path holds triple-verified payload: try compensating restore first
+                try:
+                    self._copy_exclusive_and_hash(dest_path, resolved_src)
+                    dest_path.unlink(missing_ok=True)
+                except OSError:
+                    logger.error(
+                        "DB insert failed after source unlink; preserved verified quarantine artifact at %s",
+                        dest_path,
+                    )
+                raise
+        except (OSError, ValueError, QuarantineIntegrityError):
             dest_path.unlink(missing_ok=True)
             raise
 
@@ -403,6 +361,7 @@ class QuarantineVault:
         record_id: str,
         allowed_roots: Iterable[Path | str],
         *,
+        target_dir: Path | str | None = None,
         actor: str = "operator",
     ) -> QuarantineRecord:
         """Verify SHA-256 integrity of a quarantined artifact and restore it safely."""
@@ -430,7 +389,28 @@ class QuarantineVault:
             )
 
         resolved_roots = self._resolve_allowed_roots(allowed_roots)
-        target = Path(record.original_path)
+        if target_dir is not None:
+            raw_dest_dir = Path(target_dir)
+            if ".." in raw_dest_dir.parts:
+                raise ValueError(f"Unsafe alternate restore directory: {target_dir}")
+            if _is_reparse_point(raw_dest_dir) or raw_dest_dir.is_symlink():
+                raise ValueError(f"Alternate restore directory must not be a symlink or reparse point: {target_dir}")
+            resolved_dest_dir = raw_dest_dir.resolve(strict=False)
+            matching_dir_roots = [
+                r for r in resolved_roots if resolved_dest_dir == r or resolved_dest_dir.is_relative_to(r)
+            ]
+            if not matching_dir_roots:
+                raise ValueError(f"Alternate restore directory {resolved_dest_dir} is outside allowed removable roots")
+            matched_dir_root = max(matching_dir_roots, key=lambda p: len(p.parts))
+            self._assert_no_intermediate_reparse(raw_dest_dir, matched_dir_root)
+            try:
+                rel_sub = Path(record.original_path).relative_to(Path(record.volume_path))
+                target = resolved_dest_dir / rel_sub
+            except ValueError:
+                target = resolved_dest_dir / Path(record.original_filename).name
+        else:
+            target = Path(record.original_path)
+
         if ".." in target.parts:
             raise ValueError(f"Unsafe restore target path: {target}")
         if target.exists() or target.is_symlink():
@@ -452,25 +432,31 @@ class QuarantineVault:
             raise QuarantineIntegrityError("Restored file failed post-copy SHA-256 integrity verification")
 
         restored_at = _utc_now_iso()
-        with closing(self._connect()) as conn, conn:
-            conn.execute(
-                "UPDATE quarantine_records SET status = ?, restored_at = ? WHERE id = ?",
-                ("restored", restored_at, record_id),
-            )
-            self._insert_audit_log(
-                conn,
-                actor=actor,
-                action="quarantine.restore",
-                target_id=record_id,
-                status="success",
-                details={"restored_path": str(target), "sha256": restored_sha256},
-            )
-
+        # Keep DB transaction open until .quar unlink succeeds so failures roll back atomically
         try:
-            resolved_quar.unlink()
-        except PermissionError:
-            os.chmod(resolved_quar, stat.S_IWRITE | stat.S_IREAD)
-            resolved_quar.unlink()
+            with self._connect() as conn:
+                conn.execute(
+                    "UPDATE quarantine_records SET status = ?, restored_at = ? WHERE id = ?",
+                    ("restored", restored_at, record_id),
+                )
+                self._insert_audit_log(
+                    conn,
+                    actor=actor,
+                    action="quarantine.restore",
+                    target_id=record_id,
+                    status="success",
+                    details={"restored_path": str(target), "sha256": restored_sha256},
+                )
+                try:
+                    resolved_quar.unlink()
+                except PermissionError:
+                    os.chmod(resolved_quar, stat.S_IWRITE | stat.S_IREAD)
+                    resolved_quar.unlink()
+        except (OSError, sqlite3.Error):
+            with sqlite_connection(self.database_path) as _:
+                pass
+            target.unlink(missing_ok=True)
+            raise
 
         return record.model_copy(update={"status": "restored", "restored_at": restored_at})
 
@@ -499,7 +485,7 @@ class QuarantineVault:
                 resolved_quar.unlink()
 
         deleted_at = _utc_now_iso()
-        with closing(self._connect()) as conn, conn:
+        with self._connect() as conn:
             conn.execute(
                 "UPDATE quarantine_records SET status = ?, deleted_at = ? WHERE id = ?",
                 ("deleted", deleted_at, record_id),
@@ -520,7 +506,7 @@ class QuarantineVault:
         return self.delete_record(record_id, actor=actor)
 
     def get_record(self, record_id: str) -> QuarantineRecord | None:
-        with closing(self._connect()) as conn:
+        with self._connect() as conn:
             row = conn.execute(
                 "SELECT * FROM quarantine_records WHERE id = ?",
                 (record_id,),
@@ -528,7 +514,7 @@ class QuarantineVault:
         return self._row_to_record(row) if row is not None else None
 
     def list_records(self, status: str | None = None, limit: int = 200) -> list[QuarantineRecord]:
-        with closing(self._connect()) as conn:
+        with self._connect() as conn:
             if status:
                 rows = conn.execute(
                     "SELECT * FROM quarantine_records WHERE status = ? ORDER BY quarantined_at DESC LIMIT ?",
