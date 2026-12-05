@@ -670,9 +670,125 @@ class EventStore:
             cursor = connection.execute("DELETE FROM events")
             return cursor.rowcount
 
-    def add_many(self, events: Iterable[DeviceEvent]) -> None:
-        for event in events:
-            self.add(event)
+    def get_summary_counts(self) -> dict[str, Any]:
+        """Return exact SQL-aggregated telemetry counts without full Python row materialization."""
+        with sqlite_connection(self.database_path) as connection:
+            total_events = int(connection.execute("SELECT COUNT(*) FROM events").fetchone()[0])
+            sev_rows = connection.execute(
+                "SELECT LOWER(severity) AS sev, COUNT(*) AS cnt FROM events GROUP BY LOWER(severity)"
+            ).fetchall()
+            type_rows = connection.execute(
+                "SELECT event_type, COUNT(*) AS cnt FROM events GROUP BY event_type"
+            ).fetchall()
+            distinct_devices = int(
+                connection.execute("SELECT COUNT(DISTINCT device_id) FROM events").fetchone()[0]
+            )
+        return {
+            "total_events": total_events,
+            "distinct_devices": distinct_devices,
+            "by_severity": {str(r["sev"]): int(r["cnt"]) for r in sev_rows},
+            "by_event_type": {str(r["event_type"]): int(r["cnt"]) for r in type_rows},
+        }
+
+    def add_many(
+        self,
+        events: Iterable[DeviceEvent],
+        *,
+        app_version: str | None = APP_VERSION,
+    ) -> builtins.list[DeviceEvent]:
+        """Persist multiple events inside one atomic hash-chained SQLite transaction."""
+        batch = list(events)
+        if not batch:
+            return []
+
+        with self._lock, sqlite_connection(self.database_path) as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            last_row = connection.execute(
+                "SELECT record_hash FROM events ORDER BY rowid DESC LIMIT 1"
+            ).fetchone()
+            prev_hash = (
+                str(last_row["record_hash"])
+                if last_row is not None and last_row["record_hash"]
+                else GENESIS_HASH
+            )
+
+            existing_ids = {
+                str(r["id"]): r
+                for r in connection.execute(
+                    "SELECT * FROM events WHERE id IN (SELECT value FROM json_each(?))",
+                    (json.dumps([str(ev.id) for ev in batch]),),
+                ).fetchall()
+            }
+
+            to_insert: list[tuple[Any, ...]] = []
+            seen_in_batch: dict[str, DeviceEvent] = {}
+            persisted: builtins.list[DeviceEvent] = []
+
+            for event in batch:
+                event_id = str(event.id)
+                if event_id in existing_ids:
+                    stored_event = _row_to_event(existing_ids[event_id])
+                    if stored_event != event:
+                        raise ValueError(f"Event ID {event.id} already exists with different data")
+                    persisted.append(stored_event)
+                    continue
+                if event_id in seen_in_batch:
+                    if seen_in_batch[event_id] != event:
+                        raise ValueError(f"Event ID {event.id} already exists with different data")
+                    persisted.append(seen_in_batch[event_id])
+                    continue
+
+                time_iso = event.time.isoformat()
+                severity_val = event.severity.value
+                details_json = json.dumps(event.details, sort_keys=True)
+                resolved_scan_id = (
+                    str(event.details["scan_id"])
+                    if isinstance(event.details, dict) and event.details.get("scan_id")
+                    else None
+                )
+                record_hash = compute_record_hash(
+                    prev_hash=prev_hash,
+                    event_id=event_id,
+                    time_iso=time_iso,
+                    device_id=event.device_id,
+                    source=event.source,
+                    severity=severity_val,
+                    event_type=event.event_type,
+                    details_json=details_json,
+                    scan_id=resolved_scan_id,
+                    app_version=app_version,
+                )
+                to_insert.append(
+                    (
+                        event_id,
+                        time_iso,
+                        event.device_id,
+                        event.source,
+                        severity_val,
+                        event.event_type,
+                        details_json,
+                        resolved_scan_id,
+                        app_version,
+                        prev_hash,
+                        record_hash,
+                    )
+                )
+                prev_hash = record_hash
+                seen_in_batch[event_id] = event
+                persisted.append(event)
+
+            if to_insert:
+                connection.executemany(
+                    """
+                    INSERT INTO events (
+                        id, time, device_id, source, severity, event_type, details,
+                        scan_id, app_version, prev_hash, record_hash
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    to_insert,
+                )
+            return persisted
 
 
 class DatabaseBackupManager:
@@ -681,7 +797,7 @@ class DatabaseBackupManager:
     def __init__(self, database_path: Path | str) -> None:
         self.database_path = Path(database_path)
 
-    def verify_database(self, db_path: Path | str | None = None) -> dict[str, Any]:
+    def verify_database(self, db_path: Path | str | None = None, *, read_only: bool = False) -> dict[str, Any]:
         """Run ``PRAGMA integrity_check`` and read schema version on target SQLite file."""
         target = Path(db_path) if db_path is not None else self.database_path
         if not target.exists():
@@ -691,9 +807,15 @@ class DatabaseBackupManager:
                 "schema_version": 0,
                 "path": str(target),
             }
-        with sqlite_connection(target) as connection:
-            integrity = str(connection.execute("PRAGMA integrity_check").fetchone()[0])
-            schema_version = int(connection.execute("PRAGMA user_version").fetchone()[0])
+        if read_only:
+            uri = f"{target.resolve().as_uri()}?mode=ro"
+            with closing(sqlite3.connect(uri, uri=True, timeout=10.0)) as conn:
+                integrity = str(conn.execute("PRAGMA integrity_check").fetchone()[0])
+                schema_version = int(conn.execute("PRAGMA user_version").fetchone()[0])
+        else:
+            with sqlite_connection(target) as connection:
+                integrity = str(connection.execute("PRAGMA integrity_check").fetchone()[0])
+                schema_version = int(connection.execute("PRAGMA user_version").fetchone()[0])
         return {
             "ok": integrity.lower() == "ok",
             "integrity": integrity,
@@ -702,7 +824,7 @@ class DatabaseBackupManager:
         }
 
     def create_backup(self, destination: Path | str) -> Path:
-        """Create an atomic online SQLite backup using ``sqlite3.Connection.backup()``."""
+        """Create a self-contained single-file online SQLite backup via ``backup()``."""
         if not self.database_path.exists():
             raise FileNotFoundError(f"Source database does not exist: {self.database_path}")
 
@@ -716,16 +838,21 @@ class DatabaseBackupManager:
                 closing(sqlite3.connect(tmp_dest, timeout=15.0)) as dst_conn,
             ):
                 src_conn.backup(dst_conn)
+                dst_conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                dst_conn.execute("PRAGMA journal_mode=DELETE")
                 dst_conn.commit()
 
-            check = self.verify_database(tmp_dest)
+            check = self.verify_database(tmp_dest, read_only=True)
             if not check["ok"]:
                 raise ValueError(f"Created backup failed PRAGMA integrity_check: {check['integrity']}")
             os.replace(tmp_dest, dest)
-        except BaseException:
-            if tmp_dest.exists():
+            for sidecar in (f"{dest}-wal", f"{dest}-shm", f"{tmp_dest}-wal", f"{tmp_dest}-shm"):
                 with suppress(OSError):
-                    tmp_dest.unlink()
+                    Path(sidecar).unlink(missing_ok=True)
+        except BaseException:
+            for cleanup in (tmp_dest, Path(f"{tmp_dest}-wal"), Path(f"{tmp_dest}-shm")):
+                with suppress(OSError):
+                    cleanup.unlink(missing_ok=True)
             raise
 
         return dest

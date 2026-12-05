@@ -381,3 +381,42 @@ def test_rotating_logging_configuration_bounds_files(tmp_path: Path) -> None:
         assert parsed["level"] == "INFO"
     finally:
         close_managed_handlers(test_logger)
+
+
+def test_schema_v3_downgrade_guard_clean_backup_and_batch_ingest(tmp_path: Path) -> None:
+    import sqlite3
+    from contextlib import closing
+
+    from usb_analyzer.core.database import DatabaseBackupManager, EventStore
+    from usb_analyzer.core.events import DeviceEvent, EventSeverity
+
+    db_path = tmp_path / "v3.db"
+    store = EventStore(db_path)
+    assert store.get_schema_version() == 3
+
+    batch = [
+        DeviceEvent(
+            device_id=f"USB\\VID_0951&PID_1666\\BATCH_{i:03d}",
+            source="test",
+            severity=EventSeverity.INFO,
+            event_type="device.connected",
+            details={"idx": i},
+        )
+        for i in range(50)
+    ]
+    persisted = store.add_many(batch)
+    assert len(persisted) == 50
+    assert store.verify_chain()["valid"] is True
+    assert store.get_summary_counts()["total_events"] == 50
+
+    backup_dir = tmp_path / "backups"
+    backup_file = DatabaseBackupManager(db_path).create_backup(backup_dir / "snap.db")
+    assert backup_file.is_file()
+    assert not (backup_dir / "snap.db-wal").exists()
+    assert not (backup_dir / "snap.db-shm").exists()
+
+    # Future schema version must fail explicitly rather than corrupting newer data
+    with closing(sqlite3.connect(backup_file)) as conn, conn:
+        conn.execute("PRAGMA user_version = 999")
+    with pytest.raises(RuntimeError, match="newer than supported version"):
+        EventStore(backup_file)

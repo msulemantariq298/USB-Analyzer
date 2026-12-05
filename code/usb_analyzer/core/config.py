@@ -48,12 +48,27 @@ def get_default_data_dir() -> Path:
     return _get_os_app_data_dir().resolve()
 
 
+def _resolve_env_files() -> tuple[str, ...]:
+    """Return ordered .env candidate paths independent of process working directory."""
+    candidates: list[Path] = []
+    repo_root = get_repo_root()
+    if repo_root is not None:
+        candidates.append((repo_root / ".env").resolve())
+        candidates.append((repo_root / "code" / ".env").resolve())
+    candidates.append((_get_os_app_data_dir() / ".env").resolve())
+    cwd_env = Path(".env").resolve()
+    if cwd_env not in candidates:
+        candidates.append(cwd_env)
+    return tuple(str(path) for path in candidates)
+
+
 class Settings(BaseSettings):
     """Application settings loaded from ``USB_ANALYZER_*`` environment variables."""
 
     model_config = SettingsConfigDict(
         env_prefix="USB_ANALYZER_",
-        env_file=".env",
+        env_file=_resolve_env_files(),
+        env_file_encoding="utf-8",
         extra="ignore",
     )
 
@@ -70,9 +85,13 @@ class Settings(BaseSettings):
     api_port: int = 8000
     api_base_url: str = "http://127.0.0.1:8000"
     api_timeout_seconds: float = 5.0
-    policy_mode: str = "enforce"
+    policy_mode: str = "balanced"
     auth_enabled: bool = True
+    allow_testserver_origin: bool = False
+    session_token_ttl_seconds: int = 3600
     max_event_retention_days: int = 90
+    console_hid_self_protect: bool = True
+    host_av_scan_enabled: bool = False
     log_level: str = "INFO"
 
     @field_validator("policy_mode")
@@ -155,3 +174,92 @@ def get_settings() -> Settings:
 def clear_settings_cache() -> None:
     """Clear cached Settings instance so updated environment variables take effect."""
     get_settings.cache_clear()
+
+
+def restrict_path_permissions(path: Path, *, is_dir: bool = False) -> None:
+    """Restrict file/directory DACLs to SYSTEM, Administrators, and current owner SID.
+
+    Locale-independent via well-known SIDs (S-1-5-18, S-1-5-32-544) on Windows via
+    in-process ``win32security`` (with ``icacls`` fallback) and 0700/0600 on POSIX.
+    """
+    if os.name != "nt":
+        os.chmod(path, 0o700 if is_dir else 0o600)
+        return
+
+    try:
+        import ntsecuritycon
+        import win32api
+        import win32security
+
+        dacl = win32security.ACL()
+        inherit_flags = (
+            (ntsecuritycon.OBJECT_INHERIT_ACE | ntsecuritycon.CONTAINER_INHERIT_ACE)
+            if is_dir
+            else 0
+        )
+        access_mask = (
+            ntsecuritycon.FILE_ALL_ACCESS
+            if is_dir
+            else (
+                ntsecuritycon.FILE_GENERIC_READ
+                | ntsecuritycon.FILE_GENERIC_WRITE
+                | ntsecuritycon.DELETE
+            )
+        )
+        system_sid = win32security.ConvertStringSidToSid("S-1-5-18")
+        admins_sid = win32security.ConvertStringSidToSid("S-1-5-32-544")
+        token_handle = win32security.OpenProcessToken(
+            win32api.GetCurrentProcess(),
+            ntsecuritycon.TOKEN_QUERY,
+        )
+        try:
+            user_sid = win32security.GetTokenInformation(token_handle, win32security.TokenUser)[0]
+        finally:
+            win32api.CloseHandle(token_handle)
+
+        seen_sids: set[str] = set()
+        for sid in (system_sid, admins_sid, user_sid):
+            sid_str = win32security.ConvertSidToStringSid(sid)
+            if sid_str not in seen_sids:
+                seen_sids.add(sid_str)
+                dacl.AddAccessAllowedAceEx(win32security.ACL_REVISION, inherit_flags, access_mask, sid)
+
+        win32security.SetNamedSecurityInfo(
+            str(path),
+            win32security.SE_FILE_OBJECT,
+            win32security.DACL_SECURITY_INFORMATION | win32security.PROTECTED_DACL_SECURITY_INFORMATION,
+            None,
+            None,
+            dacl,
+            None,
+        )
+        return
+    except ImportError:
+        pass
+
+    import shutil
+    import subprocess
+
+    icacls_exe = shutil.which("icacls") or str(
+        Path(os.environ.get("SYSTEMROOT", r"C:\Windows")) / "System32" / "icacls.exe"
+    )
+    if not Path(icacls_exe).is_file():
+        return
+    suffix = "(OI)(CI)(F)" if is_dir else "(R,W,D)"
+    cmd = [
+        icacls_exe,
+        str(path),
+        "/inheritance:r",
+        "/grant:r",
+        f"*S-1-5-18:{suffix}",
+        "/grant:r",
+        f"*S-1-5-32-544:{suffix}",
+    ]
+    user = os.environ.get("USERNAME", "").strip()
+    if user and user.upper() not in ("SYSTEM", "LOCAL SERVICE", "NETWORK SERVICE"):
+        cmd.extend(["/grant:r", f"{user}:{suffix}"])
+    res = subprocess.run(cmd, capture_output=True, text=True, timeout=5.0, check=False)  # noqa: S603
+    if res.returncode != 0:
+        raise PermissionError(
+            f"Failed applying restrictive DACLs to {path}: {res.stderr.strip() or res.stdout.strip()}"
+        )

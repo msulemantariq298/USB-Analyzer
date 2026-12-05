@@ -49,6 +49,11 @@ code/data/service_pids.json
 node_modules/
 code/frontend/node_modules/
 
+# Build & packaging outputs
+/dist/
+/code/dist/
+/code/build/
+
 # Editor & agent tooling
 .vscode/
 .agents/
