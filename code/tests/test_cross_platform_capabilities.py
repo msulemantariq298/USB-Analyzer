@@ -701,7 +701,41 @@ def test_monitor_heartbeat_and_capabilities_sync(tmp_path: Path, monkeypatch: py
         ),
     )
     monkeypatch.setattr(cap_mod, "detect_os_platform", lambda: "windows")
+    monkeypatch.setattr(cap_mod, "ctypes", SimpleNamespace(WinDLL=object(), WINFUNCTYPE=object()))
     caps = cap_mod.collect_system_capabilities(settings=cfg, event_store=store, policy_mode="enforce")
     assert caps.device_monitoring.metadata["monitor_process_running"] is True
     assert caps.hid_monitoring.status == cap_mod.CapabilityState.UNAVAILABLE
     assert "Session-0" in caps.hid_monitoring.detail
+
+
+def test_win32_ctypes_helpers_cross_platform(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Validate win32_ctypes helpers work both with Windows ctypes APIs and when absent."""
+    from usb_analyzer.core.win32_ctypes import get_last_win32_error, load_windll
+
+    # Simulate non-Windows ctypes where WinDLL and get_last_error are undefined.
+    monkeypatch.setattr(
+        "usb_analyzer.core.win32_ctypes.ctypes",
+        SimpleNamespace(),
+    )
+    assert get_last_win32_error() == 0
+    with pytest.raises(OSError):
+        load_windll("kernel32")
+
+    # Simulate Windows ctypes where WinDLL and get_last_error exist.
+    calls: list[tuple[str, bool]] = []
+
+    def _fake_windll(name: str, use_last_error: bool = False) -> dict[str, Any]:
+        calls.append((name, use_last_error))
+        return {"dll": name, "use_last_error": use_last_error}
+
+    monkeypatch.setattr(
+        "usb_analyzer.core.win32_ctypes.ctypes",
+        SimpleNamespace(WinDLL=_fake_windll, get_last_error=lambda: 123),
+    )
+    assert load_windll("user32") == {"dll": "user32", "use_last_error": True}
+    assert load_windll("cfgmgr32", use_last_error=False) == {
+        "dll": "cfgmgr32",
+        "use_last_error": False,
+    }
+    assert calls == [("user32", True), ("cfgmgr32", False)]
+    assert get_last_win32_error() == 123

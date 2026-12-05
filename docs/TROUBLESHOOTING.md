@@ -6,122 +6,75 @@
 
 - **Symptom**: `/api/v1/capabilities` reports `enforcement.status == "DEGRADED"`, `can_block_ports == false`, or alerts show `Block Failed (Administrator Privileges Required)`.
 - **Cause**:
-  - On Windows, `pnputil.exe /disable-device` requires Administrator elevation (`is_process_admin() == True`).
+  - On Windows, `pnputil.exe /disable-device` requires Administrator elevation (`is_process_admin() == True`). `WindowsPnpUtilBlocker` also probes `cfgmgr32` `CM_Get_DevNode_Status` so already-enabled devices skip redundant `/enable-device` calls and disconnected nodes report clean errors.
   - On Linux, writing `/sys/bus/usb/devices/*/authorized` requires root (`euid == 0`) or `udev` write permission (`0664` for group `usb_analyzer` via `99-usb-analyzer.rules`).
 - **Remediation**:
   - **Windows**: Start USB Analyzer from an elevated Administrator PowerShell/Command Prompt, or install Scheduled Tasks via [`deploy/windows/install_service.ps1`](../deploy/windows/install_service.ps1) (`RunLevel Highest`).
-  - **Linux**: Verify `99-usb-analyzer.rules` is loaded (`sudo udevadm control --reload-rules && sudo udevadm trigger`), confirm `usb-analyzer` user belongs to `usb_analyzer`, and verify `ls -l /sys/bus/usb/devices/*/authorized`.
-  - If you only want passive observation, switch Policy Mode to `audit_only` in Settings or `USB_ANALYZER_POLICY_MODE=audit_only`.
+  - **Linux**: Verify `99-usb-analyzer.rules` is loaded (`sudo udevadm control --reload-rules && sudo udevadm trigger`), confirm `usb-analyzer` belongs to `usb_analyzer`, and verify `ls -l /sys/bus/usb/devices/*/authorized`.
+  - If you only need visibility without port blocking, set `USB_ANALYZER_POLICY_MODE=balanced` (default) or `audit_only`.
 
 ---
 
 ## 2. HID BadUSB Detection Shows `INACTIVE`, `DEGRADED`, or `UNAVAILABLE`
 
 - **Symptom**: `/api/v1/capabilities` reports `hid_monitoring.status != "ACTIVE"`.
-- **Expected Truthful Behavior**:
-  - In standalone API mode (no monitor process running), `hid_monitoring.status` is `INACTIVE`.
-  - When the monitor is running out-of-process, the API process reports `DEGRADED` (`"Monitor process is running; Windows Raw Input timing hook executes in the detached monitor process..."`) because the API process cannot directly verify the monitor's desktop `HWND` message pump. Check `<log_dir>/monitor.log` for `"HID BadUSB backend active: windows_raw_input"` or `"linux_evdev"`.
-- **Windows Session 0 Isolation**:
-  - If installed with `install_service.ps1 -RunAsSystem`, the monitor executes in Session 0 (`NT AUTHORITY\SYSTEM`), where Windows blocks `WM_INPUT` desktop keyboard sinks. Reinstall without `-RunAsSystem` so `USBAnalyzerMonitor` runs in the interactive user's elevated session (`AtLogOn`).
-- **Linux `evdev` Permission Denied**:
-  - `capabilities.py` checks `importlib.util.find_spec("evdev")` and `os.access("/dev/input/event*", os.R_OK)`.
-  - Ensure `code[linux]` extras are installed (`pip install "./code[linux]"`), verify `/dev/input/event*` exists, and confirm the service user is in the `input` / `usb_analyzer` groups with `99-usb-analyzer.rules` active.
+- **Cause & Expected Truthful Reporting**:
+  - In standalone API mode (monitor not running), `hid_monitoring.status` is `INACTIVE`.
+  - When the monitor is running interactively out-of-process, `monitor_heartbeat` propagates live HID status cleanly (`DEGRADED` when running out-of-process until live desktop hook state reports ready; check `<log_dir>/monitor.log` for `"HID BadUSB backend active"`).
+  - Under Windows Session 0 (`install_service.ps1 -RunAsSystem`), `monitor_heartbeat` propagates Session-0 `UNAVAILABLE` directly to `/api/v1/capabilities`.
+- **Remediation**:
+  - Reinstall without `-RunAsSystem` so `USBAnalyzerMonitor` runs in the interactive user's elevated desktop session (`AtLogOn`), where `WM_INPUT` can inspect hardware timing (`hDevice > 0`).
+  - On Linux, ensure `code[linux]` (`evdev`, `pyudev`) is installed, `/dev/input/event*` is readable via `input`/`usb_analyzer` ACLs (`99-usb-analyzer.rules`), and hot-plug udev events are enabled.
 
 ---
 
-## 3. Windows COM / WMI Errors or Polling Fallback
+## 3. Windows SetupAPI / WMI COM Errors or Polling Fallback
 
-- **Symptom**: `monitor.log` shows `Win32_DeviceChangeEvent watcher unavailable ... falling back to interval polling`, or WMI packages missing.
-- **Cause**: Missing `wmi`/`pywin32` packages, WMI `Winmgmt` service stopped, or transient COM apartment failure.
-- **Remediation**:
-  - Verify `wmi` and `pythoncom` import inside the venv:
-    ```powershell
-    .\venv\Scripts\python.exe -c "import wmi, pythoncom; print('WMI OK')"
-    ```
-  - Check Windows Management Instrumentation service:
-    ```powershell
-    sc.exe query Winmgmt
-    ```
-  - Note: `WindowsDeviceInventoryService` automatically falls back to `1.0s` interval polling with a `30.0s` retry cooldown if `Win32_DeviceChangeEvent` fails, so device detection continues working even during transient WMI event subscription hiccups.
+- **Symptom**: `monitor.log` notes WMI fallback or slow enumeration.
+- **Details**: USB Analyzer uses fast Win32 `setupapi.dll` + `cfgmgr32.dll` (`~31 ms`) paired with COM STA `WMI` (`Win32_DeviceChangeEvent` on `usb-wmi-events`) and automatic `1.0s` interval polling fallback.
+- **Remediation**: Verify `pywin32` / `wmi` imports in the venv and confirm Windows `Winmgmt` service is running (`sc.exe query Winmgmt`) if WMI fallback is ever needed.
 
 ---
 
-## 4. `start_usb_analyzer.bat` Fails on Missing `dist/index.html` or Missing Virtualenv
+## 4. Storage Scans Report `unable_to_scan` or `partially_scanned`
 
-- **Symptom**: `start_usb_analyzer.bat` exits with code `1` complaining about missing Python venv or missing `code\usb_analyzer\api\static\dist\index.html`.
-- **Remediation**:
-  - **Missing venv**: Create either `code\.venv` or root `venv`:
-    ```powershell
-    py -3.12 -m venv code\.venv
-    .\code\.venv\Scripts\python.exe -m pip install -e ".\code[dev]"
-    ```
-  - **Missing `dist/index.html` without Node.js**: Restore the tracked `code/usb_analyzer/api/static/dist/` directory from git, OR install Node.js 20+ and build:
-    ```powershell
-    cd code\frontend
-    npm ci
-    npm run build
-    ```
+- **Symptom**: A scanned USB drive or archive reports `unable_to_scan` or `partially_scanned` instead of `informational` (`0/100 SAFE`).
+- **Cause**: Password-protected/encrypted `.zip`/`.7z`/`.rar` containers, corrupted/truncated archives, `.iso`/`.img` disk images, oversized archives exceeding decompression bounds, NTFS Alternate Data Stream read errors, or OS real-time AV file locks (`WinError 225`) prevent full payload inspection, so USB Analyzer intentionally refuses to declare `0/100 SAFE`.
+- **Remediation**: Inspect flagged files under **Hardware & Files -> Files -> Details** (**File Forensic Inspection** modal); isolate (`Isolate`) or avoid executing unverified encrypted/truncated payloads from untrusted USB drives.
 
 ---
 
-## 5. `stop_usb_analyzer.bat` Reports Processes Still Active
+## 5. Quarantine Restore Fails Due to Changed Drive Letter
 
-- **Symptom**: `stop_usb_analyzer.bat` exits with `1` and prints `[ERROR] USB Analyzer processes remain active`.
-- **Cause**: The API or monitor process was started in an elevated Administrator shell or via `USBAnalyzerAPI` / `USBAnalyzerMonitor` Scheduled Tasks, so an unelevated `stop_usb_analyzer.bat` gets `psutil.AccessDenied` when attempting termination.
-- **Remediation**:
-  - Run `stop_usb_analyzer.bat` from an **Administrator** prompt, OR stop the Scheduled Tasks cleanly:
-    ```powershell
-    Stop-ScheduledTask -TaskName USBAnalyzerMonitor, USBAnalyzerAPI
-    ```
+- **Symptom**: Original removable drive letter (`E:\`) is unmounted or mounted under a different drive (`F:\`).
+- **Remediation**: In **Quarantine Vault -> Restore** (**Restore Quarantined Artifact?**), enter a new destination folder on any currently mounted removable USB root inside **Alternate Removable USB Directory (Optional Cross-Drive Restore)** (or pass `target_dir` in `POST /api/v1/quarantine/{id}/restore`). Host system drives (`C:\`) and symlinks/reparse points remain strictly rejected.
 
 ---
 
-## 6. Offline Event Spool Backlog (`event_queue_health == DEGRADED`)
+## 6. `start_usb_analyzer.bat` / `stop_usb_analyzer.bat` Errors
 
-- **Symptom**: `/api/v1/capabilities` shows `event_queue_health.status == "DEGRADED"` and `spooled_events > 0`.
-- **Cause**: The monitor generated events while the API server was offline, unreachable (`USB_ANALYZER_API_BASE_URL` mismatch), or returning HTTP `401` (mismatched `.api_token` paths between monitor and API!).
-- **Remediation**:
-  - Confirm API and monitor share the exact same `USB_ANALYZER_DATA_DIR` / `USB_ANALYZER_AUTH_TOKEN_PATH` and `USB_ANALYZER_API_BASE_URL`.
-  - Inspect `<log_dir>/monitor.log` and `<log_dir>/api.log`.
-  - Once the API is reachable with matching token, `ResilientEventSink` flushes up to `50` spooled events per batch automatically in FIFO order on the next monitor cycle.
+- **Missing venv / `dist/index.html`**: Create `code\.venv` or `venv` and install `-e ".\code[dev]"`; build frontend in `code\frontend` with `npm ci && npm run build`.
+- **Processes remain active after `stop_usb_analyzer.bat`**: Run `stop_usb_analyzer.bat` from an **Administrator** prompt (required to terminate elevated monitor/Scheduled Task PIDs), or run `Stop-ScheduledTask -TaskName USBAnalyzerMonitor, USBAnalyzerAPI`.
 
 ---
 
 ## 7. `401 Unauthorized` or `403 Forbidden` on API / WebSocket Requests
 
-- **403 `Forbidden Origin header` / `Cross-site request blocked`**:
-  - Ensure requests originate from loopback (`http://127.0.0.1:8000`, `http://localhost:8000`, `http://[::1]:8000`, or Vite dev server `http://localhost:5173`). Foreign origins and `Origin: null` are always rejected.
-- **401 `Unauthorized`**:
-  - For scripts/CLI: pass `X-API-Token: <contents of data/.api_token>` or `Authorization: Bearer <token>`.
-  - For browser/custom UI clients: first call `GET /api/v1/auth/session` (with cookies enabled) and send the returned `csrf_token` in `X-CSRF-Token`.
-  - For WebSockets (`/api/v1/ws/telemetry`): authenticate via the `usb_analyzer_session` cookie OR send `{"type": "auth", "token": "<api_token>"}` as the first frame within `5` seconds. Query-string tokens (`?token=...`) are intentionally ignored.
-- **403 on `/api/v1/storage/scan` or `/api/v1/quarantine`**:
-  - Storage scanning and quarantine refuse host paths (including `C:\`), paths outside independently discovered mounted removable USB volumes, symlinks/reparse points, and `..` traversal. In `audit_only` mode, all quarantine mutations return `403`.
+- **403 `Forbidden Origin header` / `Cross-site request blocked`**: Only same-origin loopback origins (`127.0.0.1`, `localhost`, `::1` matching API or Vite dev port) are allowed in production (`"testserver"` is blocked unless `USB_ANALYZER_ALLOW_TESTSERVER=1` during automated tests, and omitted-port URLs are checked against `80`/`443`).
+- **401 `Unauthorized`**: All `16` sensitive GET plus `12` POST and `3` DELETE routes require `X-API-Token` / `Authorization: Bearer` (from `.api_token`) OR HMAC-signed `usb_analyzer_session` cookie (expires every `3600s` by default) + matching `X-CSRF-Token`. Browser tabs refresh expired sessions automatically.
+- **WebSockets (`/api/v1/ws/telemetry`)**: Authenticate via cookie or first-frame `{"type": "auth", "token": "<api_token>"}` within `5s`; query-string tokens are ignored.
 
 ---
 
-## 8. SQLite Database Integrity or Hash-Chain Verification Errors
+## 8. SQLite Integrity, Schema Downgrade, Backup & Retention Issues
 
-- **Symptom**: `/api/v1/health` reports `database_ok: false` or `/api/v1/events/integrity` reports `valid: false` with non-empty `broken_ids`.
-- **Diagnosis**:
-  - Inspect `<data_dir>/usb_analyzer.db` via [`deploy/windows/upgrade_backup.ps1`](../deploy/windows/upgrade_backup.ps1) (without `-RunMigrations`) or `DatabaseBackupManager.verify_database()`.
-  - If `valid: false` in `verify_chain()`, an unprivileged/out-of-band edit altered rows in `events`, or legacy migration did not run.
-- **Remediation**:
-  - Restore the most recent verified backup from `<data_dir>/backups/` using `DatabaseBackupManager.restore_backup()` while services are stopped (see [DEPLOYMENT.md](DEPLOYMENT.md#6-online-sqlite-backup--restore)).
+- **Integrity or Hash-Chain Errors (`database_ok: false` / `valid: false`)**: Verify with `upgrade_backup.ps1` and restore a clean snapshot via **Settings -> Database Integrity, Retention & Recovery** or `POST /api/v1/database/restore` (after verifying `PRAGMA integrity_check`).
+- **Schema Version Newer Than Application**: Opening a `v4+` database in `v3` raises an explicit downgrade protection error (`RuntimeError`) to prevent silent corruption—upgrade USB Analyzer or restore a `v3`-compatible backup.
+- **Large Event Database**: Use **Prune Events Older Than (Days)** -> **Purge Old Events** in Settings (or `POST /api/v1/system/retention/purge`) to purge events older than configured retention days while preserving clean hash-chain continuity from genesis.
 
 ---
 
-## 9. Pytest Symlink Skips & Chromium / Playwright E2E Setup
+## 9. Pytest Symlink Skips & Playwright Chromium
 
-- **`2 skipped` in `pytest` on Windows (`WinError 1314`)**:
-  - `test_storage_scanner.py` skips two directory-symlink fixture tests when running without Windows Developer Mode or `SeCreateSymbolicLinkPrivilege` (Administrator). Enabling Windows Developer Mode or running pytest elevated executes those symlink checks.
-- **Playwright Chromium Setup (`test_e2e_browser.py`)**:
-  - `code/tests/test_e2e_browser.py` launches headless Chromium via `playwright` (`code[dev]` in `code/pyproject.toml`). If Playwright reports a missing browser executable, install Chromium first:
-    ```powershell
-    # Windows
-    .\venv\Scripts\python.exe -m playwright install chromium
-    ```
-    ```bash
-    # Linux (CI / Ubuntu)
-    uv run --frozen playwright install --with-deps chromium
-    ```
+- **`2 skipped` in `pytest` on Windows (`WinError 1314`)**: `test_storage_scanner.py` lines `106` & `150` skip directory symlink tests on unprivileged Windows accounts without Developer Mode / `SeCreateSymbolicLinkPrivilege`.
+- **Playwright Chromium**: Install once via `.\venv\Scripts\python.exe -m playwright install chromium` (Linux CI: `uv run --frozen playwright install --with-deps chromium`).

@@ -8,36 +8,37 @@ This threat model documents the assets, trust boundaries, concrete defensive con
 
 | Asset / Surface | Security Goal | Trust Boundary |
 | :--- | :--- | :--- |
-| **Host OS & User Session** | Prevent unauthorized USB peripherals, BadUSB keystroke injection, and removable-media malware execution | Physical USB port -> OS PnP/udev -> Monitor process |
-| **Typed Keystroke Confidentiality** | Detect automated keystroke injection without ever logging user keystrokes | HID hardware -> `WM_INPUT` / `evdev` -> `KeystrokeDynamicsTracker` |
-| **Removable Storage & Host Filesystem** | Inspect USB files read-only; isolate suspicious files strictly within removable roots without path traversal or symlink escape | Untrusted removable filesystem -> `StorageScanService` -> `QuarantineVault` |
-| **Forensic Telemetry & Audit Log** | Preserve complete, tamper-evident SQLite history and quarantine custody records | Local non-admin users / accidental DB edits vs `usb_analyzer.db` |
-| **Local Control Plane & Web Console** | Prevent remote or cross-origin web pages from reading quarantine/audit data or mutating policy/ports | Browser tabs / local processes -> FastAPI (`127.0.0.1:8000`) |
+| **Host OS & User Session** | Prevent unauthorized USB peripherals, BadUSB keystroke injection, and removable-media malware execution without self-lockout | Physical USB port -> OS PnP/`udev` -> Monitor process |
+| **Typed Keystroke Confidentiality** | Detect automated keystroke injection without ever logging user keystrokes or misattributing software-injected input | HID hardware -> `WM_INPUT` / `evdev` -> `KeystrokeDynamicsTracker` |
+| **Removable Storage & Host Filesystem** | Inspect USB files read-only; fail closed on unreadable/encrypted archives; isolate suspicious files strictly within removable roots without traversal or symlink escape | Untrusted removable filesystem -> `StorageScanService` -> `QuarantineVault` |
+| **Forensic Telemetry & Audit Log** | Preserve complete, tamper-evident SQLite v3 history, verified clean backups, and quarantine custody records under restrictive OS DACLs | Local non-admin users / unprivileged edits vs `usb_analyzer.db` |
+| **Local Control Plane & Web Console** | Authenticate every sensitive endpoint and WebSocket while blocking cross-origin / CSWSH / XSS / test-origin leaks | Browser tabs / local processes -> FastAPI (`127.0.0.1:8000`) |
 
 ---
 
-## 2. Non-Keylogging HID Privacy Model
+## 2. Non-Keylogging HID Privacy Model & Safe Rollout
 
-Keystroke injection detection requires timing visibility across keyboards, which creates a potential privacy risk if implemented naively. USB Analyzer enforces a strict non-keylogging invariant (`code/usb_analyzer/hid_detector/detector.py`, `tracker.py`):
+USB Analyzer enforces strict non-keylogging and anti-lockout invariants (`code/usb_analyzer/hid_detector/detector.py`, `tracker.py`, `device_monitor/monitor.py`):
 
 1. **Immediate Ephemeral Salted Hashing**:
-   - `WindowsRawInputBackend` creates a 16-byte random salt per instance (`secrets.token_bytes(16)`) and hashes `(MakeCode, VKey, Flags & 0x06)` using `hashlib.blake2b(..., digest_size=8)`.
-   - `LinuxEvdevBackend` hashes `ev.code` with a random 16-byte per-instance salt via BLAKE2b (`digest_size=8`).
-   - `KeystrokeDynamicsTracker` applies a second ephemeral 16-byte salt (`_hash_key_token`) before storing `KeystrokeMetric(timestamp, key_token)`.
+   - `WindowsRawInputBackend` and `LinuxEvdevBackend` hash scancodes / `ev.code` immediately using ephemeral 16-byte per-instance BLAKE2b keys, and `KeystrokeDynamicsTracker` applies a second per-tracker 16-byte salt before storing `KeystrokeMetric(timestamp, key_token)`.
    - Plaintext Unicode characters (`ToUnicode`, `MapVirtualKey`, X11 keysyms) are **never** translated, logged, persisted in SQLite, or transmitted over HTTP/WebSockets.
-2. **Timing & Cadence Signals Only**:
-   - Tracks sliding-window inter-keystroke intervals (`window_size = 15`, `burst_threshold_cps = 22.0`, `max_avg_iki_ms = 45.0`, `robotic_std_dev_ms = 8.0`).
-   - Filters human single-key holding / OS typematic auto-repeat via `is_auto_repeat` flags (`ev.value == 2` on Linux) and `min_distinct_transitions = 3`, `min_distinct_keys = 2`.
-3. **Hardware Attribution**:
-   - Uses Windows `GetRawInputDeviceInfoW(RIDI_DEVICENAME)` + PnP handle parsing and Linux `evdev` `dev.phys` / `vendor` / `product` / `uniq` so alerts isolate only the offending USB device handle (`device_attribution_method`).
+2. **Timing Cadence & Short-Burst Detection**:
+   - Detects both sustained high-CPS robotic streams (`window_size = 15`, `burst_threshold_cps = 22.0`, `max_avg_iki_ms = 45.0`, `robotic_std_dev_ms = 8.0`) and short `8`-key robotic injection bursts (`<= 3.0 ms` std dev, `< 20.0 ms` avg IKI, distinct non-repeat transitions).
+   - Filters OS auto-repeat events (`is_auto_repeat` / `ev.value == 2`) cleanly to prevent false positives on sustained human key presses or barcode scans where applicable.
+3. **`hDevice == 0` Synthetic Input Isolation & Safe Console HID Self-Protection**:
+   - Win32 Raw Input `SendInput`/RDP frames with `hDevice == 0` are attributed strictly to `"SOFTWARE\\UNATTRIBUTED_INPUT"`—never falsely blaming or blocking the user's primary physical keyboard (`registered[-1]`).
+   - Safe default `policy_mode = "balanced"` with `console_hid_self_protect = true` safeguards active baseline console keyboards/mice connected at startup against accidental PnP port lockout.
+4. **Twin-Device & Missing-Serial Spoof Precision**:
+   - `detect_spoofed_identity()` checks observed serials against `expected_serials` collected across all matching `(VID, PID)` whitelist entries so legitimate twin devices are allowed cleanly, while empty/placeholder serials emit `serial_omitted_or_placeholder` rather than bypassing validation.
 
 ---
 
-## 3. Tamper-Evidence Boundary (SQLite SHA-256 Hash Chain)
+## 3. Tamper-Evidence Boundary (SQLite v3 SHA-256 Hash Chain)
 
-- Every row inserted into `events` computes `record_hash = SHA256(canonical_json(prev_hash, id, time, device_id, source, severity, event_type, details, scan_id, app_version))` inside a `BEGIN IMMEDIATE` transaction (`core/migrations.py`, `core/database.py`).
-- `GENESIS_HASH = "0" * 64` anchors row 1; `/api/v1/events/integrity` runs `EventStore.verify_chain()` to flag missing/broken links (`broken_ids`).
-- **Explicit Security Boundary**: As documented in `EventStore.verify_chain()`, SHA-256 hash chaining provides **tamper-evidence** against accidental database corruption or unprivileged partial SQL modifications. It **does not** provide hardware-enforced immutability or WORM protection against a privileged local attacker running as `SYSTEM` or `root` who controls the host OS and can rewrite the entire SQLite file and recompute the chain from genesis. (For enterprise immutability, ship `data/logs/*.log` JSON lines or periodic verified backups off-host.)
+- Every row inserted into `events` (single or batch `add_many`) computes `record_hash = SHA256(canonical_json(prev_hash, id, time, device_id, source, severity, event_type, details, scan_id, app_version))` inside a `BEGIN IMMEDIATE` transaction (`core/migrations.py`, `core/database.py`).
+- `GENESIS_HASH = "0" * 64` anchors row 1; `/api/v1/events/integrity` runs `EventStore.verify_chain()` to flag missing or altered links (`broken_ids`). Opening a database with `PRAGMA user_version > 3` raises an explicit downgrade protection `RuntimeError`.
+- **Explicit Security Boundary**: SQLite SHA-256 hash chaining provides **tamper-evidence** against accidental database corruption or unprivileged partial SQL edits. It **does not** stop a privileged local attacker with `SYSTEM` or `root` control who can rewrite the entire database file and recompute all hashes from genesis.
 
 ---
 
@@ -45,49 +46,33 @@ Keystroke injection detection requires timing visibility across keyboards, which
 
 | Mechanism | Timing / Layer | Privilege Required | Security Limit |
 | :--- | :--- | :--- | :--- |
-| **Windows `pnputil /disable-device`** (`WindowsPnpUtilBlocker`) | **Post-connection** (after PnP bus enumeration & initial driver binding) | Administrator (`is_process_admin()`) | Validated via `is_valid_windows_usb_device_id()` (blocks `USB\ROOT_HUB*`, PCI, non-USB paths, shell metacharacters). Cannot stop sub-second BadUSB payloads injected during initial HID enumeration before the monitor loop completes its `pnputil` call. |
-| **Linux `sysfs` `authorized=0`** (`LinuxSysfsBlocker`) | USB core `authorized` attribute (`pre-driver` interface binding when de-authorized before probe, or post-discovery de-authorization) | `root` (`euid=0`) or `usb_analyzer` udev ACL (`0664` on `authorized`) | Validated via `extract_linux_usb_port()` (`^[0-9]+-[0-9]+(\.[0-9]+)*$`). Does not protect against electrical hardware attacks or malicious DMA if host IOMMU/VT-d is disabled. |
-| **IOMMU / Firmware USB Guard / USB Killer** | Hardware / PCIe / Kernel boot boundary | BIOS / Kernel | **Out of scope** for user-space Python tooling; rely on OS Kernel DMA Protection (`VT-d`/`AMD-Vi`), BIOS USB port disablement, and physical port blockers where pre-enumeration hardware threats are unacceptable. |
+| **Windows `pnputil /disable-device` + `cfgmgr32`** (`WindowsPnpUtilBlocker`) | **Post-connection** (after PnP bus enumeration & initial driver binding) | Administrator (`is_process_admin()`) | Validated via `is_valid_windows_usb_device_id()`; verifies live `CM_Get_DevNode_Status` & multi-locale errors. Cannot stop sub-second BadUSB payloads injected prior to monitor enforcement. |
+| **Linux `sysfs` `authorized=0`** (`LinuxSysfsBlocker`) | USB core `authorized` attribute | `root` (`euid=0`) or `usb_analyzer` udev ACL (`0664` on `authorized`) | Validated via `extract_linux_usb_port()`; protects non-root daemon via dedicated `usb_analyzer` group (`99-usb-analyzer.rules`). Cannot block electrical or pre-IOMMU DMA attacks if VT-d/AMD-Vi is off. |
+| **IOMMU / Kernel Filter Drivers / USB Killer** | Hardware / PCIe / Signed WDM Driver | BIOS / Kernel / EV Cert | **Out of scope** for user-space Python tooling without signed kernel drivers (`WHQL`/`WDK`). |
 
 ---
 
-## 5. Quarantine Vault & Scanner Path / TOCTOU Defenses
+## 5. Quarantine Vault, Archive Hardening & Host ACL Defenses
 
-`QuarantineVault` (`storage_scanner/quarantine.py`) and `scan_path` (`storage_scanner/scanner.py`) defend against host-escape, symlink/junction attacks, and file-swap TOCTOU races:
-
-1. **Read-Only Scanning & `audit_only` Refusal**:
-   - `scan_path()` opens files read-only (`rb`) and never unlinks or modifies media.
-   - `QuarantineVault.quarantine_file()` raises `PermissionError` (API HTTP `403`) if `policy_mode == "audit_only"`.
-2. **Removable-Root Containment**:
-   - `/api/v1/storage/scan` and `/api/v1/quarantine` obtain `allowed_roots` independently from `get_mounted_usb_volumes()`, explicitly skipping Windows `SYSTEMDRIVE` (`C:\`) and checking `_is_reparse_point()`.
-   - Source paths containing `..` traversal or outside `allowed_roots` are rejected (`ValueError` -> HTTP `400`/`403`).
-3. **Symlink & NTFS Reparse-Point / Junction Blocking**:
-   - Rejects `stat.S_ISLNK` and Windows `FILE_ATTRIBUTE_REPARSE_POINT` (`0x400`) on the target file, every `allowed_root`, and every intermediate parent directory (`_assert_no_intermediate_reparse`) up to the removable root.
-   - `scan_path()` likewise skips reparse points during directory traversal.
-4. **Atomic Copy & Triple SHA-256 Verification**:
-   - Computes pre-copy `sha256` and `size`.
-   - Creates destination `<quarantine_dir>/<uuid>.quar` using `os.open(..., os.O_WRONLY | os.O_CREAT | os.O_EXCL)` + `os.fsync(fd)` and applies `0o600` / Windows `icacls` user-only ACLs.
-   - Re-hashes persisted `.quar` file and asserts `copied_sha256 == pre_sha256 == persisted_sha256` and `copied_size == pre_size` before inserting SQLite `quarantine_records` + `audit_log` and unlinking the original file (rolling back DB and `.quar` if unlink fails).
-   - `restore_file()` verifies `quarantine_records` containment, checks SHA-256 against `record.sha256`, refuses to overwrite existing files (`FileExistsError` -> HTTP `409`), and verifies post-copy SHA-256 on the mounted removable root.
-5. **Bounded ZIP Archive & CSV Formula Defenses**:
-   - ZIP inspection in `SignatureEngine._scan_zip_stream()` enforces `max_members = 64`, `max_total_bytes = 8 MiB`, `max_ratio = 100.0`, `max_depth = 2`, flagging `zip_bomb_blocked`, `zip_slip_path_traversal`, and `archive_limit_exceeded`.
-   - `/api/v1/reports/events.csv` prefixes dangerous spreadsheet formula characters (`=`, `+`, `-`, `@`, `\t`, `\r`) via `csv_safe_cell()`.
+1. **Read-Only Scanning, Fail-Closed Archives & `audit_only` Refusal**:
+   - `scan_path()` never modifies scanned files; `QuarantineVault` refuses all mutations (`403`) in `audit_only`.
+   - Encrypted ZIPs (bit flag `0x1`), corrupted/truncated ZIP/TAR payloads, `.iso`/`.img` containers, and unreadable/locked files emit **`unable_to_scan` / `partially_scanned`** with non-zero warning score instead of masquerading as `0/100 SAFE`.
+   - Inspects `.zip`, `.tar`/`.tgz`/`.tar.gz`, OOXML containers (bounded members/bytes/compression ratio against zip bombs and ZipSlip), ISO-9660 signatures (`36 KiB` header read), NTFS Alternate Data Streams (`zone.identifier` / hidden payloads), and `>5 MiB` file tails.
+2. **Removable-Root Containment & Cross-Drive Restore**:
+   - `/api/v1/storage/scan`, `/api/v1/quarantine`, and `/api/v1/quarantine/{id}/restore` validate `allowed_roots` independently via `get_mounted_usb_volumes()`, explicitly skipping Windows `SYSTEMDRIVE`, rejecting `..` traversal, symlinks (`S_ISLNK`), and NTFS reparse points / junctions across target paths and all intermediate parents (`_assert_no_intermediate_reparse`, including dangling symlinks).
+   - Restore verifies `_is_reparse_point(target_dir)` prior to resolution, validates post-copy SHA-256, and supports explicit `target_dir` when a removable drive remounts on a new drive letter/mount point while rejecting non-removable destinations.
+   - `quarantine_file()` unlinks the removable source file **before** committing the `quarantine_records` DB row (attempting compensating restore of the verified `.quar` artifact if DB insertion fails), preventing phantom database records when unlinking fails.
+3. **Host File Permissions (`restrict_path_permissions`)**:
+   - Applies strict ACLs to `.api_token`, databases, logs, and quarantine paths using native `win32security` well-known SIDs (`S-1-5-18` `SYSTEM`, `S-1-5-32-544` `Administrators`, and current owner token SID with `PROTECTED_DACL_SECURITY_INFORMATION`, `icacls` fallback) on Windows and `0600`/`0700` on POSIX, eliminating inherited `BUILTIN\Users:(F)` access.
 
 ---
 
-## 6. Local API, Origin, CSRF, Rate Limiting & WebSocket Security
+## 6. Local API, Origin, CSRF, TTL Sessions & WebSocket Security
 
 Implemented in `code/usb_analyzer/api/security.py` and `code/usb_analyzer/api/main.py`:
 
-- **Loopback Binding & Origin/Fetch-Metadata Guard**:
-  - Defaults to `127.0.0.1:8000`.
-  - Middleware rejects any request with an `Origin` header whose scheme is not `http`/`https`, contains credentials/paths, or whose host is outside `ALLOWED_ORIGIN_HOSTS = {"127.0.0.1", "localhost", "::1", "testserver"}` (HTTP `403`).
-  - Blocks `Sec-Fetch-Site: cross-site` requests (HTTP `403`) except top-level non-API `GET` navigation (`sec-fetch-mode == "navigate"`).
-- **HTTP Security Headers**: Every response attaches `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: strict-origin-when-cross-origin`, `Cross-Origin-Resource-Policy: same-origin`, `Cache-Control: no-cache, no-store, must-revalidate`, and `Vary: Sec-Fetch-Dest, Sec-Fetch-Mode, Sec-Fetch-Site`.
-- **Dual Authentication Model** (when `USB_ANALYZER_AUTH_ENABLED=true`):
-  - **Machine/Monitor Clients**: `X-API-Token` or `Authorization: Bearer <token>` validated in constant time (`secrets.compare_digest`) against `<data_dir>/.api_token` (bootstrapped via `secrets.token_urlsafe(32)` at `0600` / `icacls` user-only ACL).
-  - **Browser Dashboard Sessions**: `GET /api/v1/auth/session` mints an HMAC-SHA256-signed `HttpOnly; SameSite=Lax` cookie (`usb_analyzer_session`) and a bound `csrf_token`. Protected routes require **both** the cookie and matching `X-CSRF-Token` header; cookie alone returns HTTP `401`.
-- **WebSocket Telemetry Security (`/api/v1/ws/telemetry`)**:
-  - Rejects missing or non-loopback `Origin` and `Sec-Fetch-Site: cross-site` before `accept()` (close `1008`).
-  - Authenticates via `HttpOnly` session cookie OR a first-frame JSON auth message `{"type": "auth", "token": "<api_token>"}` within `WS_AUTH_TIMEOUT_SECONDS = 5.0`. Query-string tokens (`?token=...`) and `Sec-WebSocket-Protocol` tokens are **never** accepted.
-- **Sliding-Window Rate Limiting**: `SlidingWindowRateLimiter` (`max_requests = 60`, `window_seconds = 60.0`) guards mutating/expensive endpoints (`events.clear`, `devices.block`, `devices.allow`, `devices.scan`, `storage.scan`, `quarantine.*`, `database.backup`, `policy.*`), returning HTTP `429` with `Retry-After`.
+- **Production Origin & Loopback Port Guard**: Rejects foreign `Origin` headers, `Origin: null`, non-loopback hosts, unexpected loopback ports (resolving omitted ports via `80`/`443` scheme defaults against allowed ports `{api_port, 5173, 4173}`), and `Sec-Fetch-Site: cross-site` requests (`403`). `"testserver"` is **removed** from default `ALLOWED_ORIGIN_HOSTS` and gated strictly to explicit test opt-in (`allow_testserver_origin` / `USB_ANALYZER_ALLOW_TESTSERVER=1` / `PYTEST_CURRENT_TEST`).
+- **Complete Route Authentication & Bounded TTL Sessions**: When `USB_ANALYZER_AUTH_ENABLED=true`, all `16` sensitive GET routes plus all `12` POST and `3` DELETE endpoints require valid `X-API-Token` / `Bearer` token (`secrets.compare_digest`) OR an HMAC-SHA256-signed `HttpOnly; SameSite=Lax` cookie (`usb_analyzer_session`) paired with `X-CSRF-Token`. Session tokens enforce `expires_at` (`session_token_ttl_seconds = 3600` default).
+- **WebSocket Telemetry (`/api/v1/ws/telemetry`)**: Validates Origin and authenticates via `HttpOnly` cookie or 1st-frame JSON auth within `5.0s` (never accepts `?token=` query params); frontend automatically refreshes auth and reconnects cleanly on `1008` policy closure.
+- **Process Shutdown PID Safety (`service.py`)**: `_is_verified_usb_analyzer_pid` validates process command-line markers before terminating tracked PIDs and fails closed (`False`) on `psutil.AccessDenied` / `psutil.Error`.
+- **UI XSS & Content Hardening**: Zero `dangerouslySetInnerHTML`, zero external CDN requests, offline Vite bundle, WCAG 2.2 AA Light/Dark themes, and formula-injection-neutralized CSV exports.

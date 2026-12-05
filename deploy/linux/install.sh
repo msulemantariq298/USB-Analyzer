@@ -10,6 +10,8 @@ LOG_DIR="/var/log/usb-analyzer"
 CONFIG_DIR="/etc/usb-analyzer"
 SERVICE_USER="usb-analyzer"
 SERVICE_GROUP="usb_analyzer"
+POLICY_MODE="balanced"
+WHEELHOUSE_DIR=""
 NO_START=0
 
 usage() {
@@ -21,6 +23,8 @@ Options:
   --install-dir DIR  Target installation directory (default: /opt/usb-analyzer)
   --data-dir DIR     Persistent data, DB, and quarantine dir (default: /var/lib/usb-analyzer)
   --log-dir DIR      Log directory (default: /var/log/usb-analyzer)
+  --policy-mode MODE Initial policy mode: enforce, balanced (default), or audit_only
+  --wheelhouse DIR   Install Python packages offline from a prebuilt wheelhouse directory
   --no-start         Install units and validate DB without starting systemd services
   -h, --help         Show this help text
 EOF
@@ -42,6 +46,14 @@ while [[ $# -gt 0 ]]; do
       ;;
     --log-dir)
       LOG_DIR="$2"
+      shift 2
+      ;;
+    --policy-mode)
+      POLICY_MODE="$2"
+      shift 2
+      ;;
+    --wheelhouse)
+      WHEELHOUSE_DIR="$2"
       shift 2
       ;;
     --no-start)
@@ -156,8 +168,21 @@ if [[ ! -x "${INSTALL_DIR}/.venv/bin/python" ]]; then
   "${PYTHON_BIN}" -m venv "${INSTALL_DIR}/.venv"
 fi
 
-"${INSTALL_DIR}/.venv/bin/python" -m pip install --upgrade pip
-"${INSTALL_DIR}/.venv/bin/python" -m pip install "${INSTALL_DIR}/code[linux]"
+if [[ ! "${POLICY_MODE}" =~ ^(enforce|balanced|audit_only)$ ]]; then
+  echo "[ERROR] Invalid --policy-mode '${POLICY_MODE}': expected enforce, balanced, or audit_only." >&2
+  exit 2
+fi
+
+if [[ -n "${WHEELHOUSE_DIR}" ]]; then
+  if [[ ! -d "${WHEELHOUSE_DIR}" ]]; then
+    echo "[ERROR] Wheelhouse directory does not exist: '${WHEELHOUSE_DIR}'." >&2
+    exit 1
+  fi
+  "${INSTALL_DIR}/.venv/bin/python" -m pip install --no-index --find-links "${WHEELHOUSE_DIR}" "usb-analyzer[linux]"
+else
+  "${INSTALL_DIR}/.venv/bin/python" -m pip install --upgrade pip
+  "${INSTALL_DIR}/.venv/bin/python" -m pip install "${INSTALL_DIR}/code[linux]"
+fi
 
 # 3. Create persistent data, quarantine, backup, spool, log, and config directories
 mkdir -p \
@@ -177,7 +202,13 @@ USB_ANALYZER_QUARANTINE_DIR=${DATA_DIR}/quarantine
 USB_ANALYZER_LOG_DIR=${LOG_DIR}
 USB_ANALYZER_SPOOL_DIR=${DATA_DIR}/spool
 USB_ANALYZER_AUTH_TOKEN_PATH=${DATA_DIR}/.api_token
-USB_ANALYZER_POLICY_MODE=enforce
+USB_ANALYZER_POLICY_MODE=${POLICY_MODE}
+USB_ANALYZER_AUTH_ENABLED=true
+USB_ANALYZER_ALLOW_TESTSERVER_ORIGIN=false
+USB_ANALYZER_SESSION_TOKEN_TTL_SECONDS=3600
+USB_ANALYZER_MAX_EVENT_RETENTION_DAYS=90
+USB_ANALYZER_CONSOLE_HID_SELF_PROTECT=true
+USB_ANALYZER_HOST_AV_SCAN_ENABLED=false
 USB_ANALYZER_API_HOST=127.0.0.1
 USB_ANALYZER_API_PORT=8000
 USB_ANALYZER_API_BASE_URL=http://127.0.0.1:8000
@@ -238,7 +269,7 @@ print("[DB-READY]   ", json.dumps({
     "hash_chain_valid": chain["valid"],
     "checked_events": chain["checked_count"],
 }))
-if not ok or version < 2:
+if not ok or version < 3:
     raise SystemExit(f"Database migration/integrity verification failed: ok={ok}, version={version}")
 PY
 
@@ -254,6 +285,10 @@ chmod -R a+rX "${INSTALL_DIR}"
 install -m 0644 "${SOURCE_DIR}/deploy/linux/99-usb-analyzer.rules" /etc/udev/rules.d/99-usb-analyzer.rules
 install -m 0644 "${SOURCE_DIR}/deploy/linux/usb-analyzer-api.service" /etc/systemd/system/usb-analyzer-api.service
 install -m 0644 "${SOURCE_DIR}/deploy/linux/usb-analyzer-monitor.service" /etc/systemd/system/usb-analyzer-monitor.service
+
+if command -v systemd-analyze >/dev/null 2>&1; then
+  systemd-analyze verify /etc/systemd/system/usb-analyzer-api.service /etc/systemd/system/usb-analyzer-monitor.service || true
+fi
 
 if command -v udevadm >/dev/null 2>&1; then
   udevadm control --reload-rules

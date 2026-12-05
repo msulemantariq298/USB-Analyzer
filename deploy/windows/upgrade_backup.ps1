@@ -12,6 +12,8 @@
 param(
     [string]$RepoRoot,
     [string]$PythonPath,
+    [string]$DataDir,
+    [switch]$UseLocalAppData,
     [string]$DatabasePath,
     [string]$BackupDir,
     [switch]$RunMigrations,
@@ -62,6 +64,12 @@ if (-not (Test-Path -LiteralPath (Join-Path $codeDir "pyproject.toml") -PathType
 $resolvedPython = Resolve-PythonExecutable -ExplicitPath $PythonPath -RootPath $resolvedRepoRoot
 
 $env:PYTHONPATH = $codeDir
+if ($DataDir) {
+    $env:USB_ANALYZER_DATA_DIR = [System.IO.Path]::GetFullPath($DataDir)
+} elseif ($UseLocalAppData) {
+    $localApp = if ($env:LOCALAPPDATA) { $env:LOCALAPPDATA } else { Join-Path $env:USERPROFILE "AppData\Local" }
+    $env:USB_ANALYZER_DATA_DIR = [System.IO.Path]::GetFullPath((Join-Path $localApp "USBAnalyzer"))
+}
 if ($DatabasePath) {
     $env:USB_ANALYZER_DATABASE_PATH = [System.IO.Path]::GetFullPath($DatabasePath)
 }
