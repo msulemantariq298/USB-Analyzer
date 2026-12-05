@@ -88,7 +88,20 @@ class Settings(BaseSettings):
     policy_mode: str = "balanced"
     auth_enabled: bool = True
     allow_testserver_origin: bool = False
+    # Explicitly allow the Vite dev-server origins (5173/4173). Never on by default.
+    allow_dev_origins: bool = False
     session_token_ttl_seconds: int = 3600
+    # Hard ceiling on how long a renewed browser session may live from first issue.
+    session_absolute_ttl_seconds: int = 43200
+    # Lifetime of a one-time browser launch ticket minted by the CLI/launcher.
+    launch_ticket_ttl_seconds: int = 120
+    # Explicit test/dev switch: record enforcement decisions without touching the OS.
+    # Replaces the former implicit PYTEST_CURRENT_TEST detection.
+    enforcement_dry_run: bool = False
+    # --- remediation: storage scanner limits (owned by scanner workstream) ---
+    # --- end storage scanner limits ---
+    # --- remediation: process lifecycle / monitor heartbeat (owned by ops workstream) ---
+    # --- end process lifecycle ---
     max_event_retention_days: int = 90
     console_hid_self_protect: bool = True
     host_av_scan_enabled: bool = False

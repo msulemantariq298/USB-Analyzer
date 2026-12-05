@@ -31,6 +31,9 @@ def _isolated_runtime_environment(
     monkeypatch.setenv("USB_ANALYZER_SPOOL_DIR", str(spool_dir))
     monkeypatch.setenv("USB_ANALYZER_AUTH_TOKEN_PATH", str(token_path))
     monkeypatch.setenv("USB_ANALYZER_DISABLE_NOTIFICATIONS", "1")
+    # Explicit test-only switches (no implicit PYTEST_CURRENT_TEST detection in product code).
+    monkeypatch.setenv("USB_ANALYZER_ALLOW_TESTSERVER_ORIGIN", "1")
+    monkeypatch.setenv("USB_ANALYZER_ENFORCEMENT_DRY_RUN", "1")
 
     from usb_analyzer.core import config as config_mod
     from usb_analyzer.core.logging_config import close_managed_handlers
@@ -63,3 +66,5 @@ def pytest_configure(config: pytest.Config) -> None:
     os.environ["USB_ANALYZER_SPOOL_DIR"] = str(session_dir / "spool")
     os.environ["USB_ANALYZER_AUTH_TOKEN_PATH"] = str(session_dir / ".api_token")
     os.environ["USB_ANALYZER_DISABLE_NOTIFICATIONS"] = "1"
+    os.environ["USB_ANALYZER_ALLOW_TESTSERVER_ORIGIN"] = "1"
+    os.environ["USB_ANALYZER_ENFORCEMENT_DRY_RUN"] = "1"
