@@ -234,3 +234,35 @@ def test_restore_verifies_sha256_and_never_overwrites_existing_target(tmp_path: 
     deleted = vault.delete_quarantined(record.id)
     assert deleted.status == "deleted"
     assert not quar_path.exists()
+
+
+def test_quarantine_cross_drive_restore_and_unified_audit_log(tmp_path: Path) -> None:
+    from usb_analyzer.core.database import EventStore
+
+    db_path = tmp_path / "shared.db"
+    vault = QuarantineVault(tmp_path / "vault", db_path)
+    # Unified schema lets EventStore read audit_log without incompatible DDL (ISS-FUNC-01)
+    store = EventStore(db_path)
+
+    orig_usb = tmp_path / "usb_drive_e"
+    sub = orig_usb / "tools"
+    sub.mkdir(parents=True)
+    mal = sub / "drop.vbs"
+    mal.write_bytes(b"rem test")
+
+    rec = vault.quarantine_file(mal, allowed_roots=[orig_usb], device_id="USBSTOR\\1", reason="Test restore")
+    remount_usb = tmp_path / "usb_drive_f"
+    remount_usb.mkdir()
+
+    restored = vault.restore_file(
+        rec.id,
+        allowed_roots=[remount_usb],
+        target_dir=remount_usb,
+        actor="tester",
+    )
+    assert restored.status == "restored"
+    restored_file = remount_usb / "tools" / "drop.vbs"
+    assert restored_file.read_bytes() == b"rem test"
+    assert not Path(rec.quarantine_path).exists()
+    audit = store.list_audit_log()
+    assert any(entry["action"] == "quarantine.restore" for entry in audit)

@@ -30,15 +30,23 @@ FLAG_KEYWORD_INDICATOR = "suspicious_keyword_indicator"
 FLAG_ZIP_BOMB = "zip_bomb_blocked"
 FLAG_ARCHIVE_LIMIT = "archive_limit_exceeded"
 FLAG_ZIP_SLIP = "zip_slip_path_traversal"
+FLAG_ENCRYPTED_ARCHIVE = "encrypted_archive_unscannable"
+FLAG_UNSUPPORTED_ARCHIVE = "unsupported_archive_unscannable"
+FLAG_UNREADABLE_FILE = "unreadable_file_unscannable"
 
-_HEADER_SAMPLE_BYTES = 8192
+_HEADER_SAMPLE_BYTES = 36864  # Exceeds 0x8006 (ISO-9660 'CD001' PVD offset)
 _EXACT_ENTROPY_LIMIT_BYTES = 1024 * 1024
 _WINDOW_SAMPLE_BYTES = 32768
 _FILE_ATTRIBUTE_READONLY = getattr(stat, "FILE_ATTRIBUTE_READONLY", 0x1)
 _FILE_ATTRIBUTE_HIDDEN = getattr(stat, "FILE_ATTRIBUTE_HIDDEN", 0x2)
 _FILE_ATTRIBUTE_SYSTEM = getattr(stat, "FILE_ATTRIBUTE_SYSTEM", 0x4)
 
-_WARNING_YARA_RULES: frozenset[str] = frozenset({"Macro_AutoExec", "UPX_Packed_PE_Binary"})
+_WARNING_YARA_RULES: frozenset[str] = frozenset({
+    "Macro_AutoExec",
+    "UPX_Packed_PE_Binary",
+    "Suspicious_PE_Injection_APIs",
+    "Suspicious_PE_Keylogger_APIs",
+})
 _MASQUERADE_YARA_RULES: frozenset[str] = frozenset(
     {"Disguised_PE_Executable", "Double_Extension_Masquerade", "RTLO_Character_Spoof"}
 )
@@ -407,7 +415,15 @@ def score_file_risk(
         elif flag == FLAG_ZIP_SLIP:
             _add(flag, "archive", 65, "ZIP archive member contains unsafe path traversal sequence")
         elif flag == FLAG_ARCHIVE_LIMIT:
-            _add(flag, "archive", 20, "ZIP archive inspection depth, member count, or byte budget exceeded")
+            _add(flag, "archive", 25, "Archive inspection depth, member count, or byte budget exceeded (partially scanned)")
+        elif flag == FLAG_ENCRYPTED_ARCHIVE:
+            _add(flag, "archive", 30, "Password-protected/encrypted archive contents could not be scanned")
+        elif flag == FLAG_UNSUPPORTED_ARCHIVE:
+            _add(flag, "archive", 20, "Unsupported container archive format (.rar/.7z/.iso) could not be unpacked")
+        elif flag == FLAG_UNREADABLE_FILE:
+            _add(flag, "access", 20, "File could not be read due to OS/permission lock (unable to scan)")
+        elif flag == "ntfs_alternate_data_stream":
+            _add(flag, "metadata", 40, "Hidden NTFS Alternate Data Stream attached to removable file")
         elif flag == "autorun_inf":
             _add(flag, "behavioral", 35, "USB autorun.inf auto-execution configuration present")
         elif flag == FLAG_HIGH_ENTROPY:
@@ -489,13 +505,79 @@ def classify_file_finding(
         confidence = "high" if (risk_score >= 75 or len(flag_set) >= 2) else "medium"
         return "high_suspicious", confidence
 
-    if has_warning_yara or "autorun_inf" in flag_set or risk_score >= 35 or len(flag_set) >= 2:
+    unscannable_flags = {
+        FLAG_ENCRYPTED_ARCHIVE,
+        FLAG_UNSUPPORTED_ARCHIVE,
+        FLAG_UNREADABLE_FILE,
+    }
+    has_unscannable = bool(flag_set & unscannable_flags)
+    if (
+        has_warning_yara
+        or "autorun_inf" in flag_set
+        or (not has_unscannable and (risk_score >= 35 or len(flag_set) >= 2))
+        or (has_unscannable and risk_score >= 50)
+    ):
         return "medium_suspicious", "medium"
+
+    if has_unscannable:
+        return "unable_to_scan", "low"
+
+    if FLAG_ARCHIVE_LIMIT in flag_set:
+        return "partially_scanned", "low"
 
     if flag_set or risk_score >= 20:
         return "low_suspicious", "low"
 
     return "informational", "low"
+
+
+def run_host_antivirus_scan(file_path: Path, *, timeout_seconds: float = 10.0) -> dict[str, Any] | None:
+    """Opt-in host antivirus CLI triage on an already-flagged suspicious file.
+
+    Returns structured verdict when Windows Defender CLI (MpCmdRun.exe) or ClamAV
+    (clamscan) actively identifies malware or completes cleanly; returns None when
+    unavailable or skipped.
+    """
+    if not file_path.is_file():
+        return None
+    if os.name == "nt":
+        cli = _find_windows_defender_cli()
+        if cli is None:
+            return None
+        try:
+            proc = subprocess.run(  # noqa: S603
+                [str(cli), "-Scan", "-ScanType", "3", "-File", str(file_path), "-DisableRemediation"],
+                capture_output=True,
+                text=True,
+                timeout=timeout_seconds,
+                check=False,
+            )
+            if proc.returncode == 2:
+                return {"engine": "windows_defender", "malicious": True, "detail": proc.stdout.strip() or proc.stderr.strip()}
+            if proc.returncode == 0:
+                return {"engine": "windows_defender", "malicious": False, "detail": "Defender clean"}
+        except (OSError, subprocess.SubprocessError) as exc:
+            return {"engine": "windows_defender", "malicious": False, "error": str(exc)}
+        return None
+
+    clamscan = shutil.which("clamscan")
+    if not clamscan:
+        return None
+    try:
+        proc = subprocess.run(  # noqa: S603
+            [clamscan, "--no-summary", "--infected", str(file_path)],
+            capture_output=True,
+            text=True,
+            timeout=timeout_seconds,
+            check=False,
+        )
+        if proc.returncode == 1:
+            return {"engine": "clamav", "malicious": True, "detail": proc.stdout.strip() or "Infected"}
+        if proc.returncode == 0:
+            return {"engine": "clamav", "malicious": False, "detail": "ClamAV clean"}
+    except (OSError, subprocess.SubprocessError) as exc:
+        return {"engine": "clamav", "malicious": False, "error": str(exc)}
+    return None
 
 
 def _find_windows_defender_cli() -> Path | None:

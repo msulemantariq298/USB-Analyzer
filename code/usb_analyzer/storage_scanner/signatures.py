@@ -8,9 +8,11 @@ ZIP archive inspection resistant to ZIP bombs and ZipSlip traversal.
 
 from __future__ import annotations
 
+import gzip
 import hashlib
 import io
 import re
+import tarfile
 import threading
 import zipfile
 import zlib
@@ -22,7 +24,9 @@ import yara_x
 
 from usb_analyzer.storage_scanner.analyzer import (
     FLAG_ARCHIVE_LIMIT,
+    FLAG_ENCRYPTED_ARCHIVE,
     FLAG_KEYWORD_INDICATOR,
+    FLAG_UNSUPPORTED_ARCHIVE,
     FLAG_ZIP_BOMB,
     FLAG_ZIP_SLIP,
 )
@@ -38,6 +42,9 @@ KNOWN_MALWARE_HASHES: dict[str, str] = {
 }
 
 DEFAULT_RULES_DIR = Path(__file__).resolve().parent / "rules"
+_OOXML_MACRO_EXTENSIONS = frozenset({".docx", ".docm", ".dotm", ".xlsx", ".xlsm", ".pptx", ".pptm", ".odt", ".ods", ".odp", ".jar", ".apk"})
+_TAR_EXTENSIONS = frozenset({".tar", ".tgz", ".tbz2", ".txz"})
+_UNSUPPORTED_ARCHIVE_EXTENSIONS = frozenset({".rar", ".7z", ".iso", ".img", ".cab"})
 _KEYWORD_HINT_RE = re.compile(rb"(?i)\b(trojan|ransomware|eicar|keylogger|backdoor|dropper)\b", re.IGNORECASE)
 
 _BUILTIN_YARA_SOURCE = r"""
@@ -388,6 +395,15 @@ class SignatureEngine:
                     if _is_unsafe_zip_member_path(info.filename):
                         _append_unique(flags, FLAG_ZIP_SLIP)
                     if info.flag_bits & 0x1:
+                        _append_unique(flags, FLAG_ENCRYPTED_ARCHIVE)
+                        inner_name = Path(info.filename.replace("\\", "/")).name
+                        for match_info in self.scan_content_detailed(b"", filename=inner_name):
+                            rule_name = str(match_info["rule"])
+                            _append_unique(flags, f"yara:{rule_name}")
+                            if yara_matches_out is not None:
+                                enriched = dict(match_info)
+                                enriched["archive_member"] = info.filename
+                                yara_matches_out.append(enriched)
                         continue
 
                     member_buf = bytearray()
@@ -422,7 +438,12 @@ class SignatureEngine:
                                     return
 
                                 member_buf.extend(chunk)
-                    except (RuntimeError, zipfile.BadZipFile, zlib.error, EOFError, OSError):
+                    except (RuntimeError, zipfile.BadZipFile, zlib.error, EOFError, OSError) as exc:
+                        msg = str(exc).lower()
+                        if "encrypted" in msg or "password" in msg:
+                            _append_unique(flags, FLAG_ENCRYPTED_ARCHIVE)
+                        else:
+                            _append_unique(flags, FLAG_UNSUPPORTED_ARCHIVE)
                         continue
 
                     member_bytes = bytes(member_buf)
@@ -460,8 +481,8 @@ class SignatureEngine:
                                 flags=flags,
                                 yara_matches_out=yara_matches_out,
                             )
-        except (zipfile.BadZipFile, OSError, EOFError):
-            pass
+        except (zipfile.BadZipFile, zlib.error, OSError, EOFError):
+            _append_unique(flags, FLAG_UNSUPPORTED_ARCHIVE)
 
     def _scan_zip_members(
         self,
@@ -487,6 +508,90 @@ class SignatureEngine:
         )
         return flags
 
+    def _scan_tar_stream(
+        self,
+        file_path: Path,
+        *,
+        max_members: int = 64,
+        max_total_bytes: int = 8 * 1024 * 1024,
+        flags: list[str],
+        yara_matches_out: list[dict[str, Any]] | None,
+    ) -> None:
+        """Safely inspect bounded .tar / .tgz / .tar.gz / .tbz2 / .txz members."""
+        try:
+            with tarfile.open(file_path, "r:*") as tf:
+                members = tf.getmembers()
+                if len(members) > max_members:
+                    _append_unique(flags, FLAG_ARCHIVE_LIMIT)
+                remaining = max_total_bytes
+                for member in members[:max_members]:
+                    if _is_unsafe_zip_member_path(member.name):
+                        _append_unique(flags, FLAG_ZIP_SLIP)
+                    if not member.isfile():
+                        continue
+                    inner_name = Path(member.name.replace("\\", "/")).name
+                    extracted = tf.extractfile(member)
+                    if extracted is None:
+                        continue
+                    with extracted:
+                        data = extracted.read(min(remaining + 1, 2 * 1024 * 1024))
+                    if len(data) > remaining:
+                        _append_unique(flags, FLAG_ARCHIVE_LIMIT)
+                        data = data[:remaining]
+                    remaining -= len(data)
+                    m_sha = hashlib.sha256(data).hexdigest()
+                    m_md5 = hashlib.md5(data, usedforsecurity=False).hexdigest()
+                    threat = self.check_hash(m_sha, m_md5)
+                    if threat:
+                        _append_unique(flags, f"malware_hash:{threat}")
+                        if "eicar" in threat.lower():
+                            _append_unique(flags, "eicar_test_file")
+                    for match_info in self.scan_content_detailed(data, filename=inner_name):
+                        rule_name = str(match_info["rule"])
+                        _append_unique(flags, f"yara:{rule_name}")
+                        if rule_name == "EICAR_Test_File":
+                            _append_unique(flags, "eicar_test_file")
+                        if yara_matches_out is not None:
+                            enriched = dict(match_info)
+                            enriched["archive_member"] = member.name
+                            yara_matches_out.append(enriched)
+                    if remaining <= 0:
+                        _append_unique(flags, FLAG_ARCHIVE_LIMIT)
+                        break
+        except (tarfile.TarError, OSError, EOFError, zlib.error):
+            _append_unique(flags, FLAG_UNSUPPORTED_ARCHIVE)
+
+    def _scan_gzip_member(
+        self,
+        file_path: Path,
+        *,
+        max_bytes: int = 4 * 1024 * 1024,
+        flags: list[str],
+        yara_matches_out: list[dict[str, Any]] | None,
+    ) -> None:
+        """Bounded gunzip inspection for standalone .gz payloads (with ratio bomb check)."""
+        try:
+            comp_size = max(file_path.stat().st_size, 1)
+            with gzip.open(file_path, "rb") as gz:
+                data = gz.read(max_bytes + 1)
+            if len(data) > max_bytes or (len(data) >= 65536 and len(data) / comp_size > 100.0):
+                _append_unique(flags, FLAG_ARCHIVE_LIMIT)
+                if len(data) / comp_size > 100.0:
+                    _append_unique(flags, FLAG_ZIP_BOMB)
+                data = data[:max_bytes]
+            inner_name = file_path.stem
+            for match_info in self.scan_content_detailed(data, filename=inner_name):
+                rule_name = str(match_info["rule"])
+                _append_unique(flags, f"yara:{rule_name}")
+                if rule_name == "EICAR_Test_File":
+                    _append_unique(flags, "eicar_test_file")
+                if yara_matches_out is not None:
+                    enriched = dict(match_info)
+                    enriched["archive_member"] = inner_name
+                    yara_matches_out.append(enriched)
+        except (OSError, EOFError, zlib.error):
+            _append_unique(flags, FLAG_UNSUPPORTED_ARCHIVE)
+
     def scan_file_detailed(
         self,
         file_path: Path,
@@ -494,7 +599,7 @@ class SignatureEngine:
         max_bytes: int = 5 * 1024 * 1024,
         md5: str = "",
     ) -> tuple[list[str], list[dict[str, Any]]]:
-        """Inspect a file by hash (SHA-256/MD5), YARA-X signatures, and safe ZIP member scan."""
+        """Inspect a file by hash (SHA-256/MD5), YARA-X signatures, and bounded container scans."""
         flags: list[str] = []
         yara_matches: list[dict[str, Any]] = []
 
@@ -505,20 +610,38 @@ class SignatureEngine:
                 _append_unique(flags, "eicar_test_file")
 
         try:
+            file_size = file_path.stat().st_size
             with open(file_path, "rb") as f:
                 content = f.read(max_bytes)
+                tail_content = b""
+                if file_size > max_bytes:
+                    # Also scan trailing 1 MiB window so payloads appended past 5 MiB cannot evade YARA
+                    tail_offset = max(max_bytes, file_size - 1024 * 1024)
+                    f.seek(tail_offset)
+                    tail_content = f.read(1024 * 1024)
 
-            detailed_matches = self.scan_content_detailed(content, filename=file_path.name)
-            for match_info in detailed_matches:
-                rule_name = str(match_info["rule"])
-                _append_unique(flags, f"yara:{rule_name}")
-                if rule_name == "EICAR_Test_File":
-                    _append_unique(flags, "eicar_test_file")
-                yara_matches.append(match_info)
+            for chunk_idx, sample in enumerate((content, tail_content)):
+                if chunk_idx == 1 and not sample:
+                    continue
+                detailed_matches = self.scan_content_detailed(sample, filename=file_path.name)
+                for match_info in detailed_matches:
+                    rule_name = str(match_info["rule"])
+                    _append_unique(flags, f"yara:{rule_name}")
+                    if rule_name == "EICAR_Test_File":
+                        _append_unique(flags, "eicar_test_file")
+                    yara_matches.append(match_info)
 
-            if file_path.suffix.lower() == ".zip" and content.startswith(b"PK\x03\x04"):
+            ext_lower = file_path.suffix.lower()
+            name_lower = file_path.name.lower()
+            if (ext_lower == ".zip" or ext_lower in _OOXML_MACRO_EXTENSIONS) and content.startswith(b"PK\x03\x04"):
                 for zf_flag in self._scan_zip_members(file_path, yara_matches_out=yara_matches):
                     _append_unique(flags, zf_flag)
+            elif name_lower.endswith(".tar.gz") or ext_lower in _TAR_EXTENSIONS:
+                self._scan_tar_stream(file_path, flags=flags, yara_matches_out=yara_matches)
+            elif ext_lower == ".gz":
+                self._scan_gzip_member(file_path, flags=flags, yara_matches_out=yara_matches)
+            elif ext_lower in _UNSUPPORTED_ARCHIVE_EXTENSIONS or content.startswith((b"Rar!\x1a\x07", b"7z\xbc\xaf\x27\x1c")):
+                _append_unique(flags, FLAG_UNSUPPORTED_ARCHIVE)
 
             if not any(
                 fl.startswith(("yara:", "malware_hash:")) or fl == "eicar_test_file"

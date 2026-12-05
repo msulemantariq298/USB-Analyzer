@@ -342,3 +342,16 @@ def test_storage_scan_unprivileged_block_message_does_not_claim_port_isolated(tm
     assert "run as Administrator to disable hardware port" in summary
     assert "port isolated" not in summary.lower()
 
+
+def test_storage_scan_service_async_reschedule_is_non_blocking(tmp_path: Path) -> None:
+    import time
+
+    (tmp_path / "baseline.txt").write_text("clean", encoding="utf-8")
+    sink = CollectingEventSink()
+    with StorageScanService(sink) as service:
+        service.check_and_reschedule_async("usb:async_test", str(tmp_path))
+        deadline = time.monotonic() + 2.0
+        while str(tmp_path).casefold() not in service._volume_manifests and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert str(tmp_path).casefold() in service._volume_manifests
+

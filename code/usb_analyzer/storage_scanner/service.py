@@ -8,6 +8,7 @@ moving, or modifying files on disk during scanning.
 from __future__ import annotations
 
 import logging
+import threading
 import time
 from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
@@ -133,9 +134,41 @@ class StorageScanService:
             max_workers=max_workers,
             thread_name_prefix="usb-storage-scan",
         )
+        self._snapshot_executor = ThreadPoolExecutor(
+            max_workers=1,
+            thread_name_prefix="usb-storage-snapshot",
+        )
+        self._reschedule_lock = threading.Lock()
+        self._state_lock = threading.Lock()
+        self._in_flight_reschedules: set[str] = set()
         self._closed = False
         self._last_scan_times: dict[str, float] = {}
         self._volume_manifests: dict[str, dict[str, tuple[int, int]]] = {}
+
+    def check_and_reschedule_async(self, device_id: str, volume_path: str) -> None:
+        """Schedule volume snapshot diffing off the caller's monitor polling thread."""
+        if self._closed:
+            return
+        norm_path = volume_path.casefold()
+        with self._reschedule_lock:
+            if norm_path in self._in_flight_reschedules:
+                return
+            self._in_flight_reschedules.add(norm_path)
+
+        def _worker() -> None:
+            try:
+                self.check_and_reschedule(device_id, volume_path)
+            except (OSError, ValueError, RuntimeError) as exc:
+                logger.debug("Async volume snapshot diff failed for %s: %s", volume_path, exc)
+            finally:
+                with self._reschedule_lock:
+                    self._in_flight_reschedules.discard(norm_path)
+
+        try:
+            self._snapshot_executor.submit(_worker)
+        except RuntimeError:
+            with self._reschedule_lock:
+                self._in_flight_reschedules.discard(norm_path)
 
     def check_and_reschedule(self, device_id: str, volume_path: str) -> None:
         """Recursively detect newly introduced or modified files on an active volume and rescan."""
@@ -149,24 +182,27 @@ class StorageScanService:
             return
 
         cur_manifest = _snapshot_volume(root)
-        prev_manifest = self._volume_manifests.get(norm_path)
-        if prev_manifest is None:
-            self._volume_manifests[norm_path] = cur_manifest
-            self._last_scan_times[norm_path] = now
-            return
+        with self._state_lock:
+            prev_manifest = self._volume_manifests.get(norm_path)
+            if prev_manifest is None:
+                self._volume_manifests[norm_path] = cur_manifest
+                self._last_scan_times[norm_path] = now
+                return
 
-        last_time = self._last_scan_times.get(norm_path, 0.0)
-        if (now - last_time) >= 1.5 and cur_manifest != prev_manifest:
+            last_time = self._last_scan_times.get(norm_path, 0.0)
+            if (now - last_time) < 1.5 or cur_manifest == prev_manifest:
+                return
             changes = _diff_manifests(prev_manifest, cur_manifest)
             self._volume_manifests[norm_path] = cur_manifest
             self._last_scan_times[norm_path] = now
-            if changes:
-                logger.info(
-                    "Volume %s changed (%d new/modified file(s)); triggering incremental security rescan",
-                    volume_path,
-                    len(changes),
-                )
-                self.schedule(device_id, volume_path, changed_files=changes)
+
+        if changes:
+            logger.info(
+                "Volume %s changed (%d new/modified file(s)); triggering incremental security rescan",
+                volume_path,
+                len(changes),
+            )
+            self.schedule(device_id, volume_path, changed_files=changes)
 
     def schedule(
         self,
@@ -204,13 +240,14 @@ class StorageScanService:
         norm_path = volume_path.casefold()
         root = Path(volume_path)
         cur_manifest = _snapshot_volume(root) if root.is_dir() else {}
-        prev_manifest = self._volume_manifests.get(norm_path)
-        changed_files: dict[str, str] | None = None
-        if prev_manifest is not None:
-            changed_files = _diff_manifests(prev_manifest, cur_manifest)
+        with self._state_lock:
+            prev_manifest = self._volume_manifests.get(norm_path)
+            changed_files: dict[str, str] | None = None
+            if prev_manifest is not None:
+                changed_files = _diff_manifests(prev_manifest, cur_manifest)
 
-        self._volume_manifests[norm_path] = cur_manifest
-        self._last_scan_times[norm_path] = time.monotonic()
+            self._volume_manifests[norm_path] = cur_manifest
+            self._last_scan_times[norm_path] = time.monotonic()
 
         scan_id = str(uuid4())
         self._publish_terminal_event(
@@ -266,8 +303,10 @@ class StorageScanService:
 
         norm_path = volume_path.casefold()
         if Path(volume_path).is_dir():
-            self._volume_manifests[norm_path] = _snapshot_volume(Path(volume_path))
-            self._last_scan_times[norm_path] = time.monotonic()
+            updated_manifest = _snapshot_volume(Path(volume_path))
+            with self._state_lock:
+                self._volume_manifests[norm_path] = updated_manifest
+                self._last_scan_times[norm_path] = time.monotonic()
 
         # Strictly read-only scanning: never unlink, rename, or mutate files on disk.
         containment_recommended = [finding.path for finding in result.files if _needs_containment(finding)]
@@ -413,6 +452,7 @@ class StorageScanService:
     def close(self) -> None:
         if not self._closed:
             self._closed = True
+            self._snapshot_executor.shutdown(wait=True)
             self._executor.shutdown(wait=True)
 
     def __enter__(self) -> StorageScanService:
