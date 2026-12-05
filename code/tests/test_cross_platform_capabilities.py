@@ -630,3 +630,78 @@ def test_linux_monitor_startup_and_teardown_contract(
     assert calls["run_monitor_args"]["interval"] == 0.25
     assert calls["run_monitor_args"]["kwargs"]["populate_initial"] is True
     assert logging.getLogger("usb_analyzer").handlers == []
+
+
+def test_monitor_heartbeat_and_capabilities_sync(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import json
+    import os
+    from threading import Event
+
+    from usb_analyzer.device_monitor.monitor import DeviceMonitor
+    from usb_analyzer.policy.engine import PolicyEngine
+    from usb_analyzer.policy.models import PolicyMode
+    from usb_analyzer.policy.store import WhitelistStore
+
+    cfg = _make_settings(tmp_path)
+    store = EventStore(cfg.database_path)
+    wl_store = WhitelistStore(cfg.database_path)
+    wl_store.set_policy_mode(PolicyMode.BALANCED)
+
+    engine = PolicyEngine(store=wl_store, mode=PolicyMode.BALANCED)
+    fake_hid = SimpleNamespace(
+        get_capability_status=lambda: {
+            "status": "UNAVAILABLE",
+            "backend": "windows_raw_input",
+            "per_device_attribution": False,
+            "monitored_devices": 0,
+            "detail": "Running in Session-0 service without interactive desktop HWND",
+        }
+    )
+
+    class _OnceProvider:
+        def __init__(self, stop_ev: Event) -> None:
+            self._stop = stop_ev
+            self._calls = 0
+
+        def list_devices(self) -> dict[str, Any]:
+            self._calls += 1
+            if self._calls == 1:
+                wl_store.set_policy_mode(PolicyMode.ENFORCE)
+            if self._calls >= 2:
+                self._stop.set()
+            return {}
+
+    stop_ev = Event()
+    sink = SimpleNamespace(add=lambda ev: ev)
+    monitor = DeviceMonitor(
+        provider=_OnceProvider(stop_ev),
+        event_sink=sink,
+        interval_seconds=0.01,
+        policy_engine=engine,
+        hid_detector=fake_hid,  # type: ignore[arg-type]
+    )
+    monitor.run(stop_ev, populate_initial=False)
+
+    # Policy mode dynamically synchronized from store on poll cycle
+    assert engine.mode == PolicyMode.ENFORCE
+    raw_hb = json.loads(wl_store.get_setting("monitor_heartbeat") or "{}")
+    assert raw_hb["status"] == "stopped"
+    assert raw_hb["hid"]["status"] == "UNAVAILABLE"
+
+    # Simulate live running heartbeat read by /capabilities
+    wl_store.set_setting(
+        "monitor_heartbeat",
+        json.dumps(
+            {
+                "pid": os.getpid(),
+                "status": "running",
+                "updated_at": raw_hb["updated_at"],
+                "hid": fake_hid.get_capability_status(),
+            }
+        ),
+    )
+    monkeypatch.setattr(cap_mod, "detect_os_platform", lambda: "windows")
+    caps = cap_mod.collect_system_capabilities(settings=cfg, event_store=store, policy_mode="enforce")
+    assert caps.device_monitoring.metadata["monitor_process_running"] is True
+    assert caps.hid_monitoring.status == cap_mod.CapabilityState.UNAVAILABLE
+    assert "Session-0" in caps.hid_monitoring.detail

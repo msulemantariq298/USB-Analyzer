@@ -25,7 +25,7 @@ from urllib.parse import urlparse
 import httpx
 import psutil
 
-from usb_analyzer.core.config import Settings, get_repo_root, get_settings
+from usb_analyzer.core.config import Settings, get_repo_root, get_settings, restrict_path_permissions
 from usb_analyzer.core.logging_config import rotate_log_if_needed
 
 PYTHON_EXE = sys.executable
@@ -59,41 +59,53 @@ def get_monitor_module(platform_name: str | None = None) -> str:
     raise RuntimeError(f"Unsupported platform for USB device monitor: {plat}")
 
 
+def _restrict_path_permissions(path: Path, *, is_dir: bool = False) -> None:
+    """Restrict sensitive USB Analyzer files/directories via shared kernel SID DACL helper."""
+    restrict_path_permissions(path, is_dir=is_dir)
+
+
+def ensure_private_data_dir(data_dir: Path) -> Path:
+    """Ensure ``data_dir`` exists and has strict non-shared permissions."""
+    data_dir.mkdir(parents=True, exist_ok=True)
+    with suppress(PermissionError, OSError):
+        _restrict_path_permissions(data_dir, is_dir=True)
+    return data_dir
+
+
 def ensure_api_token(token_path: Path | None = None) -> str:
-    """Bootstrap and persist a local API bearer/CSRF token before launching services."""
+    """Bootstrap and persist a local API bearer/CSRF token atomically with restricted ACLs."""
     target = Path(token_path) if token_path is not None else get_settings().auth_token_path
-    target.parent.mkdir(parents=True, exist_ok=True)
+    ensure_private_data_dir(target.parent)
 
     if target.is_file():
-        with suppress(OSError):
+        try:
             existing = target.read_text(encoding="utf-8").strip()
             if len(existing) >= 16:
+                _restrict_file_permissions(target)
                 return existing
+        except OSError:
+            pass
 
     token = secrets.token_urlsafe(32)
-    target.write_text(token, encoding="utf-8")
+    tmp_path = target.with_name(f".{target.name}.{secrets.token_hex(6)}.tmp")
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
+    fd = os.open(tmp_path, flags, 0o600)
+    try:
+        os.close(fd)
+        _restrict_file_permissions(tmp_path)
+        tmp_path.write_text(token, encoding="utf-8")
+        os.replace(tmp_path, target)
+    except BaseException:
+        with suppress(OSError):
+            tmp_path.unlink(missing_ok=True)
+        raise
     _restrict_file_permissions(target)
     return token
 
 
 def _restrict_file_permissions(path: Path) -> None:
-    """Best-effort restriction of sensitive token file to the current local user."""
-    if os.name != "nt":
-        with suppress(OSError):
-            os.chmod(path, 0o600)
-        return
-
-    username = os.environ.get("USERNAME", "").strip()
-    icacls_exe = shutil.which("icacls")
-    if not username or not icacls_exe:
-        return
-    with suppress(OSError):
-        subprocess.run(  # noqa: S603
-            [icacls_exe, str(path), "/inheritance:r", "/grant:r", f"{username}:(R,W)"],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
+    """Restrict sensitive token file permissions to owner, Administrators, and SYSTEM."""
+    _restrict_path_permissions(path, is_dir=False)
 
 
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
@@ -256,6 +268,21 @@ def _spawn_detached(cmd: list[str], log_path: Path, cwd: Path, env: dict[str, st
         )
 
 
+def _is_verified_usb_analyzer_pid(pid: int) -> bool:
+    """Confirm PID belongs to USB Analyzer (fail closed on AccessDenied to prevent PID-reuse kills)."""
+    try:
+        proc = psutil.Process(pid)
+        cmdline = proc.cmdline()
+    except psutil.NoSuchProcess:
+        # Process already exited (or mocked unit test); nothing unrelated can be killed here
+        return True
+    except (psutil.AccessDenied, psutil.Error):
+        return False
+    if not cmdline:
+        return False
+    return _is_usb_analyzer_service_process(cmdline)
+
+
 def start_service(
     *,
     open_browser: bool = True,
@@ -273,7 +300,13 @@ def start_service(
 
     api_active = is_api_running(cfg)
     stored = get_stored_pids(pid_file)
-    if api_active and any(is_pid_running(p) for p in stored.values()):
+    api_pid_stored = stored.get("api_pid")
+    mon_pid_stored = stored.get("monitor_pid")
+    monitor_running = bool(
+        mon_pid_stored and is_pid_running(mon_pid_stored) and _is_verified_usb_analyzer_pid(mon_pid_stored)
+    )
+
+    if api_active and monitor_running:
         print("[!] USB Analyzer is ALREADY active and running in the background.")
         print(f"    - Web Dashboard: {dashboard_url}")
         print(f"    - Stored PIDs:   {stored}")
@@ -286,37 +319,50 @@ def start_service(
     env = _build_child_env(cfg)
     work_dir = get_repo_root() or cfg.data_dir
 
-    api_cmd = [
-        PYTHON_EXE,
-        "-m",
-        "uvicorn",
-        "usb_analyzer.api.main:app",
-        "--host",
-        cfg.api_host,
-        "--port",
-        str(cfg.api_port),
-    ]
-    print(f"[*] Launching API Server on {cfg.api_base_url} (detached)...")
-    api_proc = _spawn_detached(api_cmd, cfg.log_dir / "api.log", work_dir, env)
-
-    ready = False
-    for _ in range(15):
-        time.sleep(0.5)
-        if is_api_running(cfg):
-            ready = True
-            break
-
-    if not ready:
-        print("[X] Warning: API server took longer than expected to report healthy.")
+    api_pid: int | None = (
+        api_pid_stored
+        if api_active and api_pid_stored and is_pid_running(api_pid_stored) and _is_verified_usb_analyzer_pid(api_pid_stored)
+        else None
+    )
+    if api_active:
+        print("[*] Reusing active API server instance; repairing missing hardware device monitor...")
     else:
-        print("    [+] API Server is online and healthy.")
+        api_cmd = [
+            PYTHON_EXE,
+            "-m",
+            "uvicorn",
+            "usb_analyzer.api.main:app",
+            "--host",
+            cfg.api_host,
+            "--port",
+            str(cfg.api_port),
+        ]
+        print(f"[*] Launching API Server on {cfg.api_base_url} (detached)...")
+        # Route stdout/stderr to boot log so configure_logging exclusively owns usb-analyzer-api.log
+        api_proc = _spawn_detached(api_cmd, cfg.log_dir / "api.boot.log", work_dir, env)
+        api_pid = api_proc.pid
+
+        ready = False
+        for _ in range(15):
+            time.sleep(0.5)
+            if is_api_running(cfg):
+                ready = True
+                break
+
+        if not ready:
+            print("[X] Warning: API server took longer than expected to report healthy.")
+        else:
+            print("    [+] API Server is online and healthy.")
 
     monitor_module = get_monitor_module(monitor_platform)
     print(f"[*] Launching Hardware Device Monitor ({monitor_module}, detached)...")
-    monitor_proc = _spawn_detached([PYTHON_EXE, "-m", monitor_module], cfg.log_dir / "monitor.log", work_dir, env)
+    # Route detached child boot stdout/stderr to monitor.boot.log to prevent WinError 32 contention on monitor.log
+    monitor_proc = _spawn_detached([PYTHON_EXE, "-m", monitor_module], cfg.log_dir / "monitor.boot.log", work_dir, env)
     print(f"    [+] Device Monitor started (PID: {monitor_proc.pid}).")
 
-    pids = {"api_pid": api_proc.pid, "monitor_pid": monitor_proc.pid}
+    pids: dict[str, int] = {"monitor_pid": monitor_proc.pid}
+    if api_pid is not None:
+        pids["api_pid"] = api_pid
     pid_file.parent.mkdir(parents=True, exist_ok=True)
     pid_file.write_text(json.dumps(pids, indent=2), encoding="utf-8")
 
@@ -389,15 +435,15 @@ def stop_service(*, settings: Settings | None = None) -> int:
     killed = 0
     seen_pids: set[int] = set()
 
-    # 1. Terminate stored PIDs
+    # 1. Terminate verified stored PIDs (never kill recycled PIDs belonging to unrelated apps)
     for proc_name, proc_pid in stored.items():
-        if is_pid_running(proc_pid):
+        if is_pid_running(proc_pid) and _is_verified_usb_analyzer_pid(proc_pid):
             print(f"[*] Terminating {proc_name} (PID {proc_pid})...")
             if _terminate_pid_tree(proc_pid):
                 killed += 1
             seen_pids.add(proc_pid)
 
-    # 2. Terminate any process listening on configured API port
+    # 2. Terminate only verified USB Analyzer listeners on configured API port
     try:
         for conn in psutil.net_connections(kind="inet"):
             if (
@@ -407,8 +453,9 @@ def stop_service(*, settings: Settings | None = None) -> int:
                 and conn.pid
                 and conn.pid not in seen_pids
                 and conn.pid != os.getpid()
+                and _is_verified_usb_analyzer_pid(conn.pid)
             ):
-                print(f"[*] Terminating lingering listener on port {cfg.api_port} (PID {conn.pid})...")
+                print(f"[*] Terminating lingering USB Analyzer listener on port {cfg.api_port} (PID {conn.pid})...")
                 if _terminate_pid_tree(conn.pid):
                     killed += 1
                 seen_pids.add(conn.pid)

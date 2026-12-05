@@ -4,9 +4,13 @@ from __future__ import annotations
 
 import ctypes
 import importlib.util
+import json
 import os
 import shutil
+import sqlite3
 import sys
+from contextlib import suppress
+from datetime import UTC, datetime
 from enum import StrEnum
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -15,6 +19,7 @@ from pydantic import BaseModel, Field
 
 from usb_analyzer.core.config import Settings, get_settings
 from usb_analyzer.core.database import DatabaseBackupManager, EventStore
+from usb_analyzer.core.migrations import SCHEMA_VERSION, sqlite_connection
 from usb_analyzer.core.spool import OfflineEventSpool
 from usb_analyzer.storage_scanner.analyzer import probe_antivirus_capabilities
 from usb_analyzer.storage_scanner.signatures import SignatureEngine
@@ -148,16 +153,56 @@ def is_process_admin() -> bool:
     return False
 
 
-def _detect_monitor_process_running(settings: Settings) -> bool:
-    """Check whether a tracked detached monitor process PID is currently alive."""
+def _read_monitor_heartbeat(settings: Settings) -> dict[str, Any] | None:
+    """Read monitor process heartbeat metadata from SQLite policy_settings if present."""
+    if not settings.database_path.is_file():
+        return None
+    with suppress(sqlite3.Error, OSError, ValueError, TypeError):
+        with sqlite_connection(settings.database_path) as connection:
+            row = connection.execute(
+                "SELECT value FROM policy_settings WHERE key = 'monitor_heartbeat'"
+            ).fetchone()
+        if row is not None and row["value"]:
+            parsed = json.loads(str(row["value"]))
+            if isinstance(parsed, dict):
+                return parsed
+    return None
+
+
+def _is_heartbeat_fresh(heartbeat: dict[str, Any] | None, *, max_age_seconds: float = 20.0) -> bool:
+    if not heartbeat or str(heartbeat.get("status") or "").lower() != "running":
+        return False
+    raw_pid = heartbeat.get("pid")
+    if isinstance(raw_pid, int) and raw_pid > 0:
+        from usb_analyzer.service import is_pid_running
+
+        if not is_pid_running(raw_pid):
+            return False
+    updated_raw = heartbeat.get("updated_at")
+    if isinstance(updated_raw, str) and updated_raw.strip():
+        with suppress(ValueError):
+            updated_dt = datetime.fromisoformat(updated_raw.strip())
+            if updated_dt.tzinfo is None:
+                updated_dt = updated_dt.replace(tzinfo=UTC)
+            return (datetime.now(UTC) - updated_dt).total_seconds() <= max_age_seconds
+    return False
+
+
+def _detect_monitor_process_running(
+    settings: Settings,
+    *,
+    heartbeat: dict[str, Any] | None = None,
+) -> bool:
+    """Check whether a detached monitor process is alive via PID tracking or fresh heartbeat."""
     from usb_analyzer.service import get_pid_file, get_stored_pids, is_pid_running
 
     pid_file = get_pid_file(settings)
     stored = get_stored_pids(pid_file)
     monitor_pid = stored.get("monitor_pid")
-    if monitor_pid is None:
-        return False
-    return is_pid_running(monitor_pid)
+    if monitor_pid is not None and is_pid_running(monitor_pid):
+        return True
+    hb = heartbeat if heartbeat is not None else _read_monitor_heartbeat(settings)
+    return _is_heartbeat_fresh(hb)
 
 
 def _find_pnputil_path() -> str | None:
@@ -176,6 +221,27 @@ def _probe_device_monitoring(os_platform: str, *, monitor_running: bool) -> Capa
             importlib.util.find_spec("pythoncom") is not None
             or importlib.util.find_spec("win32com") is not None
         )
+        setupapi_ok = (
+            getattr(ctypes, "WinDLL", None) is not None
+            and getattr(ctypes, "Structure", None) is not None
+        )
+        if setupapi_ok and has_wmi and has_com:
+            detail = (
+                "Windows SetupAPI + cfgmgr32 fast PnP enumeration (and WMI/COM event watcher) is ready"
+                + (" and detached monitor service is running." if monitor_running else " (on-demand API inventory ready; detached monitor process not started).")
+            )
+            return CapabilityItem(
+                name="Device Monitoring",
+                status=CapabilityState.ACTIVE,
+                mechanism="Windows SetupAPI + cfgmgr32 + WMI Win32_DeviceChangeEvent",
+                detail=detail,
+                verified=True,
+                metadata={
+                    "backend": "windows_setupapi",
+                    "wmi_available": True,
+                    "monitor_process_running": monitor_running,
+                },
+            )
         if has_wmi and has_com:
             detail = (
                 "Windows WMI (Win32_PnPEntity + Win32_DeviceChangeEvent) inventory is ready"
@@ -189,11 +255,20 @@ def _probe_device_monitoring(os_platform: str, *, monitor_running: bool) -> Capa
                 verified=True,
                 metadata={"backend": "windows_wmi", "monitor_process_running": monitor_running},
             )
+        if setupapi_ok:
+            return CapabilityItem(
+                name="Device Monitoring",
+                status=CapabilityState.DEGRADED,
+                mechanism="Windows SetupAPI + cfgmgr32",
+                detail="SetupAPI PnP enumeration active; optional WMI event packages unavailable.",
+                verified=True,
+                metadata={"backend": "windows_setupapi", "wmi_available": False, "monitor_process_running": monitor_running},
+            )
         return CapabilityItem(
             name="Device Monitoring",
             status=CapabilityState.UNAVAILABLE,
-            mechanism="Windows WMI (Win32_PnPEntity)",
-            detail="Required WMI/pywin32 packages are not installed on this Windows host.",
+            mechanism="Windows WMI / SetupAPI",
+            detail="Required WMI/pywin32/SetupAPI interfaces are unavailable on this host.",
             verified=False,
             metadata={"backend": "windows_wmi", "monitor_process_running": monitor_running},
         )
@@ -297,6 +372,7 @@ def _probe_hid_monitoring(
     *,
     hid_detector: BadUsbDetector | None,
     monitor_running: bool,
+    monitor_heartbeat: dict[str, Any] | None = None,
 ) -> HidMonitoringCapability:
     if hid_detector is not None:
         raw = dict(hid_detector.get_capability_status())
@@ -319,6 +395,10 @@ def _probe_hid_monitoring(
             backend=backend,
         )
 
+    hb_fresh = _is_heartbeat_fresh(monitor_heartbeat)
+    hb_hid = monitor_heartbeat.get("hid") if (hb_fresh and isinstance(monitor_heartbeat, dict) and isinstance(monitor_heartbeat.get("hid"), dict)) else None
+    hb_hid_status = str(hb_hid.get("status") or "").upper() if hb_hid else ""
+
     if os_platform == "windows":
         has_win_api = (
             getattr(ctypes, "WinDLL", None) is not None
@@ -335,18 +415,45 @@ def _probe_hid_monitoring(
                 per_device_attribution=False,
                 backend="windows_raw_input",
             )
+        if hb_hid and hb_hid_status in ("UNAVAILABLE", "ERROR"):
+            return HidMonitoringCapability(
+                name="HID Keystroke Defense",
+                status=CapabilityState(hb_hid_status),
+                mechanism="Windows Raw Input (WM_INPUT + GetRawInputDeviceInfoW)",
+                detail=str(hb_hid.get("detail") or "Monitor service reported Windows Raw Input unavailable (likely Session-0 service isolation)."),
+                verified=False,
+                metadata={
+                    "backend": str(hb_hid.get("backend") or "windows_raw_input"),
+                    "per_device_attribution": bool(hb_hid.get("per_device_attribution", False)),
+                    "monitor_process_running": True,
+                    "heartbeat_status": hb_hid_status,
+                },
+                per_device_attribution=bool(hb_hid.get("per_device_attribution", False)),
+                backend=str(hb_hid.get("backend") or "windows_raw_input"),
+            )
         if monitor_running:
+            detail_msg = (
+                f"Monitor process active; Windows Raw Input hook reported {hb_hid_status or 'RUNNING'} "
+                f"(per_device_attribution={bool(hb_hid.get('per_device_attribution', True)) if hb_hid else True})."
+                if hb_hid
+                else (
+                    "Monitor process is running; Windows Raw Input timing hook executes in the "
+                    "detached monitor process (API process cannot directly verify desktop session HWND pump)."
+                )
+            )
             return HidMonitoringCapability(
                 name="HID Keystroke Defense",
                 status=CapabilityState.DEGRADED,
                 mechanism="Windows Raw Input (WM_INPUT + GetRawInputDeviceInfoW)",
-                detail=(
-                    "Monitor process is running; Windows Raw Input timing hook executes in the "
-                    "detached monitor process (API process cannot directly verify desktop session HWND pump)."
-                ),
+                detail=detail_msg,
                 verified=False,
-                metadata={"backend": "windows_raw_input", "per_device_attribution": True, "monitor_process_running": True},
-                per_device_attribution=True,
+                metadata={
+                    "backend": "windows_raw_input",
+                    "per_device_attribution": bool(hb_hid.get("per_device_attribution", True)) if hb_hid else True,
+                    "monitor_process_running": True,
+                    **({"heartbeat_hid": hb_hid} if hb_hid else {}),
+                },
+                per_device_attribution=bool(hb_hid.get("per_device_attribution", True)) if hb_hid else True,
                 backend="windows_raw_input",
             )
         return HidMonitoringCapability(
@@ -530,7 +637,17 @@ def _probe_enforcement(
                 backend="linux_sysfs",
                 can_block_ports=False,
             )
+        udev_writable = False
         if not is_admin:
+            try:
+                udev_writable = any(
+                    os.access(auth_file, os.W_OK)
+                    for auth_file in LINUX_USB_SYSFS_ROOT.glob("*/authorized")
+                    if auth_file.is_file()
+                )
+            except OSError:
+                udev_writable = False
+        if not is_admin and not udev_writable:
             return EnforcementCapability(
                 name="Port Enforcement",
                 status=CapabilityState.DEGRADED,
@@ -540,7 +657,7 @@ def _probe_enforcement(
                     "or udev write permissions on /sys/bus/usb/devices/*/authorized."
                 ),
                 verified=True,
-                metadata={"backend": "linux_sysfs", "can_block_ports": False, "sysfs_available": True},
+                metadata={"backend": "linux_sysfs", "can_block_ports": False, "sysfs_available": True, "udev_writable": False},
                 backend="linux_sysfs",
                 can_block_ports=False,
             )
@@ -548,9 +665,18 @@ def _probe_enforcement(
             name="Port Enforcement",
             status=CapabilityState.ACTIVE,
             mechanism=mechanism,
-            detail="Linux sysfs pre-driver USB port authorization active with root privileges.",
+            detail=(
+                "Linux sysfs pre-driver USB port authorization active via udev group write permissions."
+                if udev_writable and not is_admin
+                else "Linux sysfs pre-driver USB port authorization active with root privileges."
+            ),
             verified=True,
-            metadata={"backend": "linux_sysfs", "can_block_ports": True, "sysfs_available": True},
+            metadata={
+                "backend": "linux_sysfs",
+                "can_block_ports": True,
+                "sysfs_available": True,
+                "udev_writable": udev_writable or is_admin,
+            },
             backend="linux_sysfs",
             can_block_ports=True,
         )
@@ -613,14 +739,23 @@ def _probe_quarantine(settings: Settings, *, policy_mode: str) -> CapabilityItem
     )
 
 
-def _probe_antivirus() -> AntivirusCapability:
-    probe = probe_antivirus_capabilities()
+def _probe_antivirus(
+    settings: Settings | None = None,
+    *,
+    av_probe: dict[str, Any] | None = None,
+) -> AntivirusCapability:
+    probe = dict(av_probe) if av_probe is not None else probe_antivirus_capabilities()
     probe_status = str(probe.get("status") or "UNAVAILABLE").upper()
     engine = str(probe.get("engine") or "none")
     binary_path = probe.get("binary_path")
-    integrated = bool(probe.get("integrated_in_scan_pipeline", False))
+    opt_in_enabled = bool(settings.host_av_scan_enabled) if settings is not None else False
+    integrated = bool(probe.get("integrated_in_scan_pipeline", False)) or (
+        opt_in_enabled and probe_status == "AVAILABLE"
+    )
     os_rt = bool(probe.get("os_realtime_block_detection", False))
     detail = str(probe.get("detail") or "")
+    if integrated and not probe.get("integrated_in_scan_pipeline", False):
+        detail = f"{detail} Opt-in host antivirus CLI triage enabled."
 
     if probe_status == "UNAVAILABLE":
         state = CapabilityState.UNAVAILABLE
@@ -674,7 +809,7 @@ def _probe_database_health(settings: Settings, event_store: EventStore | None) -
             integrity_ok=False,
         )
 
-    if integrity_ok and schema_version >= 2:
+    if integrity_ok and schema_version >= SCHEMA_VERSION:
         state = CapabilityState.ACTIVE
     elif integrity_ok:
         state = CapabilityState.DEGRADED
@@ -748,16 +883,18 @@ def collect_system_capabilities(
     hid_detector: BadUsbDetector | None = None,
     websocket_client_count: int = 0,
     monitor_active: bool | None = None,
+    av_probe: dict[str, Any] | None = None,
 ) -> SystemCapabilities:
     """Collect verified OS, privilege, scanner, HID, enforcement, and DB capabilities."""
     cfg = settings or get_settings()
     os_platform = detect_os_platform()
     is_admin = is_process_admin()
     resolved_mode = (policy_mode or cfg.policy_mode).strip().lower()
+    monitor_hb = _read_monitor_heartbeat(cfg)
     monitor_running = (
         monitor_active
         if monitor_active is not None
-        else _detect_monitor_process_running(cfg)
+        else _detect_monitor_process_running(cfg, heartbeat=monitor_hb)
     )
 
     return SystemCapabilities(
@@ -772,10 +909,11 @@ def collect_system_capabilities(
             os_platform,
             hid_detector=hid_detector,
             monitor_running=monitor_running,
+            monitor_heartbeat=monitor_hb,
         ),
         enforcement=_probe_enforcement(os_platform, is_admin=is_admin, policy_mode=resolved_mode),
         quarantine=_probe_quarantine(cfg, policy_mode=resolved_mode),
-        antivirus_integration=_probe_antivirus(),
+        antivirus_integration=_probe_antivirus(cfg, av_probe=av_probe),
         database_health=_probe_database_health(cfg, event_store),
         event_queue_health=_probe_event_queue_health(cfg),
         websocket_health=_probe_websocket_health(websocket_client_count),

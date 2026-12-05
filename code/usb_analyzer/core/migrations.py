@@ -9,7 +9,7 @@ from collections.abc import Iterator
 from contextlib import closing, contextmanager
 from pathlib import Path
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 GENESIS_HASH = "0" * 64
 
 
@@ -120,6 +120,11 @@ def migrate_database(connection: sqlite3.Connection) -> int:
     connection.execute("PRAGMA synchronous=NORMAL")
 
     current_version = int(connection.execute("PRAGMA user_version").fetchone()[0])
+    if current_version > SCHEMA_VERSION:
+        raise RuntimeError(
+            f"Database schema version {current_version} is newer than supported version "
+            f"{SCHEMA_VERSION}; upgrade USB Analyzer before opening this database."
+        )
 
     # Core tables (v0/v1 + v2 columns)
     connection.execute(
@@ -155,6 +160,12 @@ def migrate_database(connection: sqlite3.Connection) -> int:
     connection.execute("CREATE INDEX IF NOT EXISTS idx_events_severity ON events(severity)")
     connection.execute("CREATE INDEX IF NOT EXISTS idx_events_event_type ON events(event_type)")
     connection.execute("CREATE INDEX IF NOT EXISTS idx_events_scan_id ON events(scan_id)")
+    connection.execute(
+        "CREATE INDEX IF NOT EXISTS idx_events_device_time ON events(LOWER(device_id), time DESC)"
+    )
+    connection.execute(
+        "CREATE INDEX IF NOT EXISTS idx_events_sev_type_time ON events(severity, event_type, time DESC)"
+    )
 
     # Policy / Whitelist tables
     connection.execute(
@@ -267,6 +278,9 @@ def migrate_database(connection: sqlite3.Connection) -> int:
     )
     connection.execute("CREATE INDEX IF NOT EXISTS idx_quarantine_status ON quarantine_records(status)")
     connection.execute("CREATE INDEX IF NOT EXISTS idx_quarantine_device_id ON quarantine_records(device_id)")
+    connection.execute(
+        "CREATE INDEX IF NOT EXISTS idx_quarantine_status_created ON quarantine_records(status, quarantined_at DESC)"
+    )
 
     connection.execute(
         """
