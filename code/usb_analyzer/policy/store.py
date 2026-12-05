@@ -238,17 +238,33 @@ class WhitelistStore:
                 return entry
         return None
 
-    def get_policy_mode(self) -> PolicyMode | None:
-        """Return persisted policy mode if configured and supported, otherwise ``None``."""
+    def get_setting(self, key: str) -> str | None:
+        """Read an arbitrary string setting from SQLite ``policy_settings``."""
         with sqlite_connection(self.database_path) as connection:
             row = connection.execute(
-                "SELECT value FROM policy_settings WHERE key = 'policy_mode'"
+                "SELECT value FROM policy_settings WHERE key = ?",
+                (key,),
             ).fetchone()
-        if row is None:
+        return str(row["value"]) if row is not None else None
+
+    def set_setting(self, key: str, value: str) -> None:
+        """Upsert a string setting in SQLite ``policy_settings``."""
+        with sqlite_connection(self.database_path) as connection:
+            connection.execute(
+                """
+                INSERT INTO policy_settings (key, value) VALUES (?, ?)
+                ON CONFLICT(key) DO UPDATE SET value = excluded.value
+                """,
+                (key, value),
+            )
+
+    def get_policy_mode(self) -> PolicyMode | None:
+        """Return persisted policy mode if configured and supported, otherwise ``None``."""
+        raw = self.get_setting("policy_mode")
+        if raw is None:
             return None
-        raw = str(row["value"]).strip().lower()
         try:
-            return PolicyMode(raw)
+            return PolicyMode(raw.strip().lower())
         except ValueError:
             return None
 
@@ -256,14 +272,7 @@ class WhitelistStore:
         """Persist policy mode in SQLite so API and monitor stay synchronized."""
         raw = mode.value if isinstance(mode, PolicyMode) else str(mode).strip().lower()
         resolved = PolicyMode(raw)
-        with sqlite_connection(self.database_path) as connection:
-            connection.execute(
-                """
-                INSERT INTO policy_settings (key, value) VALUES ('policy_mode', ?)
-                ON CONFLICT(key) DO UPDATE SET value = excluded.value
-                """,
-                (resolved.value,),
-            )
+        self.set_setting("policy_mode", resolved.value)
         self.record_audit_action(
             actor="policy-store",
             action="policy.mode_update",

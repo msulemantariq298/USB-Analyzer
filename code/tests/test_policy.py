@@ -276,7 +276,7 @@ def test_policy_api_endpoints() -> None:
     token = load_api_token(api_main.settings)
     headers = {"X-API-Token": token}
 
-    status_resp = client.get("/api/v1/policy/status")
+    status_resp = client.get("/api/v1/policy/status", headers=headers)
     assert status_resp.status_code == 200
     assert "mode" in status_resp.json()
 
@@ -288,7 +288,9 @@ def test_policy_api_endpoints() -> None:
         "notes": "Testing API",
     }
 
-    # Unauthenticated mutations rejected with 401
+    # Unauthenticated reads and mutations rejected with 401
+    assert client.get("/api/v1/policy/status").status_code == 401
+    assert client.get("/api/v1/policy/whitelist").status_code == 401
     assert client.post("/api/v1/policy/whitelist", json=new_entry).status_code == 401
     assert client.post("/api/v1/policy/mode", json={"mode": "balanced"}).status_code == 401
 
@@ -296,7 +298,7 @@ def test_policy_api_endpoints() -> None:
     assert create_resp.status_code == 201
     entry_id = create_resp.json()["id"]
 
-    list_resp = client.get("/api/v1/policy/whitelist")
+    list_resp = client.get("/api/v1/policy/whitelist", headers=headers)
     assert list_resp.status_code == 200
     entries = list_resp.json()
     assert any(e["id"] == entry_id for e in entries)
@@ -387,3 +389,42 @@ def test_whitelist_store_policy_mode_and_session_allow(tmp_path: Path) -> None:
     assert store.is_device_allowed_session(dev_id) is True
     store.clear_device_session(dev_id)
     assert store.is_device_allowed_session(dev_id) is False
+
+
+def test_windows_pnputil_blocker_skips_already_enabled_and_uses_cfgmgr32_status(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from usb_analyzer.policy import enforcement as enf_mod
+
+    called = False
+
+    def unexpected_run(*_args: object, **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        nonlocal called
+        called = True
+        return subprocess.CompletedProcess(args=["pnputil"], returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr(enf_mod, "_probe_cfgmgr32_status", lambda _dev_id: "started")
+    monkeypatch.setattr(subprocess, "run", unexpected_run)
+    blocker = WindowsPnpUtilBlocker(dry_run=False)
+    ok, msg = blocker.enable_device(r"USB\VID_0BDA&PID_0129\001")
+    assert ok is True
+    assert "already enabled" in msg.lower()
+    assert called is False
+
+    # Disconnected node returns clean failure without noisy pnputil spawn
+    monkeypatch.setattr(enf_mod, "_probe_cfgmgr32_status", lambda _dev_id: "disconnected")
+    ok_missing, msg_missing = blocker.enable_device(r"USB\VID_0BDA&PID_0129\001")
+    assert ok_missing is False
+    assert "disconnected" in msg_missing.lower()
+    assert called is False
+
+    # cfgmgr32 locale-independent Disabled verification overrideslocalized pnputil stdout
+    monkeypatch.setattr(enf_mod, "_probe_cfgmgr32_status", lambda _dev_id: "disabled")
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda cmd, **_kwargs: subprocess.CompletedProcess(args=cmd, returncode=0, stdout="OK", stderr=""),
+    )
+    ok_dis, msg_dis = blocker.disable_device(r"USB\VID_0BDA&PID_0129\001")
+    assert ok_dis is True
+    assert "Verified Status: Disabled" in msg_dis

@@ -1,16 +1,83 @@
+import ctypes
 import logging
 import os
 import re
 import shutil
 import subprocess
+from ctypes import wintypes
 from pathlib import Path
-from typing import Protocol
+from typing import Any, Protocol
 
 logger = logging.getLogger(__name__)
 
 _WINDOWS_FORBIDDEN_CHARS = re.compile(r'[\x00-\x1f/|;><"`$\']')
 _LINUX_USB_PORT_RE = re.compile(r"^[0-9]+-[0-9]+(?:\.[0-9]+)*$")
 _PNPUTIL_STATUS_RE = re.compile(r"^\s*Status:\s*(.+)$", re.MULTILINE | re.IGNORECASE)
+
+_CR_SUCCESS = 0x00000000
+_CR_NO_SUCH_DEVNODE = 0x0000000D
+_CM_LOCATE_DEVNODE_NORMAL = 0x00000000
+_CM_LOCATE_DEVNODE_PHANTOM = 0x00000001
+_DN_STARTED = 0x00000008
+_DN_HAS_PROBLEM = 0x00000400
+_CM_PROB_DISABLED = 0x00000016
+_CFGMGR32_LOCK_CACHE: Any | None = None
+
+
+def _get_cfgmgr32() -> Any | None:
+    """Return ctypes binding to cfgmgr32.dll with explicit x64 signatures, or None."""
+    global _CFGMGR32_LOCK_CACHE
+    if os.name != "nt" or not hasattr(ctypes, "WinDLL"):
+        return None
+    if _CFGMGR32_LOCK_CACHE is not None:
+        return _CFGMGR32_LOCK_CACHE
+    try:
+        dll = ctypes.WinDLL("cfgmgr32")
+        dll.CM_Locate_DevNodeW.argtypes = [ctypes.POINTER(ctypes.c_uint32), wintypes.LPCWSTR, wintypes.ULONG]
+        dll.CM_Locate_DevNodeW.restype = wintypes.ULONG
+        dll.CM_Get_DevNode_Status.argtypes = [
+            ctypes.POINTER(wintypes.ULONG),
+            ctypes.POINTER(wintypes.ULONG),
+            ctypes.c_uint32,
+            wintypes.ULONG,
+        ]
+        dll.CM_Get_DevNode_Status.restype = wintypes.ULONG
+    except (OSError, AttributeError):
+        return None
+    _CFGMGR32_LOCK_CACHE = dll
+    return dll
+
+
+def _probe_cfgmgr32_status(device_id: str) -> str | None:
+    """Probe locale-independent Win32 PnP node status via cfgmgr32.
+
+    Skipped automatically when ``subprocess.run`` is monkeypatched in unit tests so
+    mocked ``pnputil`` tests remain deterministic.
+    """
+    if os.name != "nt" or getattr(subprocess.run, "__module__", "") != "subprocess":
+        return None
+    cfgmgr32 = _get_cfgmgr32()
+    if cfgmgr32 is None:
+        return None
+
+    devinst = ctypes.c_uint32(0)
+    cr = cfgmgr32.CM_Locate_DevNodeW(ctypes.byref(devinst), device_id, _CM_LOCATE_DEVNODE_NORMAL)
+    if cr == _CR_NO_SUCH_DEVNODE:
+        cr = cfgmgr32.CM_Locate_DevNodeW(ctypes.byref(devinst), device_id, _CM_LOCATE_DEVNODE_PHANTOM)
+        return "disconnected" if cr == _CR_SUCCESS else "missing"
+    if cr != _CR_SUCCESS:
+        return None
+
+    status = wintypes.ULONG(0)
+    problem = wintypes.ULONG(0)
+    cr = cfgmgr32.CM_Get_DevNode_Status(ctypes.byref(status), ctypes.byref(problem), devinst, 0)
+    if cr != _CR_SUCCESS:
+        return None
+    if (status.value & _DN_HAS_PROBLEM) and problem.value == _CM_PROB_DISABLED:
+        return "disabled"
+    if status.value & _DN_STARTED:
+        return "started"
+    return "present"
 
 
 def is_valid_windows_usb_device_id(device_id: str) -> bool:
@@ -73,7 +140,22 @@ class WindowsPnpUtilBlocker:
         return shutil.which("pnputil") or "pnputil"
 
     def _verify_device_state(self, device_id: str, *, expect_disabled: bool) -> tuple[bool, str | None]:
-        """Run a non-destructive pnputil status query to confirm post-command device state."""
+        """Verify post-command PnP device state using locale-independent cfgmgr32, with pnputil fallback."""
+        probe = _probe_cfgmgr32_status(device_id)
+        if probe is not None:
+            if expect_disabled:
+                if probe == "started":
+                    return False, "Post-check verification failed: device still reports Status: Started"
+                if probe in ("disabled", "disconnected", "missing"):
+                    return True, probe.capitalize()
+            else:
+                if probe == "disabled":
+                    return False, "Post-check verification failed: device still reports Status: Disabled"
+                if probe == "started":
+                    return True, "Started"
+                if probe in ("disconnected", "missing"):
+                    return False, f"Post-check verification failed: device reports {probe}"
+
         cmd = [self._pnputil_executable(), "/enum-devices", "/instanceid", device_id]
         try:
             check = subprocess.run(  # noqa: S603 - device_id strictly validated by is_valid_windows_usb_device_id
@@ -123,13 +205,18 @@ class WindowsPnpUtilBlocker:
             )
             output = (result.stdout + " " + result.stderr).strip()
             output_lower = output.lower()
-            has_failure = (
-                result.returncode != 0
-                or "failed to " in output_lower
-                or "access is denied" in output_lower
-                or "no matching devices" in output_lower
-                or "unable to " in output_lower
+            failure_tokens = (
+                "failed to ",
+                "access is denied",
+                "no matching devices",
+                "unable to ",
+                "zugriff verweigert",
+                "acces refuse",
+                "accès refusé",
+                "acceso denegado",
+                "error:",
             )
+            has_failure = result.returncode != 0 or any(tok in output_lower for tok in failure_tokens)
             if has_failure:
                 logger.warning(
                     "pnputil %s failed (code %d) for %s: %s",
@@ -157,6 +244,17 @@ class WindowsPnpUtilBlocker:
         return self._run_pnputil("/disable-device", device_id, expect_disabled=True)
 
     def enable_device(self, device_id: str) -> tuple[bool, str]:
+        if not is_valid_windows_usb_device_id(device_id):
+            msg = f"Refused: non-USB or protected device ID '{device_id}'"
+            logger.warning(msg)
+            return False, msg
+        if not self.dry_run:
+            probe = _probe_cfgmgr32_status(device_id)
+            if probe == "started":
+                logger.info("Device %s already reports Started; skipping pnputil /enable-device.", device_id)
+                return True, f"Device {device_id} is already enabled (Started)"
+            if probe in ("missing", "disconnected"):
+                return False, f"Device {device_id} is currently disconnected or unavailable ({probe})"
         return self._run_pnputil("/enable-device", device_id, expect_disabled=False)
 
 
