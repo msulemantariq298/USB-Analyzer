@@ -1,74 +1,74 @@
-import xml.etree.ElementTree as ET
+from typing import Any
 
-from usb_analyzer.core.windows_notifier import (
-    build_notification_urls,
-    build_toast_xml,
-)
+import pytest
 
-
-def test_build_notification_urls_without_device_id() -> None:
-    urls = build_notification_urls(device_id=None, severity="info")
-    assert urls == {
-        "inspect": "http://127.0.0.1:8000/open",
-        "block": "http://127.0.0.1:8000/open",
-        "allow": "http://127.0.0.1:8000/open",
-    }
+from usb_analyzer.core import windows_notifier
 
 
-def test_build_notification_urls_for_warning_device() -> None:
-    dev_id = r"USB\VID_1234&PID_5678\SERIAL_01"
-    urls = build_notification_urls(device_id=dev_id, severity="warning")
-    assert "open?inspect_device=USB%5CVID_1234%26PID_5678%5CSERIAL_01" in urls["inspect"]
-    assert "&triage=1" in urls["inspect"]
-    assert "open?toast_action=block&device_id=USB%5CVID_1234%26PID_5678%5CSERIAL_01" in urls["block"]
-    assert "open?toast_action=allow&device_id=USB%5CVID_1234%26PID_5678%5CSERIAL_01" in urls["allow"]
+def test_legacy_powershell_toast_xml_builders_removed() -> None:
+    assert not hasattr(windows_notifier, "build_toast_xml")
+    assert not hasattr(windows_notifier, "build_notification_urls")
 
 
-def test_build_toast_xml_warning_includes_block_and_allow_actions() -> None:
-    xml_str = build_toast_xml(
-        title="Suspicious USB Device Detected",
-        message="Unrecognized & untrusted device attached",
-        severity="warning",
-        device_id=r"USB\VID_1234&PID_5678\SN&01",
-    )
-    root = ET.fromstring(xml_str)
-    assert root.tag == "toast"
-    assert root.attrib["activationType"] == "protocol"
-    assert root.attrib["scenario"] == "reminder"
-    assert "inspect_device=" in root.attrib["launch"]
-    assert "triage=1" in root.attrib["launch"]
+def test_notification_pub_sub_lifecycle(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("USB_ANALYZER_DISABLE_NOTIFICATIONS", raising=False)
+    windows_notifier.clear_notification_handlers()
 
-    actions = root.findall("./actions/action")
-    assert [a.attrib["content"] for a in actions] == ["Block Device", "Let It Run"]
-    assert "toast_action=block" in actions[0].attrib["arguments"]
-    assert "toast_action=allow" in actions[1].attrib["arguments"]
-    assert all(a.attrib["activationType"] == "protocol" for a in actions)
+    received: list[dict[str, Any]] = []
 
+    def handler_a(payload: dict[str, Any]) -> None:
+        received.append(payload)
 
-def test_build_toast_xml_non_interactive_warning_omits_block_allow_buttons() -> None:
-    xml_str = build_toast_xml(
-        title="USB Protection Paused",
-        message="Background service stopped.",
-        severity="warning",
-        device_id=None,
+    windows_notifier.register_notification_handler(handler_a)
+    windows_notifier.register_notification_handler(handler_a)  # idempotent
+
+    windows_notifier.send_desktop_notification(
+        "Threat Detected",
+        "BadUSB keystroke injection blocked",
+        severity="CRITICAL",
+        device_id=r"USB\VID_16C0&PID_05DF\001",
         interactive=False,
     )
-    root = ET.fromstring(xml_str)
-    assert root.attrib.get("scenario") is None
-    actions = root.findall("./actions/action")
-    assert [a.attrib["content"] for a in actions] == ["Open Dashboard"]
+
+    assert len(received) == 1
+    assert received[0] == {
+        "title": "Threat Detected",
+        "message": "BadUSB keystroke injection blocked",
+        "severity": "critical",
+        "device_id": r"USB\VID_16C0&PID_05DF\001",
+        "interactive": False,
+    }
+
+    windows_notifier.unregister_notification_handler(handler_a)
+    windows_notifier.send_desktop_notification("Ignored", "After unregister")
+    assert len(received) == 1
 
 
-def test_build_toast_xml_critical_shows_view_details() -> None:
-    xml_str = build_toast_xml(
-        title="Threat Blocked",
-        message="Malware drive blocked",
-        severity="critical",
-        device_id=r"USBSTOR\DISK&VEN_TEST\001",
-    )
-    root = ET.fromstring(xml_str)
-    assert root.attrib["duration"] == "long"
-    assert "inspect_device=" in root.attrib["launch"]
-    assert "triage=1" not in root.attrib["launch"]
-    actions = root.findall("./actions/action")
-    assert [a.attrib["content"] for a in actions] == ["View Details"]
+def test_notification_handler_failure_isolated_and_disable_flag_respected(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    windows_notifier.clear_notification_handlers()
+    delivered: list[str] = []
+
+    def broken_handler(_payload: dict[str, Any]) -> None:
+        raise RuntimeError("transient handler failure")
+
+    def healthy_handler(payload: dict[str, Any]) -> None:
+        delivered.append(str(payload["title"]))
+
+    windows_notifier.register_notification_handler(broken_handler)
+    windows_notifier.register_notification_handler(healthy_handler)
+
+    # Disabled via env flag (default in pytest)
+    monkeypatch.setenv("USB_ANALYZER_DISABLE_NOTIFICATIONS", "1")
+    windows_notifier.send_desktop_notification("Suppressed", "Should not dispatch")
+    assert delivered == []
+
+    # Enabled -> broken handler does not prevent healthy handler from receiving
+    monkeypatch.setenv("USB_ANALYZER_DISABLE_NOTIFICATIONS", "0")
+    windows_notifier.send_desktop_notification("Delivered", "Should reach healthy handler")
+    assert delivered == ["Delivered"]
+
+    windows_notifier.clear_notification_handlers()
+    windows_notifier.send_desktop_notification("After Clear", "No handlers left")
+    assert delivered == ["Delivered"]

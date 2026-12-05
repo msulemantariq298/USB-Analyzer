@@ -1,0 +1,19 @@
+# USB Analyzer Linux udev rules (syntax-inspected; validate on target Linux hardware)
+#
+# Permissions model (non-root daemon vs root vs desktop uaccess):
+#   1. Grants the dedicated 'usb_analyzer' system group write access (0664) to
+#      /sys/bus/usb/devices/*/authorized so LinuxSysfsBlocker can pre-authorize /
+#      de-authorize USB devices without running the Python monitor as UID 0 (root).
+#      We use a dedicated system group instead of logind TAG+="uaccess" because the
+#      monitor runs headless under systemd User=usb-analyzer without a desktop seat.
+#      Operators preferring root-only sysfs writes may drop rule #1 and run the monitor
+#      service as root (updating ReadWritePaths / User in usb-analyzer-monitor.service).
+#   2. Grants 'usb_analyzer' read-only POSIX ACL (fallback: group 'usb_analyzer') on
+#      keyboard /dev/input/event* devices for timing-only BadUSB evdev cadence checks
+#      while keeping primary ownership on standard group 'input' (0660).
+
+# 1. USB device sysfs authorization attribute (/sys/bus/usb/devices/<port>/authorized)
+ACTION=="add|change", SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", TEST=="authorized", RUN+="/bin/sh -c 'chgrp usb_analyzer \"$1\" && chmod 0664 \"$1\"' _ /sys$devpath/authorized"
+
+# 2. Keyboard evdev nodes (/dev/input/event*) for non-logging timing capture
+ACTION=="add|change", SUBSYSTEM=="input", KERNEL=="event[0-9]*", ENV{ID_INPUT_KEYBOARD}=="1", GROUP="input", MODE="0660", RUN+="/bin/sh -c 'command -v setfacl >/dev/null 2>&1 && setfacl -m g:usb_analyzer:r \"$1\" || chgrp usb_analyzer \"$1\"' _ $devnode"

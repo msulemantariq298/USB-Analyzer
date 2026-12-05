@@ -1,0 +1,39 @@
+[Unit]
+Description=USB Analyzer Linux Hardware, evdev HID & Storage Monitor
+Documentation=https://github.com/USB-Analyzer/USB-Analyzer
+After=systemd-udevd.service usb-analyzer-api.service
+Wants=usb-analyzer-api.service
+
+[Service]
+Type=simple
+User=usb-analyzer
+Group=usb-analyzer
+SupplementaryGroups=usb_analyzer input
+WorkingDirectory=/opt/usb-analyzer
+Environment="PYTHONPATH=/opt/usb-analyzer/code"
+Environment="USB_ANALYZER_DATA_DIR=/var/lib/usb-analyzer"
+Environment="USB_ANALYZER_DATABASE_PATH=/var/lib/usb-analyzer/usb_analyzer.db"
+Environment="USB_ANALYZER_QUARANTINE_DIR=/var/lib/usb-analyzer/quarantine"
+Environment="USB_ANALYZER_LOG_DIR=/var/log/usb-analyzer"
+Environment="USB_ANALYZER_SPOOL_DIR=/var/lib/usb-analyzer/spool"
+Environment="USB_ANALYZER_AUTH_TOKEN_PATH=/var/lib/usb-analyzer/.api_token"
+Environment="USB_ANALYZER_API_BASE_URL=http://127.0.0.1:8000"
+Environment="USB_ANALYZER_POLICY_MODE=balanced"
+Environment="USB_ANALYZER_AUTH_ENABLED=true"
+Environment="USB_ANALYZER_CONSOLE_HID_SELF_PROTECT=true"
+Environment="USB_ANALYZER_HOST_AV_SCAN_ENABLED=false"
+EnvironmentFile=-/etc/usb-analyzer/usb-analyzer.env
+ExecStart=/opt/usb-analyzer/.venv/bin/python -m usb_analyzer.device_monitor.linux
+Restart=on-failure
+RestartSec=5s
+TimeoutStopSec=15s
+
+# Service hardening while retaining access to sysfs USB authorization, evdev inputs, and removable mounts
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=/var/lib/usb-analyzer /var/log/usb-analyzer /sys -/media -/mnt -/run/media
+
+[Install]
+WantedBy=multi-user.target

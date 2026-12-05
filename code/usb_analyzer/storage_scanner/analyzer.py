@@ -2,19 +2,24 @@
 
 Computes single-pass SHA-256 and MD5 hashes, Shannon entropy, magic-byte file
 type verification (plus COFF/PE header metadata), OS file attributes/timestamps,
-and an explainable 0-100 risk score with per-indicator weight breakdowns.
+evidence-based threat classification, and an explainable 0-100 risk score with
+per-indicator weight breakdowns.
 """
 
 from __future__ import annotations
 
-from dataclasses import dataclass
-from datetime import datetime, timezone
 import hashlib
 import math
 import os
-from pathlib import Path
+import shutil
 import stat
 import struct
+import subprocess
+from collections import Counter
+from collections.abc import Iterable
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any
 
 FLAG_EXTENSION_MISMATCH = "extension_signature_mismatch"
@@ -22,11 +27,29 @@ FLAG_HIGH_ENTROPY = "high_entropy_packed"
 FLAG_OBFUSCATED_SCRIPT_ENTROPY = "obfuscated_script_entropy"
 FLAG_HIDDEN_SYSTEM = "hidden_system_attribute"
 FLAG_KEYWORD_INDICATOR = "suspicious_keyword_indicator"
+FLAG_ZIP_BOMB = "zip_bomb_blocked"
+FLAG_ARCHIVE_LIMIT = "archive_limit_exceeded"
+FLAG_ZIP_SLIP = "zip_slip_path_traversal"
+FLAG_ENCRYPTED_ARCHIVE = "encrypted_archive_unscannable"
+FLAG_UNSUPPORTED_ARCHIVE = "unsupported_archive_unscannable"
+FLAG_UNREADABLE_FILE = "unreadable_file_unscannable"
 
-_HEADER_SAMPLE_BYTES = 8192
+_HEADER_SAMPLE_BYTES = 36864  # Exceeds 0x8006 (ISO-9660 'CD001' PVD offset)
+_EXACT_ENTROPY_LIMIT_BYTES = 1024 * 1024
+_WINDOW_SAMPLE_BYTES = 32768
 _FILE_ATTRIBUTE_READONLY = getattr(stat, "FILE_ATTRIBUTE_READONLY", 0x1)
 _FILE_ATTRIBUTE_HIDDEN = getattr(stat, "FILE_ATTRIBUTE_HIDDEN", 0x2)
 _FILE_ATTRIBUTE_SYSTEM = getattr(stat, "FILE_ATTRIBUTE_SYSTEM", 0x4)
+
+_WARNING_YARA_RULES: frozenset[str] = frozenset({
+    "Macro_AutoExec",
+    "UPX_Packed_PE_Binary",
+    "Suspicious_PE_Injection_APIs",
+    "Suspicious_PE_Keylogger_APIs",
+})
+_MASQUERADE_YARA_RULES: frozenset[str] = frozenset(
+    {"Disguised_PE_Executable", "Double_Extension_Masquerade", "RTLO_Character_Spoof"}
+)
 
 _NATURALLY_COMPRESSED_EXTENSIONS: frozenset[str] = frozenset(
     {
@@ -96,13 +119,11 @@ def calculate_shannon_entropy(data: bytes) -> float:
     """Compute Shannon entropy in bits/byte (0.00 - 8.00)."""
     if not data:
         return 0.0
-    counts = [0] * 256
-    for byte in data:
-        counts[byte] += 1
-    return _entropy_from_counts(counts, len(data))
+    counts = Counter(data)
+    return _entropy_from_counts(counts.values(), len(data))
 
 
-def _entropy_from_counts(counts: list[int], total: int) -> float:
+def _entropy_from_counts(counts: Iterable[int], total: int) -> float:
     if total <= 0:
         return 0.0
     entropy = 0.0
@@ -119,9 +140,10 @@ def analyze_file_stream(path: Path, chunk_size: int = 1024 * 1024) -> tuple[str,
         raise ValueError("chunk_size must be greater than zero")
 
     sha256_h = hashlib.sha256()
-    md5_h = hashlib.md5()
-    counts = [0] * 256
+    md5_h = hashlib.md5(usedforsecurity=False)
+    byte_counts: Counter[int] = Counter()
     total_bytes = 0
+    entropy_sample_bytes = 0
     header_parts: list[bytes] = []
     header_collected = 0
 
@@ -129,17 +151,31 @@ def analyze_file_stream(path: Path, chunk_size: int = 1024 * 1024) -> tuple[str,
         while chunk := handle.read(chunk_size):
             sha256_h.update(chunk)
             md5_h.update(chunk)
-            total_bytes += len(chunk)
+            chunk_len = len(chunk)
+            prev_total = total_bytes
+            total_bytes += chunk_len
             if header_collected < _HEADER_SAMPLE_BYTES:
-                take = min(len(chunk), _HEADER_SAMPLE_BYTES - header_collected)
+                take = min(chunk_len, _HEADER_SAMPLE_BYTES - header_collected)
                 header_parts.append(chunk[:take])
                 header_collected += take
-            for idx in range(256):
-                c = chunk.count(idx)
-                if c:
-                    counts[idx] += c
 
-    entropy = _entropy_from_counts(counts, total_bytes)
+            if prev_total < _EXACT_ENTROPY_LIMIT_BYTES:
+                byte_counts.update(chunk)
+                entropy_sample_bytes += chunk_len
+            elif chunk_len >= _WINDOW_SAMPLE_BYTES * 4:
+                step = chunk_len // 4
+                for i in range(4):
+                    start = i * step
+                    window = chunk[start : start + _WINDOW_SAMPLE_BYTES]
+                    byte_counts.update(window)
+                    entropy_sample_bytes += len(window)
+            else:
+                sample_len = max(1, chunk_len // 8)
+                window = chunk[:sample_len]
+                byte_counts.update(window)
+                entropy_sample_bytes += len(window)
+
+    entropy = _entropy_from_counts(byte_counts.values(), entropy_sample_bytes)
     return sha256_h.hexdigest(), md5_h.hexdigest(), entropy, total_bytes, b"".join(header_parts)
 
 
@@ -163,7 +199,7 @@ def extract_pe_metadata(header: bytes) -> dict[str, Any] | None:
     compiled_at = None
     if time_stamp > 0:
         try:
-            compiled_at = datetime.fromtimestamp(time_stamp, tz=timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+            compiled_at = datetime.fromtimestamp(time_stamp, tz=UTC).strftime("%Y-%m-%d %H:%M:%S UTC")
         except (OSError, OverflowError, ValueError):
             compiled_at = None
 
@@ -176,9 +212,7 @@ def extract_pe_metadata(header: bytes) -> dict[str, Any] | None:
 
 
 def _looks_like_text(sample: bytes) -> bool:
-    if not sample:
-        return False
-    if b"\x00" in sample:
+    if not sample or b"\x00" in sample:
         return False
     printable = sum(1 for b in sample if 32 <= b <= 126 or b in (9, 10, 13))
     return (printable / len(sample)) >= 0.85
@@ -207,7 +241,6 @@ def detect_magic_file_type(header: bytes, extension: str = "") -> FileTypeInfo:
 
     pe_info = extract_pe_metadata(header)
 
-    # ZIP-based containers (OOXML documents, JAR, ZIP)
     if header.startswith(b"PK\x03\x04") or header.startswith(b"PK\x05\x06"):
         if ext in _OFFICE_OPENXML_EXTENSIONS:
             return FileTypeInfo("OOXML Document", "application/vnd.openxmlformats-officedocument", True, False)
@@ -226,7 +259,6 @@ def detect_magic_file_type(header: bytes, extension: str = "") -> FileTypeInfo:
 
     for sig, offset, label, mime, compressed in _MAGIC_SIGNATURES:
         if len(header) >= offset + len(sig) and header[offset : offset + len(sig)] == sig:
-            # Verify MZ has either PE header or non-text binary bytes so plain prose starting with 'MZ' is ignored
             if sig == b"MZ" and pe_info is None and (len(header) < 64 or _looks_like_text(header[:256])):
                 continue
             mismatch = False
@@ -298,8 +330,8 @@ def extract_file_metadata(
         "mime_hint": type_info.mime_hint,
         "expected_compressed": type_info.expected_compressed,
         "extension_mismatch": type_info.extension_mismatch,
-        "created_at": datetime.fromtimestamp(created_ts, tz=timezone.utc).isoformat().replace("+00:00", "Z"),
-        "modified_at": datetime.fromtimestamp(st.st_mtime, tz=timezone.utc).isoformat().replace("+00:00", "Z"),
+        "created_at": datetime.fromtimestamp(created_ts, tz=UTC).isoformat().replace("+00:00", "Z"),
+        "modified_at": datetime.fromtimestamp(st.st_mtime, tz=UTC).isoformat().replace("+00:00", "Z"),
         "hidden": is_hidden,
         "system": is_system,
         "readonly": is_readonly,
@@ -330,10 +362,16 @@ def score_file_risk(
     file_type: FileTypeInfo,
     metadata: dict[str, Any],
     size_bytes: int,
+    yara_matches: tuple[dict[str, Any], ...] | list[dict[str, Any]] = (),
 ) -> tuple[int, str, tuple[dict[str, Any], ...]]:
     """Calculate explainable 0-100 risk score, severity tier, and contributing factors."""
     factors: list[dict[str, Any]] = []
     seen_indicators: set[str] = set()
+    yara_severity_by_rule = {
+        str(m.get("rule", "")): str(m.get("severity", "")).lower()
+        for m in yara_matches
+        if m.get("rule")
+    }
 
     def _add(indicator: str, category: str, points: int, detail: str) -> None:
         if indicator in seen_indicators:
@@ -351,10 +389,12 @@ def score_file_risk(
             _add("known_malware_hash", "hash", 100, f"Matched known malware digest/test signature ({flag})")
         elif flag.startswith("yara:"):
             rule_name = flag.split(":", 1)[1]
-            if rule_name == "Macro_AutoExec":
-                _add(flag, "signature", 40, f"YARA heuristic matched automatic macro execution ({rule_name})")
-            elif rule_name == "Double_Extension_Masquerade" or rule_name == "RTLO_Character_Spoof":
-                _add(flag, "file_type", 50, f"YARA spoofing rule matched ({rule_name})")
+            rule_sev = yara_severity_by_rule.get(rule_name, "")
+            if rule_name in _WARNING_YARA_RULES or rule_sev == "warning":
+                points = 40 if rule_name == "Macro_AutoExec" else 35
+                _add(flag, "signature", points, f"YARA heuristic warning rule matched ({rule_name})")
+            elif rule_name in _MASQUERADE_YARA_RULES:
+                _add(flag, "file_type", 50, f"YARA spoofing/masquerade rule matched ({rule_name})")
             else:
                 _add(flag, "signature", 75, f"YARA signature rule matched ({rule_name})")
         elif flag == "os_detected_malware":
@@ -370,6 +410,20 @@ def score_file_risk(
             _add(flag, "file_type", 50, "Filename uses double extension to mask executable type")
         elif flag == "rtlo_filename_spoof":
             _add(flag, "file_type", 55, "Unicode Right-to-Left Override (U+202E) character spoofing in filename")
+        elif flag == FLAG_ZIP_BOMB:
+            _add(flag, "archive", 75, "ZIP decompression bomb heuristic triggered during bounded archive scan")
+        elif flag == FLAG_ZIP_SLIP:
+            _add(flag, "archive", 65, "ZIP archive member contains unsafe path traversal sequence")
+        elif flag == FLAG_ARCHIVE_LIMIT:
+            _add(flag, "archive", 25, "Archive inspection depth, member count, or byte budget exceeded (partially scanned)")
+        elif flag == FLAG_ENCRYPTED_ARCHIVE:
+            _add(flag, "archive", 30, "Password-protected/encrypted archive contents could not be scanned")
+        elif flag == FLAG_UNSUPPORTED_ARCHIVE:
+            _add(flag, "archive", 20, "Unsupported container archive format (.rar/.7z/.iso) could not be unpacked")
+        elif flag == FLAG_UNREADABLE_FILE:
+            _add(flag, "access", 20, "File could not be read due to OS/permission lock (unable to scan)")
+        elif flag == "ntfs_alternate_data_stream":
+            _add(flag, "metadata", 40, "Hidden NTFS Alternate Data Stream attached to removable file")
         elif flag == "autorun_inf":
             _add(flag, "behavioral", 35, "USB autorun.inf auto-execution configuration present")
         elif flag == FLAG_HIGH_ENTROPY:
@@ -394,6 +448,250 @@ def score_file_risk(
     else:
         level = "clean"
 
-    # Surface entropy band even on non-flagged files when contextually interesting? Keep factors crisp!
-    _ = size_bytes  # reserved for size heuristics without unused warning
+    _ = size_bytes
     return total, level, tuple(factors)
+
+
+def classify_file_finding(
+    *,
+    flags: tuple[str, ...] | list[str],
+    risk_score: int,
+    yara_matches: tuple[dict[str, Any], ...] | list[dict[str, Any]] = (),
+) -> tuple[str, str]:
+    """Map evidence signals to an honest (classification, confidence) pair.
+
+    Avoids false-positive ``confirmed_malicious`` labels on lone macros,
+    high entropy, or risky extensions without corroborating malware evidence.
+    """
+    if not flags and risk_score < 20:
+        return "informational", "low"
+
+    flag_set = set(flags)
+    yara_severity_by_rule = {
+        str(m.get("rule", "")): str(m.get("severity", "")).lower()
+        for m in yara_matches
+        if m.get("rule")
+    }
+
+    has_hash_ioc = "eicar_test_file" in flag_set or any(f.startswith("malware_hash:") for f in flag_set)
+    has_os_av = "os_detected_malware" in flag_set
+
+    yara_rules = [f.split(":", 1)[1] for f in flag_set if f.startswith("yara:")]
+    has_critical_payload_yara = any(
+        rule_name not in _WARNING_YARA_RULES
+        and rule_name not in _MASQUERADE_YARA_RULES
+        and yara_severity_by_rule.get(rule_name, "critical") != "warning"
+        for rule_name in yara_rules
+    )
+    has_warning_yara = any(
+        rule_name in _WARNING_YARA_RULES or yara_severity_by_rule.get(rule_name) == "warning"
+        for rule_name in yara_rules
+    )
+
+    if has_hash_ioc or has_os_av or has_critical_payload_yara:
+        return "confirmed_malicious", "high"
+
+    high_suspicious_flags = {
+        FLAG_EXTENSION_MISMATCH,
+        "double_extension_masquerade",
+        "rtlo_filename_spoof",
+        FLAG_ZIP_BOMB,
+        FLAG_ZIP_SLIP,
+        "yara:Disguised_PE_Executable",
+        "yara:Double_Extension_Masquerade",
+        "yara:RTLO_Character_Spoof",
+    }
+    if bool(flag_set & high_suspicious_flags) or risk_score >= 70:
+        confidence = "high" if (risk_score >= 75 or len(flag_set) >= 2) else "medium"
+        return "high_suspicious", confidence
+
+    unscannable_flags = {
+        FLAG_ENCRYPTED_ARCHIVE,
+        FLAG_UNSUPPORTED_ARCHIVE,
+        FLAG_UNREADABLE_FILE,
+    }
+    has_unscannable = bool(flag_set & unscannable_flags)
+    if (
+        has_warning_yara
+        or "autorun_inf" in flag_set
+        or (not has_unscannable and (risk_score >= 35 or len(flag_set) >= 2))
+        or (has_unscannable and risk_score >= 50)
+    ):
+        return "medium_suspicious", "medium"
+
+    if has_unscannable:
+        return "unable_to_scan", "low"
+
+    if FLAG_ARCHIVE_LIMIT in flag_set:
+        return "partially_scanned", "low"
+
+    if flag_set or risk_score >= 20:
+        return "low_suspicious", "low"
+
+    return "informational", "low"
+
+
+def run_host_antivirus_scan(file_path: Path, *, timeout_seconds: float = 10.0) -> dict[str, Any] | None:
+    """Opt-in host antivirus CLI triage on an already-flagged suspicious file.
+
+    Returns structured verdict when Windows Defender CLI (MpCmdRun.exe) or ClamAV
+    (clamscan) actively identifies malware or completes cleanly; returns None when
+    unavailable or skipped.
+    """
+    if not file_path.is_file():
+        return None
+    if os.name == "nt":
+        cli = _find_windows_defender_cli()
+        if cli is None:
+            return None
+        try:
+            proc = subprocess.run(  # noqa: S603
+                [str(cli), "-Scan", "-ScanType", "3", "-File", str(file_path), "-DisableRemediation"],
+                capture_output=True,
+                text=True,
+                timeout=timeout_seconds,
+                check=False,
+            )
+            if proc.returncode == 2:
+                return {"engine": "windows_defender", "malicious": True, "detail": proc.stdout.strip() or proc.stderr.strip()}
+            if proc.returncode == 0:
+                return {"engine": "windows_defender", "malicious": False, "detail": "Defender clean"}
+        except (OSError, subprocess.SubprocessError) as exc:
+            return {"engine": "windows_defender", "malicious": False, "error": str(exc)}
+        return None
+
+    clamscan = shutil.which("clamscan")
+    if not clamscan:
+        return None
+    try:
+        proc = subprocess.run(  # noqa: S603
+            [clamscan, "--no-summary", "--infected", str(file_path)],
+            capture_output=True,
+            text=True,
+            timeout=timeout_seconds,
+            check=False,
+        )
+        if proc.returncode == 1:
+            return {"engine": "clamav", "malicious": True, "detail": proc.stdout.strip() or "Infected"}
+        if proc.returncode == 0:
+            return {"engine": "clamav", "malicious": False, "detail": "ClamAV clean"}
+    except (OSError, subprocess.SubprocessError) as exc:
+        return {"engine": "clamav", "malicious": False, "error": str(exc)}
+    return None
+
+
+def _find_windows_defender_cli() -> Path | None:
+    which_hit = shutil.which("MpCmdRun.exe")
+    candidates: list[Path] = []
+    if which_hit:
+        candidates.append(Path(which_hit))
+    program_files = Path(os.environ.get("PROGRAMFILES", r"C:\Program Files"))
+    candidates.append(program_files / "Windows Defender" / "MpCmdRun.exe")
+
+    platform_root = Path(os.environ.get("PROGRAMDATA", r"C:\ProgramData")) / "Microsoft" / "Windows Defender" / "Platform"
+    if platform_root.is_dir():
+        try:
+            subdirs = sorted((d for d in platform_root.iterdir() if d.is_dir()), reverse=True)
+            for sub in subdirs:
+                candidates.append(sub / "MpCmdRun.exe")
+        except OSError:
+            pass
+
+    for candidate in candidates:
+        try:
+            if candidate.is_file():
+                return candidate
+        except OSError:
+            continue
+    return None
+
+
+def _is_windows_host() -> bool:
+    """Return True when running on Windows."""
+    return os.name == "nt"
+
+
+def probe_antivirus_capabilities() -> dict[str, Any]:
+    """Honestly probe host antivirus CLI/daemon availability without running slow full scans."""
+    if _is_windows_host():
+        cli_path = _find_windows_defender_cli()
+        if cli_path is None:
+            return {
+                "status": "UNAVAILABLE",
+                "engine": "windows_defender",
+                "binary_path": None,
+                "integrated_in_scan_pipeline": False,
+                "os_realtime_block_detection": True,
+                "detail": "Windows Defender CLI (MpCmdRun.exe) was not found on this host.",
+            }
+
+        service_running: bool | None = None
+        sc_exe = Path(os.environ.get("SYSTEMROOT", r"C:\Windows")) / "System32" / "sc.exe"
+        sc_cmd = str(sc_exe) if sc_exe.is_file() else (shutil.which("sc") or "sc")
+        try:
+            proc = subprocess.run(  # noqa: S603
+                [sc_cmd, "query", "WinDefend"],
+                capture_output=True,
+                text=True,
+                timeout=2.0,
+                check=False,
+            )
+            if proc.returncode == 0:
+                upper_out = proc.stdout.upper()
+                if "RUNNING" in upper_out:
+                    service_running = True
+                elif "STOPPED" in upper_out or "PAUSED" in upper_out:
+                    service_running = False
+        except (OSError, subprocess.SubprocessError):
+            service_running = None
+
+        if service_running is False:
+            return {
+                "status": "INACTIVE",
+                "engine": "windows_defender",
+                "binary_path": str(cli_path),
+                "integrated_in_scan_pipeline": False,
+                "os_realtime_block_detection": True,
+                "detail": "Windows Defender CLI is present, but the WinDefend service is stopped or paused.",
+            }
+
+        return {
+            "status": "AVAILABLE",
+            "engine": "windows_defender",
+            "binary_path": str(cli_path),
+            "integrated_in_scan_pipeline": False,
+            "os_realtime_block_detection": True,
+            "detail": (
+                "Windows Defender CLI (MpCmdRun.exe) detected on host; scanner inspects OS real-time blocks "
+                "(WinError 225) without spawning slow per-file CLI subprocesses."
+            ),
+        }
+
+    clamscan_path = shutil.which("clamscan")
+    clamdscan_path = shutil.which("clamdscan")
+    if clamscan_path:
+        return {
+            "status": "AVAILABLE",
+            "engine": "clamav",
+            "binary_path": clamscan_path,
+            "integrated_in_scan_pipeline": False,
+            "os_realtime_block_detection": False,
+            "detail": "ClamAV CLI (clamscan) is available on PATH (not automatically invoked per file).",
+        }
+    if clamdscan_path:
+        return {
+            "status": "INACTIVE",
+            "engine": "clamav",
+            "binary_path": clamdscan_path,
+            "integrated_in_scan_pipeline": False,
+            "os_realtime_block_detection": False,
+            "detail": "clamdscan client is present, but standalone clamscan binary is absent and daemon status is unverified.",
+        }
+    return {
+        "status": "UNAVAILABLE",
+        "engine": "none",
+        "binary_path": None,
+        "integrated_in_scan_pipeline": False,
+        "os_realtime_block_detection": False,
+        "detail": "No supported antivirus CLI (clamscan / MpCmdRun.exe) found on this host.",
+    }

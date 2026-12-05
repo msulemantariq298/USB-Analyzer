@@ -1,10 +1,13 @@
-"""Zero-dependency pure-Python PDF-1.4 forensic report matching dashboard design language."""
+"""Zero-dependency pure-Python PDF-1.4 forensic report matching Horchata / Loden / Pachino design language."""
 
-from dataclasses import dataclass
-from datetime import datetime, timezone
+from __future__ import annotations
+
 import io
 import math
-from typing import Any, Callable
+import unicodedata
+from collections.abc import Callable
+from dataclasses import dataclass
+from datetime import UTC, datetime
 
 from usb_analyzer.core.events import DeviceEvent
 from usb_analyzer.policy.models import WhitelistEntry
@@ -15,66 +18,136 @@ from usb_analyzer.reports.common import (
     summarize_telemetry,
 )
 
-# Color tokens aligned verbatim with static/styles.css Light Theme
+# Color tokens aligned verbatim with static/styles.css (Horchata Cream / Loden Green / Pachino Red)
 RGB = tuple[float, float, float]
 
-C_BG_APP: RGB = (0.961, 0.969, 0.980)       # #F5F7FA
-C_SURFACE: RGB = (1.000, 1.000, 1.000)      # #FFFFFF
-C_SUBTLE: RGB = (0.973, 0.980, 0.988)       # #F8FAFC
-C_HOVER: RGB = (0.945, 0.961, 0.976)        # #F1F5F9
-C_BORDER: RGB = (0.886, 0.910, 0.941)       # #E2E8F0
-C_BORDER_SUB: RGB = (0.933, 0.949, 0.965)   # #EEF2F6
-C_BORDER_STR: RGB = (0.796, 0.835, 0.882)   # #CBD5E1
+# 60% Horchata Cream Surfaces
+C_BG_APP: RGB = (0.910, 0.878, 0.824)       # #E8E0D2
+C_SURFACE: RGB = (0.988, 0.984, 0.973)      # #FCFBF8
+C_SUBTLE: RGB = (0.965, 0.949, 0.918)       # #F6F2EA (sidebar subtle)
+C_HOVER: RGB = (0.937, 0.910, 0.859)        # #EFE8DB
+C_BORDER: RGB = (0.847, 0.812, 0.745)       # #D8CFBE
+C_BORDER_SUB: RGB = (0.918, 0.890, 0.835)   # #EAE3D5
+C_BORDER_STR: RGB = (0.776, 0.737, 0.651)   # #C6BCA6
 
-C_BLUE: RGB = (0.114, 0.306, 0.847)         # #1D4ED8
-C_BLUE_TINT: RGB = (0.937, 0.965, 1.000)    # #EFF6FF
-C_BLUE_BORDER: RGB = (0.749, 0.859, 0.996)  # #BFDBFE
+# 30% Loden Green Brand & Safe Semantic Tokens
+C_LODEN: RGB = (0.114, 0.259, 0.180)        # #1D422E
+C_LODEN_HERO: RGB = (0.090, 0.220, 0.149)   # #173826
+C_LODEN_800: RGB = (0.153, 0.337, 0.239)    # #27563D
+C_LODEN_TINT: RGB = (0.894, 0.929, 0.910)   # #E4EDE8
+C_LODEN_BORDER: RGB = (0.741, 0.824, 0.776) # #BDD2C6
+C_HERO_MUTED: RGB = (0.808, 0.863, 0.831)   # Soft sage-cream text on hero banner
+C_HERO_PILL_BG: RGB = (0.153, 0.337, 0.239) # #27563D
 
-C_TEXT_MAIN: RGB = (0.059, 0.090, 0.165)    # #0F172A
-C_TEXT_BODY: RGB = (0.200, 0.255, 0.333)    # #334155
-C_TEXT_MUTED: RGB = (0.392, 0.455, 0.545)   # #64748B
-C_TEXT_DIM: RGB = (0.580, 0.639, 0.722)     # #94A3B8
+# Typography Tokens
+C_TEXT_MAIN: RGB = (0.086, 0.137, 0.110)    # #16231C
+C_TEXT_BODY: RGB = (0.200, 0.263, 0.231)    # #33433B
+C_TEXT_MUTED: RGB = (0.396, 0.447, 0.420)   # #65726B
+C_TEXT_DIM: RGB = (0.553, 0.588, 0.561)     # #8D968F
 
-C_SAFE: RGB = (0.020, 0.588, 0.412)         # #059669
-C_SAFE_BG: RGB = (0.925, 0.992, 0.961)      # #ECFDF5
-C_SAFE_BORDER: RGB = (0.655, 0.953, 0.816)  # #A7F3D0
-C_SAFE_TEXT: RGB = (0.024, 0.373, 0.275)    # #065F46
+# Semantic Safe / Warning / 10% Pachino Red Danger
+C_SAFE: RGB = C_LODEN                       # #1D422E
+C_SAFE_BG: RGB = C_LODEN_TINT               # #E4EDE8
+C_SAFE_BORDER: RGB = C_LODEN_BORDER         # #BDD2C6
+C_SAFE_TEXT: RGB = (0.086, 0.200, 0.137)    # #163323
 
-C_WARN: RGB = (0.851, 0.467, 0.024)         # #D97706
-C_WARN_BG: RGB = (1.000, 0.984, 0.922)      # #FFFBEB
-C_WARN_BORDER: RGB = (0.992, 0.902, 0.541)  # #FDE68A
+C_WARN: RGB = (0.706, 0.325, 0.035)         # #B45309
+C_WARN_BG: RGB = (0.996, 0.953, 0.780)      # #FEF3C7
+C_WARN_BORDER: RGB = (0.988, 0.827, 0.302)  # #FCD34D
 C_WARN_TEXT: RGB = (0.573, 0.251, 0.055)    # #92400E
 
-C_DANGER: RGB = (0.863, 0.149, 0.149)       # #DC2626
-C_DANGER_BG: RGB = (0.996, 0.949, 0.949)    # #FEF2F2
-C_DANGER_BORDER: RGB = (0.996, 0.792, 0.792)# #FECACA
-C_DANGER_TEXT: RGB = (0.600, 0.106, 0.106)  # #991B1B
+C_DANGER: RGB = (0.941, 0.259, 0.165)       # #F0422A (Pachino Red)
+C_DANGER_BG: RGB = (0.992, 0.925, 0.914)    # #FDECE9
+C_DANGER_BORDER: RGB = (0.980, 0.761, 0.729)# #FAC2BA
+C_DANGER_TEXT: RGB = (0.659, 0.133, 0.063)  # #A82210
 
 BADGE_STYLES: dict[str, tuple[RGB, RGB, RGB]] = {
     "safe": (C_SAFE_BG, C_SAFE_BORDER, C_SAFE_TEXT),
     "warning": (C_WARN_BG, C_WARN_BORDER, C_WARN_TEXT),
     "danger": (C_DANGER_BG, C_DANGER_BORDER, C_DANGER_TEXT),
     "critical": (C_DANGER_BG, C_DANGER_BORDER, C_DANGER_TEXT),
-    "blue": (C_BLUE_TINT, C_BLUE_BORDER, C_BLUE),
+    "loden": (C_LODEN_TINT, C_LODEN_BORDER, C_LODEN),
+    "blue": (C_LODEN_TINT, C_LODEN_BORDER, C_LODEN),
+    "hero_loden": (C_HERO_PILL_BG, C_LODEN_BORDER, C_SURFACE),
     "neutral": (C_SUBTLE, C_BORDER, C_TEXT_BODY),
 }
+
+MAX_PDF_DEVICE_ROWS = 24
+MAX_PDF_FILE_ROWS = 40
+MAX_PDF_WHITELIST_ROWS = 20
+MAX_PDF_EVENT_ROWS = 25
 
 _NARROW_CHARS = set("iIljtf!|.,:;'\"`()[] ")
 _WIDE_CHARS = set("MWmw@#%&QGHO")
 
+_UNICODE_TRANSLIT_MAP: dict[str, str] = {
+    "\u2014": "-",
+    "\u2013": "-",
+    "\u2212": "-",
+    "\u2022": "*",
+    "\u2018": "'",
+    "\u2019": "'",
+    "\u201c": '"',
+    "\u201d": '"',
+    "\u2026": "...",
+    "\u00a0": " ",
+    "\u202e": "[RTLO]",
+    "\u202d": "[LRO]",
+    "\u202a": "",
+    "\u202b": "",
+    "\u202c": "",
+    "\u200e": "",
+    "\u200f": "",
+    "\u200b": "",
+    "\ufeff": "",
+    "\u2192": "->",
+    "\u2190": "<-",
+    "\u2265": ">=",
+    "\u2264": "<=",
+    "\u00d7": "x",
+    "\u20ac": "EUR",
+    "\u2122": "(TM)",
+    "\u00a9": "(C)",
+    "\u00ae": "(R)",
+    "\u0142": "l",
+    "\u0141": "L",
+    "\u0111": "d",
+    "\u0110": "D",
+    "\u00f8": "o",
+    "\u00d8": "O",
+    "\u00df": "ss",
+    "\u00e6": "ae",
+    "\u00c6": "AE",
+    "\u0153": "oe",
+    "\u0152": "OE",
+}
+
+
+def _transliterate_for_pdf(text: str) -> str:
+    """Safely transliterate UTF-8/Unicode text into PDF WinAnsi/Latin-1 printable text."""
+    out: list[str] = []
+    for ch in str(text or ""):
+        if ch in _UNICODE_TRANSLIT_MAP:
+            out.append(_UNICODE_TRANSLIT_MAP[ch])
+            continue
+        code = ord(ch)
+        if code < 32:
+            out.append(" ")
+            continue
+        if code <= 255:
+            out.append(ch)
+            continue
+        decomposed = unicodedata.normalize("NFKD", ch)
+        ascii_parts = [c for c in decomposed if not unicodedata.combining(c) and ord(c) <= 255]
+        if ascii_parts:
+            out.extend(ascii_parts)
+        else:
+            out.append("?")
+    return "".join(out)
+
 
 def _pdf_escape(text: str) -> str:
-    normalized = (
-        text.replace("\u2014", "-")
-        .replace("\u2013", "-")
-        .replace("\u2022", "*")
-        .replace("\u2018", "'")
-        .replace("\u2019", "'")
-        .replace("\u201c", '"')
-        .replace("\u201d", '"')
-        .replace("\u2026", "...")
-        .replace("\u00a0", " ")
-    )
+    normalized = _transliterate_for_pdf(text)
     return (
         normalized.replace("\\", "\\\\")
         .replace("(", "\\(")
@@ -88,11 +161,12 @@ def estimate_text_width(text: str, font: str = "F1", size: float = 10.0) -> floa
     """Estimate PDF string width in points for Base14 Helvetica / Courier fonts."""
     if not text:
         return 0.0
+    safe_text = _transliterate_for_pdf(text)
     if font == "F3":
-        return len(text) * size * 0.60
+        return len(safe_text) * size * 0.60
     bold_factor = 1.05 if font == "F2" else 1.0
     total = 0.0
-    for ch in text:
+    for ch in safe_text:
         if ch in _NARROW_CHARS:
             w = 0.29
         elif ch in _WIDE_CHARS:
@@ -109,7 +183,7 @@ def estimate_text_width(text: str, font: str = "F1", size: float = 10.0) -> floa
 
 def wrap_text(text: str, max_width: float, font: str = "F1", size: float = 8.0, max_lines: int = 3) -> list[str]:
     """Wrap text smoothly within max_width points, breaking oversized tokens cleanly."""
-    clean = " ".join(str(text or "").split())
+    clean = " ".join(_transliterate_for_pdf(text).split())
     if not clean:
         return [""]
     lines: list[str] = []
@@ -171,9 +245,9 @@ class SimplePdfWriter:
         self.height = page_height
         self.pages: list[str] = []
         self._current_stream: list[str] = []
-        self._page_hook: Callable[["SimplePdfWriter", int, int], None] | None = None
+        self._page_hook: Callable[[SimplePdfWriter, int, int], None] | None = None
 
-    def set_page_footer_hook(self, hook: Callable[["SimplePdfWriter", int, int], None]) -> None:
+    def set_page_footer_hook(self, hook: Callable[[SimplePdfWriter, int, int], None]) -> None:
         """Register callback invoked per page inside build() with (writer, page_no, total_pages)."""
         self._page_hook = hook
 
@@ -241,7 +315,6 @@ class SimplePdfWriter:
         stroke_width: float = 0.75,
         radius: float = 0.0,
     ) -> None:
-        # Backwards compatibility: if neither fill_rgb nor stroke_rgb provided, use fill_r/g/b fill
         use_fill = fill_rgb is not None or stroke_rgb is None
         fr, fg, fb = fill_rgb if fill_rgb is not None else (fill_r, fill_g, fill_b)
         do_fill = use_fill and (fill_rgb is not None or stroke_rgb is None)
@@ -253,8 +326,8 @@ class SimplePdfWriter:
         cmds: list[str] = []
         if do_fill:
             cmds.append(f"{fr:.3f} {fg:.3f} {fb:.3f} rg")
-        if do_stroke:
-            sr, sg, sb = stroke_rgb  # type: ignore[misc]
+        if stroke_rgb is not None:
+            sr, sg, sb = stroke_rgb
             cmds.append(f"{stroke_width:.2f} w\n{sr:.3f} {sg:.3f} {sb:.3f} RG")
 
         r = min(radius, abs(w) / 2.0, abs(h) / 2.0)
@@ -316,16 +389,24 @@ class SimplePdfWriter:
         if fill_w > 0.2:
             self.add_rect(x, y, fill_w, h, fill_rgb=fill_rgb, radius=h / 2.0)
 
-    def add_shield_logo(self, x: float, y: float, size: float = 28.0) -> None:
-        """Draw `#1D4ED8` rounded square mark with crisp vector shield matching `.brand-icon-box`."""
-        self.add_rect(x, y, size, size, fill_rgb=C_BLUE, radius=4.5)
+    def add_shield_logo(
+        self,
+        x: float,
+        y: float,
+        size: float = 28.0,
+        *,
+        fill_rgb: RGB = C_LODEN,
+        stroke_rgb: RGB | None = None,
+    ) -> None:
+        """Draw Loden Green rounded square mark with crisp vector shield."""
+        self.add_rect(x, y, size, size, fill_rgb=fill_rgb, stroke_rgb=stroke_rgb, stroke_width=0.75, radius=4.5)
         cx = x + size / 2.0
         top = y + size * 0.78
         mid = y + size * 0.56
         bot = y + size * 0.20
         half_w = size * 0.27
         cmds = [
-            f"1.6 w\n1.000 1.000 1.000 RG\n1 J\n1 j",
+            "1.6 w\n0.988 0.984 0.973 RG\n1 J\n1 j",
             f"{cx:.2f} {bot:.2f} m",
             f"{cx - half_w * 0.85:.2f} {bot + size * 0.14:.2f} {cx - half_w:.2f} {mid - size * 0.08:.2f} {cx - half_w:.2f} {top - size * 0.07:.2f} c",
             f"{cx:.2f} {top:.2f} l",
@@ -351,7 +432,7 @@ class SimplePdfWriter:
             positive = [(1.0, C_BORDER)]
             total = 1.0
 
-        angle = math.pi / 2.0  # start at 12 o'clock, sweep clockwise
+        angle = math.pi / 2.0
         for val, rgb in positive:
             sweep = -2.0 * math.pi * (val / total)
             steps = max(8, int(abs(sweep) / 0.08))
@@ -368,7 +449,6 @@ class SimplePdfWriter:
             self._current_stream.append("\n".join(cmds))
             angle += sweep
 
-        # Crisp white separator stroke at slice seams only when multiple slices exist
         if len(positive) > 1:
             sep_angle = math.pi / 2.0
             for val, _ in positive:
@@ -393,7 +473,7 @@ class SimplePdfWriter:
         labels: list[str],
         counts: list[int],
     ) -> None:
-        """Render minimalist vector timeline line & points matching dashboard activity chart."""
+        """Render minimalist vector timeline line & points in Loden Green."""
         pad_l = 18.0
         pad_b = 14.0
         pad_r = 8.0
@@ -403,7 +483,6 @@ class SimplePdfWriter:
         plot_w = max(40.0, w - pad_l - pad_r)
         plot_h = max(24.0, h - pad_b - pad_t)
         max_val = max(max(counts, default=0), 4)
-        # Round axis cap neatly
         step_val = max(1, math.ceil(max_val / 2.0))
         axis_top = step_val * 2
 
@@ -423,25 +502,22 @@ class SimplePdfWriter:
             py = plot_y + (plot_h * (min(axis_top, max(0, val)) / axis_top))
             pts.append((px, py))
 
-        # Subtle shaded area under curve matching `--primary-blue-tint`
-        poly_cmds = [f"{C_BLUE_TINT[0]:.3f} {C_BLUE_TINT[1]:.3f} {C_BLUE_TINT[2]:.3f} rg"]
+        poly_cmds = [f"{C_LODEN_TINT[0]:.3f} {C_LODEN_TINT[1]:.3f} {C_LODEN_TINT[2]:.3f} rg"]
         poly_cmds.append(f"{pts[0][0]:.2f} {plot_y:.2f} m")
         for px, py in pts:
             poly_cmds.append(f"{px:.2f} {py:.2f} l")
         poly_cmds.append(f"{pts[-1][0]:.2f} {plot_y:.2f} l\nh\nf")
         self._current_stream.append("\n".join(poly_cmds))
 
-        # Crisp blue stroke line
-        line_cmds = [f"1.3 w\n{C_BLUE[0]:.3f} {C_BLUE[1]:.3f} {C_BLUE[2]:.3f} RG\n1 J\n1 j"]
+        line_cmds = [f"1.3 w\n{C_LODEN[0]:.3f} {C_LODEN[1]:.3f} {C_LODEN[2]:.3f} RG\n1 J\n1 j"]
         line_cmds.append(f"{pts[0][0]:.2f} {pts[0][1]:.2f} m")
         for px, py in pts[1:]:
             line_cmds.append(f"{px:.2f} {py:.2f} l")
         line_cmds.append("S")
         self._current_stream.append("\n".join(line_cmds))
 
-        # Point markers + X labels
         for i, (px, py) in enumerate(pts):
-            self.add_rect(px - 2.0, py - 2.0, 4.0, 4.0, fill_rgb=C_SURFACE, stroke_rgb=C_BLUE, stroke_width=1.0, radius=2.0)
+            self.add_rect(px - 2.0, py - 2.0, 4.0, 4.0, fill_rgb=C_SURFACE, stroke_rgb=C_LODEN, stroke_width=1.0, radius=2.0)
             if i < len(labels):
                 self.add_text(labels[i], px, y + 2.0, font="F1", size=6.0, rgb=C_TEXT_MUTED, align="center")
 
@@ -468,11 +544,9 @@ class SimplePdfWriter:
         out.write(b"%PDF-1.4\n%\xe2\xe3\xcf\xd3\n")
         offsets: list[int] = [0]
 
-        # 1: Catalog
         offsets.append(out.tell())
         out.write(b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n")
 
-        # 2: Pages Root (pages occupy object IDs 4 .. 4 + total_pages - 1)
         page_start_id = 4
         content_start_id = page_start_id + total_pages
         font_bold_id = content_start_id + total_pages
@@ -482,9 +556,10 @@ class SimplePdfWriter:
         offsets.append(out.tell())
         out.write(f"2 0 obj\n<< /Type /Pages /Kids [{page_obj_refs}] /Count {total_pages} >>\nendobj\n".encode())
 
-        # 3: F1 Helvetica
         offsets.append(out.tell())
-        out.write(b"3 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n")
+        out.write(
+            b"3 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>\nendobj\n"
+        )
 
         for i in range(total_pages):
             p_id = page_start_id + i
@@ -501,17 +576,21 @@ class SimplePdfWriter:
 
         for i, page_content in enumerate(self.pages):
             c_id = content_start_id + i
-            content_bytes = page_content.encode("latin-1")
+            content_bytes = page_content.encode("latin-1", "replace")
             offsets.append(out.tell())
             out.write(f"{c_id} 0 obj\n<< /Length {len(content_bytes)} >>\nstream\n".encode())
             out.write(content_bytes)
             out.write(b"\nendstream\nendobj\n")
 
         offsets.append(out.tell())
-        out.write(f"{font_bold_id} 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold >>\nendobj\n".encode())
+        out.write(
+            f"{font_bold_id} 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold /Encoding /WinAnsiEncoding >>\nendobj\n".encode()
+        )
 
         offsets.append(out.tell())
-        out.write(f"{font_mono_id} 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Courier >>\nendobj\n".encode())
+        out.write(
+            f"{font_mono_id} 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Courier /Encoding /WinAnsiEncoding >>\nendobj\n".encode()
+        )
 
         xref_offset = out.tell()
         out.write(f"xref\n0 {len(offsets)}\n0000000000 65535 f \n".encode())
@@ -542,31 +621,18 @@ class _ReportCursor:
         self.y = _TOP_Y
         bar_h = 30.0
         bar_bot = self.y - bar_h
-        self.pdf.add_rect(_MARGIN_X, bar_bot, _CONTENT_W, bar_h, fill_rgb=C_SURFACE, stroke_rgb=C_BORDER, radius=4.0)
-        self.pdf.add_shield_logo(_MARGIN_X + 10.0, bar_bot + 5.0, size=20.0)
+        self.pdf.add_rect(_MARGIN_X, bar_bot, _CONTENT_W, bar_h, fill_rgb=C_SUBTLE, stroke_rgb=C_BORDER, radius=4.0)
+        self.pdf.add_shield_logo(_MARGIN_X + 10.0, bar_bot + 5.0, size=20.0, fill_rgb=C_LODEN)
         self.pdf.add_text("USB Analyzer", _MARGIN_X + 36.0, bar_bot + 14.5, font="F2", size=9.5, rgb=C_TEXT_MAIN)
         self.pdf.add_text("Forensic Report (cont.)", _MARGIN_X + 36.0, bar_bot + 5.5, font="F1", size=7.2, rgb=C_TEXT_MUTED)
         self.pdf.add_badge(
             f"POLICY: {self.policy_mode.upper().replace('_', ' ')}",
             0,
             bar_bot + 8.0,
-            style="blue" if self.policy_mode == "enforce" else "warning",
+            style="loden" if self.policy_mode == "enforce" else "warning",
             align_right_x=_MARGIN_X + _CONTENT_W - 10.0,
         )
         self.y = bar_bot - 10.0
-
-
-def _draw_band_header(pdf: SimplePdfWriter, x: float, top_y: float, w: float, title: str, subtitle: str, right_badge: tuple[str, str] | None = None) -> float:
-    """Draw a top `.band-header` box cleanly rounded only visually inside band container."""
-    h = 32.0
-    bot_y = top_y - h
-    pdf.add_rect(x, bot_y, w, h, fill_rgb=C_SURFACE, stroke_rgb=C_BORDER, radius=4.0)
-    pdf.add_text(title, x + 12.0, bot_y + 17.5, font="F2", size=10.0, rgb=C_TEXT_MAIN)
-    pdf.add_text(subtitle, x + 12.0, bot_y + 6.5, font="F1", size=7.2, rgb=C_TEXT_MUTED)
-    if right_badge is not None:
-        label, style = right_badge
-        pdf.add_badge(label, 0, bot_y + 9.0, style=style, align_right_x=x + w - 12.0)
-    return bot_y
 
 
 def _draw_paginated_table(
@@ -575,7 +641,7 @@ def _draw_paginated_table(
     title: str,
     subtitle: str,
     badge: tuple[str, str] | None,
-    columns: list[tuple[str, float, float]],  # (header_label, rel_x, col_width)
+    columns: list[tuple[str, float, float]],
     rows: list[tuple[float, Callable[[float], None]]],
     empty_message: str,
 ) -> None:
@@ -619,7 +685,6 @@ def _draw_paginated_table(
         bot_y = top_y - block_h
         hdr_title = title if chunk_idx == 0 else f"{title} (cont.)"
 
-        # White bordered band + subtle column header strip
         cursor.pdf.add_rect(_MARGIN_X, bot_y, _CONTENT_W, block_h, fill_rgb=C_SURFACE, stroke_rgb=C_BORDER, radius=4.0)
         cursor.pdf.add_text(hdr_title, _MARGIN_X + 12.0, top_y - 13.0, font="F2", size=10.0, rgb=C_TEXT_MAIN)
         cursor.pdf.add_text(subtitle, _MARGIN_X + 12.0, top_y - 23.0, font="F1", size=7.2, rgb=C_TEXT_MUTED)
@@ -651,9 +716,15 @@ def generate_incident_pdf(
     events: list[DeviceEvent],
     whitelist: list[WhitelistEntry],
     policy_mode: str = "enforce",
+    *,
+    total_event_count: int | None = None,
+    max_device_rows: int = MAX_PDF_DEVICE_ROWS,
+    max_file_rows: int = MAX_PDF_FILE_ROWS,
+    max_whitelist_rows: int = MAX_PDF_WHITELIST_ROWS,
+    max_event_rows: int = MAX_PDF_EVENT_ROWS,
 ) -> bytes:
     """Generate flat architectural PDF Incident & Forensic Report matching dashboard UI."""
-    now_str = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+    now_str = datetime.now(UTC).strftime("%Y-%m-%d %H:%M UTC")
     summary = summarize_telemetry(events)
     file_rows = collect_file_analyses(events)
 
@@ -683,13 +754,19 @@ def generate_incident_pdf(
     pdf.set_page_footer_hook(_stamp_footer)
     cursor = _ReportCursor(pdf=pdf, now_str=now_str, policy_mode=policy_mode, y=_TOP_Y)
 
-    # 1. Top Architectural Console Header Band
-    hdr_h = 48.0
+    # 1. Top Loden Green Hero Console Header Band
+    hdr_h = 50.0
     hdr_bot = cursor.y - hdr_h
-    pdf.add_rect(_MARGIN_X, hdr_bot, _CONTENT_W, hdr_h, fill_rgb=C_SURFACE, stroke_rgb=C_BORDER, radius=4.0)
-    pdf.add_shield_logo(_MARGIN_X + 12.0, hdr_bot + 10.0, size=28.0)
-    pdf.add_text("USB Analyzer", _MARGIN_X + 48.0, hdr_bot + 26.0, font="F2", size=13.0, rgb=C_TEXT_MAIN)
-    pdf.add_text("Incident & Forensic Audit Report", _MARGIN_X + 48.0, hdr_bot + 13.0, font="F1", size=8.0, rgb=C_TEXT_MUTED)
+    pdf.add_rect(_MARGIN_X, hdr_bot, _CONTENT_W, hdr_h, fill_rgb=C_LODEN_HERO, stroke_rgb=C_LODEN, radius=4.0)
+    pdf.add_shield_logo(
+        _MARGIN_X + 12.0,
+        hdr_bot + 11.0,
+        size=28.0,
+        fill_rgb=C_LODEN_800,
+        stroke_rgb=C_LODEN_BORDER,
+    )
+    pdf.add_text("USB Analyzer", _MARGIN_X + 48.0, hdr_bot + 27.0, font="F2", size=13.0, rgb=C_SURFACE)
+    pdf.add_text("Incident & Forensic Audit Report", _MARGIN_X + 48.0, hdr_bot + 13.5, font="F1", size=8.0, rgb=C_HERO_MUTED)
 
     if summary.blocked_devices > 0:
         health_lbl, health_style = "Threat Detected", "danger"
@@ -701,7 +778,7 @@ def generate_incident_pdf(
     left_edge, _ = pdf.add_badge(
         health_lbl,
         0,
-        hdr_bot + 23.0,
+        hdr_bot + 24.0,
         style=health_style,
         align_right_x=_MARGIN_X + _CONTENT_W - 12.0,
     )
@@ -709,11 +786,11 @@ def generate_incident_pdf(
     pdf.add_badge(
         policy_label,
         0,
-        hdr_bot + 23.0,
-        style="blue" if policy_mode == "enforce" else "warning",
+        hdr_bot + 24.0,
+        style="hero_loden" if policy_mode == "enforce" else "warning",
         align_right_x=left_edge - 6.0,
     )
-    pdf.add_text(f"Generated {now_str}", _MARGIN_X + _CONTENT_W - 12.0, hdr_bot + 10.0, font="F1", size=7.0, rgb=C_TEXT_MUTED, align="right")
+    pdf.add_text(f"Generated {now_str}", _MARGIN_X + _CONTENT_W - 12.0, hdr_bot + 10.5, font="F1", size=7.0, rgb=C_HERO_MUTED, align="right")
     cursor.y = hdr_bot - 10.0
 
     # 2. Unified Continuous 4-Cell KPI Strip
@@ -725,11 +802,12 @@ def generate_incident_pdf(
         div_x = _MARGIN_X + cell_w * col_i
         pdf.add_line(div_x, kpi_bot + 1.0, div_x, kpi_bot + kpi_h - 1.0, rgb=C_BORDER, width=0.7)
 
+    effective_total_events = total_event_count if total_event_count is not None else summary.total_events
     kpi_cells = [
-        ("CONNECTED", str(summary.connected_devices), C_TEXT_MAIN, "Active USB peripherals"),
+        ("CONNECTED", str(summary.connected_devices), C_LODEN, "Active USB peripherals"),
         ("CRITICAL ALERTS", str(summary.critical_alerts), C_DANGER if summary.critical_alerts else C_TEXT_MAIN, f"Warnings: {summary.warning_alerts}"),
-        ("BLOCKED", str(summary.blocked_devices), C_WARN if summary.blocked_devices else C_TEXT_MAIN, "Ports isolated"),
-        ("EVENTS & SCANS", str(summary.total_events), C_TEXT_MAIN, f"Scans: {summary.storage_scans} | Flagged: {summary.flagged_files}"),
+        ("BLOCKED", str(summary.blocked_devices), C_DANGER if summary.blocked_devices else C_TEXT_MAIN, "Ports isolated"),
+        ("EVENTS & SCANS", str(effective_total_events), C_TEXT_MAIN, f"Scans: {summary.storage_scans} | Flagged: {summary.flagged_files}"),
     ]
     for i, (lbl, val, val_rgb, foot) in enumerate(kpi_cells):
         cx = _MARGIN_X + cell_w * i + 12.0
@@ -739,7 +817,7 @@ def generate_incident_pdf(
 
     cursor.y = kpi_bot - 10.0
 
-    # 3. Unified Activity & Health Band (Mirrors #section-analytics)
+    # 3. Unified Activity & Health Band
     ah_h = 122.0
     ah_bot = cursor.y - ah_h
     band_hdr_h = 28.0
@@ -752,7 +830,6 @@ def generate_incident_pdf(
     pdf.add_line(_MARGIN_X, body_top, _MARGIN_X + _CONTENT_W, body_top, rgb=C_BORDER, width=0.7)
     pdf.add_line(split_x, ah_bot + 1.0, split_x, body_top, rgb=C_BORDER, width=0.7)
 
-    # Left Sub-pane: Activity
     pdf.add_text("Activity", _MARGIN_X + 12.0, body_top - 13.0, font="F2", size=8.0, rgb=C_TEXT_MAIN)
     pdf.add_activity_chart(
         _MARGIN_X + 10.0,
@@ -769,7 +846,6 @@ def generate_incident_pdf(
     pdf.add_text("ALERTS (1H)", stat_x, body_top - 59.0, font="F2", size=6.2, rgb=C_TEXT_MUTED)
     pdf.add_text(str(summary.window_alerts), stat_x, body_top - 74.0, font="F2", size=13.0, rgb=C_DANGER if summary.window_alerts else C_TEXT_MAIN)
 
-    # Right Sub-pane: Health Donut
     pdf.add_text("Health", split_x + 12.0, body_top - 13.0, font="F2", size=8.0, rgb=C_TEXT_MAIN)
     pdf.add_badge(health_lbl, 0, body_top - 17.0, style=health_style, align_right_x=_MARGIN_X + _CONTENT_W - 12.0)
 
@@ -811,7 +887,8 @@ def generate_incident_pdf(
         ("ACTION TAKEN", 446.0, 82.0),
     ]
     dev_rows: list[tuple[float, Callable[[float], None]]] = []
-    for d in summary.devices[:24]:
+    shown_devices = summary.devices[:max_device_rows]
+    for d in shown_devices:
         reason_lines = wrap_text(d.reason, 174.0, font="F1", size=7.2, max_lines=2)
         action_lines = wrap_text(d.action, 80.0, font="F1", size=7.0, max_lines=2)
         name_txt = d.name[:32] + ("..." if len(d.name) > 32 else "")
@@ -840,10 +917,15 @@ def generate_incident_pdf(
 
         dev_rows.append((row_h, _make_dev_drawer()))
 
+    dev_subtitle = (
+        f"Showing {len(shown_devices)} of {len(summary.devices)} devices (export CSV/JSON for complete inventory)."
+        if len(summary.devices) > len(shown_devices)
+        else "Consolidated per-device threat classification and enforcement status."
+    )
     _draw_paginated_table(
         cursor,
         title="Audit Log - Devices & Policy Verdicts",
-        subtitle="Consolidated per-device threat classification and enforcement status.",
+        subtitle=dev_subtitle,
         badge=(f"{len(summary.devices)} Devices", "neutral"),
         columns=dev_columns,
         rows=dev_rows,
@@ -864,7 +946,8 @@ def generate_incident_pdf(
             ("DIGESTS (SHA-256 / MD5) & INDICATORS", 368.0, 160.0),
         ]
         file_table_rows: list[tuple[float, Callable[[float], None]]] = []
-        for item in file_rows[:40]:
+        shown_files = file_rows[:max_file_rows]
+        for item in shown_files:
             fpath = str(item.get("path") or "")
             vol = str(item.get("volume_path") or "")
             size_b = int(item.get("size_bytes") or item.get("size") or 0)
@@ -890,7 +973,7 @@ def generate_incident_pdf(
             ind_lines = wrap_text(ind_str, 156.0, font="F1", size=6.5, max_lines=2)
 
             row_h = max(36.0, 24.0 + len(ind_lines) * 8.2)
-            ent_rgb = C_DANGER if (ent >= 7.2 and not meta.get("expected_compressed")) else (C_WARN if ent >= 6.8 else C_BLUE)
+            ent_rgb = C_DANGER if (ent >= 7.2 and not meta.get("expected_compressed")) else (C_WARN if ent >= 6.8 else C_LODEN)
             risk_rgb = C_DANGER if score >= 50 else (C_WARN if score >= 20 else C_SAFE)
             risk_badge_style = "danger" if score >= 50 else ("warning" if score >= 20 else "safe")
 
@@ -933,10 +1016,15 @@ def generate_incident_pdf(
 
             file_table_rows.append((row_h, _make_file_drawer()))
 
+        file_subtitle = (
+            f"Showing {len(shown_files)} of {len(file_rows)} inspected files (export CSV/JSON for full file list)."
+            if len(file_rows) > len(shown_files)
+            else "Static & YARA-X inspection results across mounted USB volumes."
+        )
         _draw_paginated_table(
             cursor,
             title="File Analysis - Signatures, Entropy & Hashes",
-            subtitle="Static & YARA inspection results across mounted USB volumes.",
+            subtitle=file_subtitle,
             badge=(f"{len(file_rows)} Scanned / {flagged_cnt} Flagged", file_badge_style),
             columns=file_columns,
             rows=file_table_rows,
@@ -952,7 +1040,8 @@ def generate_incident_pdf(
         ("NOTES", 436.0, 92.0),
     ]
     wl_rows: list[tuple[float, Callable[[float], None]]] = []
-    for w in whitelist[:20]:
+    shown_wl = whitelist[:max_whitelist_rows]
+    for w in shown_wl:
         note_lines = wrap_text(w.notes or "Authorized device", 90.0, font="F1", size=7.0, max_lines=2)
         row_h = max(22.0, 8.0 + len(note_lines) * 9.0)
         vid = f"0x{w.vendor_id.upper()}" if w.vendor_id else "ANY"
@@ -977,11 +1066,16 @@ def generate_incident_pdf(
 
         wl_rows.append((row_h, _make_wl_drawer()))
 
+    wl_subtitle = (
+        f"Showing {len(shown_wl)} of {len(whitelist)} trusted rules (export JSON for complete whitelist)."
+        if len(whitelist) > len(shown_wl)
+        else "Explicitly trusted USB peripherals permitted by policy."
+    )
     _draw_paginated_table(
         cursor,
         title="Whitelist - Authorized Hardware Rules",
-        subtitle="Explicitly trusted USB peripherals permitted by policy.",
-        badge=(f"{len(whitelist)} Trusted", "blue" if whitelist else "neutral"),
+        subtitle=wl_subtitle,
+        badge=(f"{len(whitelist)} Trusted", "loden" if whitelist else "neutral"),
         columns=wl_columns,
         rows=wl_rows,
         empty_message="No whitelisted devices registered.",
@@ -995,7 +1089,8 @@ def generate_incident_pdf(
         ("DEVICE & SUMMARY", 256.0, 272.0),
     ]
     ev_rows: list[tuple[float, Callable[[float], None]]] = []
-    for ev in events[:25]:
+    shown_events = events[:max_event_rows]
+    for ev in shown_events:
         ev_time = ev.time.strftime("%H:%M:%S")
         verdict, reason, _ = classify_event_verdict(ev)
         dev_name = extract_device_name(ev.device_id, ev.details)
@@ -1021,11 +1116,16 @@ def generate_incident_pdf(
 
         ev_rows.append((row_h, _make_ev_drawer()))
 
+    ev_subtitle = (
+        f"Showing {len(shown_events)} of {effective_total_events} recorded events (export CSV/JSON for complete audit trail)."
+        if effective_total_events > len(shown_events)
+        else f"Showing {len(shown_events)} of {effective_total_events} recorded USB & scan events."
+    )
     _draw_paginated_table(
         cursor,
         title="Recent Event Stream",
-        subtitle=f"Most recent {min(len(events), 25)} recorded USB & scan events.",
-        badge=(f"{len(events)} Total", "neutral"),
+        subtitle=ev_subtitle,
+        badge=(f"{effective_total_events} Total", "neutral"),
         columns=ev_columns,
         rows=ev_rows,
         empty_message="No telemetry events recorded yet.",

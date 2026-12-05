@@ -1,17 +1,29 @@
+"""Background and synchronous read-only USB storage scanning service.
+
+Scans removable storage volumes using worker threads, detects incremental
+changes, and publishes structured scan telemetry without ever deleting,
+moving, or modifying files on disk during scanning.
+"""
+
 from __future__ import annotations
 
 import logging
+import threading
+import time
+from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
-import time
-from typing import Any, Callable, Protocol
+from typing import Any, Protocol
+from uuid import uuid4
 
 import httpx
 
 from usb_analyzer.core.events import DeviceEvent, EventSeverity
 from usb_analyzer.policy.engine import PolicyEngine
 from usb_analyzer.storage_scanner.scanner import (
+    _NON_THREAT_YARA_WARNINGS,
     IGNORED_SYSTEM_DIRS,
+    FileFinding,
     ScanResult,
     _is_reparse_point,
     scan_path,
@@ -29,6 +41,29 @@ def default_storage_scanner(
     changed_files: dict[str, str] | None = None,
 ) -> ScanResult:
     return scan_path(root, signature_engine=SignatureEngine(), changed_files=changed_files)
+
+
+def _needs_containment(finding: FileFinding) -> bool:
+    if finding.classification in ("high_suspicious", "confirmed_malicious"):
+        return True
+    if finding.risk_score >= 70:
+        return True
+    threat_prefixes = (
+        "malware_hash:",
+        "eicar_test_file",
+        "os_detected_malware",
+        "double_extension_masquerade",
+        "rtlo_filename_spoof",
+        "extension_signature_mismatch",
+        "zip_bomb_blocked",
+        "zip_slip_path_traversal",
+    )
+    for flag in finding.flags:
+        if flag.startswith("yara:") and flag not in _NON_THREAT_YARA_WARNINGS:
+            return True
+        if any(flag == prefix or flag.startswith(prefix) for prefix in threat_prefixes):
+            return True
+    return False
 
 
 def _snapshot_volume(root: Path) -> dict[str, tuple[int, int]]:
@@ -81,7 +116,7 @@ class ScanEventSink(Protocol):
 
 
 class StorageScanService:
-    """Run read-only volume scans in worker threads and report results to the API."""
+    """Run strictly read-only volume scans in worker threads and emit structured telemetry."""
 
     def __init__(
         self,
@@ -99,9 +134,41 @@ class StorageScanService:
             max_workers=max_workers,
             thread_name_prefix="usb-storage-scan",
         )
+        self._snapshot_executor = ThreadPoolExecutor(
+            max_workers=1,
+            thread_name_prefix="usb-storage-snapshot",
+        )
+        self._reschedule_lock = threading.Lock()
+        self._state_lock = threading.Lock()
+        self._in_flight_reschedules: set[str] = set()
         self._closed = False
         self._last_scan_times: dict[str, float] = {}
         self._volume_manifests: dict[str, dict[str, tuple[int, int]]] = {}
+
+    def check_and_reschedule_async(self, device_id: str, volume_path: str) -> None:
+        """Schedule volume snapshot diffing off the caller's monitor polling thread."""
+        if self._closed:
+            return
+        norm_path = volume_path.casefold()
+        with self._reschedule_lock:
+            if norm_path in self._in_flight_reschedules:
+                return
+            self._in_flight_reschedules.add(norm_path)
+
+        def _worker() -> None:
+            try:
+                self.check_and_reschedule(device_id, volume_path)
+            except (OSError, ValueError, RuntimeError) as exc:
+                logger.debug("Async volume snapshot diff failed for %s: %s", volume_path, exc)
+            finally:
+                with self._reschedule_lock:
+                    self._in_flight_reschedules.discard(norm_path)
+
+        try:
+            self._snapshot_executor.submit(_worker)
+        except RuntimeError:
+            with self._reschedule_lock:
+                self._in_flight_reschedules.discard(norm_path)
 
     def check_and_reschedule(self, device_id: str, volume_path: str) -> None:
         """Recursively detect newly introduced or modified files on an active volume and rescan."""
@@ -115,24 +182,27 @@ class StorageScanService:
             return
 
         cur_manifest = _snapshot_volume(root)
-        prev_manifest = self._volume_manifests.get(norm_path)
-        if prev_manifest is None:
-            self._volume_manifests[norm_path] = cur_manifest
-            self._last_scan_times[norm_path] = now
-            return
+        with self._state_lock:
+            prev_manifest = self._volume_manifests.get(norm_path)
+            if prev_manifest is None:
+                self._volume_manifests[norm_path] = cur_manifest
+                self._last_scan_times[norm_path] = now
+                return
 
-        last_time = self._last_scan_times.get(norm_path, 0.0)
-        if (now - last_time) >= 1.5 and cur_manifest != prev_manifest:
+            last_time = self._last_scan_times.get(norm_path, 0.0)
+            if (now - last_time) < 1.5 or cur_manifest == prev_manifest:
+                return
             changes = _diff_manifests(prev_manifest, cur_manifest)
             self._volume_manifests[norm_path] = cur_manifest
             self._last_scan_times[norm_path] = now
-            if changes:
-                logger.info(
-                    "Volume %s changed (%d new/modified file(s)); triggering incremental security rescan",
-                    volume_path,
-                    len(changes),
-                )
-                self.schedule(device_id, volume_path, changed_files=changes)
+
+        if changes:
+            logger.info(
+                "Volume %s changed (%d new/modified file(s)); triggering incremental security rescan",
+                volume_path,
+                len(changes),
+            )
+            self.schedule(device_id, volume_path, changed_files=changes)
 
     def schedule(
         self,
@@ -143,18 +213,20 @@ class StorageScanService:
         if self._closed:
             raise RuntimeError("StorageScanService is closed")
 
+        scan_id = str(uuid4())
         self._publish_terminal_event(
             DeviceEvent(
                 device_id=device_id,
                 source="storage-scanner",
                 event_type="scan.started",
                 details={
+                    "scan_id": scan_id,
                     "volume_path": volume_path,
                     "incremental": changed_files is not None,
                 },
             )
         )
-        future = self._executor.submit(self._scan, device_id, volume_path, changed_files)
+        future = self._executor.submit(self._scan, device_id, volume_path, changed_files, scan_id)
         future.add_done_callback(
             lambda completed: self._log_unhandled_failure(
                 completed,
@@ -164,37 +236,42 @@ class StorageScanService:
         )
 
     def scan_volume_now(self, device_id: str, volume_path: str) -> dict[str, Any]:
-        """Synchronously inspect a USB storage volume and emit scan events."""
+        """Synchronously inspect a USB storage volume (read-only) and emit scan events."""
         norm_path = volume_path.casefold()
         root = Path(volume_path)
         cur_manifest = _snapshot_volume(root) if root.is_dir() else {}
-        prev_manifest = self._volume_manifests.get(norm_path)
-        changed_files: dict[str, str] | None = None
-        if prev_manifest is not None:
-            changed_files = _diff_manifests(prev_manifest, cur_manifest)
+        with self._state_lock:
+            prev_manifest = self._volume_manifests.get(norm_path)
+            changed_files: dict[str, str] | None = None
+            if prev_manifest is not None:
+                changed_files = _diff_manifests(prev_manifest, cur_manifest)
 
-        self._volume_manifests[norm_path] = cur_manifest
-        self._last_scan_times[norm_path] = time.monotonic()
+            self._volume_manifests[norm_path] = cur_manifest
+            self._last_scan_times[norm_path] = time.monotonic()
 
+        scan_id = str(uuid4())
         self._publish_terminal_event(
             DeviceEvent(
                 device_id=device_id,
                 source="storage-scanner",
                 event_type="scan.started",
                 details={
+                    "scan_id": scan_id,
                     "volume_path": volume_path,
                     "incremental": changed_files is not None,
                 },
             )
         )
-        return self._scan(device_id, volume_path, changed_files=changed_files) or {}
+        return self._scan(device_id, volume_path, changed_files=changed_files, scan_id=scan_id) or {}
 
     def _scan(
         self,
         device_id: str,
         volume_path: str,
         changed_files: dict[str, str] | None = None,
+        scan_id: str | None = None,
     ) -> dict[str, Any] | None:
+        effective_scan_id = scan_id or str(uuid4())
         try:
             if self.scanner is default_storage_scanner:
                 result = default_storage_scanner(volume_path, changed_files=changed_files)
@@ -208,6 +285,7 @@ class StorageScanService:
                     severity=EventSeverity.WARNING,
                     event_type="scan.failed",
                     details={
+                        "scan_id": effective_scan_id,
                         "volume_path": volume_path,
                         "error_type": type(error).__name__,
                         "error": str(error),
@@ -216,59 +294,55 @@ class StorageScanService:
             )
             return None
 
+        sig_engine = SignatureEngine()
         details = result.to_details()
+        details["scan_id"] = effective_scan_id
         details["volume_path"] = volume_path
-        details["rules_evaluated"] = len(SignatureEngine().rules)
+        details["rules_evaluated"] = len(sig_engine.rules)
+        details["rule_set_version"] = sig_engine.rule_set_version
 
         norm_path = volume_path.casefold()
         if Path(volume_path).is_dir():
-            self._volume_manifests[norm_path] = _snapshot_volume(Path(volume_path))
-            self._last_scan_times[norm_path] = time.monotonic()
+            updated_manifest = _snapshot_volume(Path(volume_path))
+            with self._state_lock:
+                self._volume_manifests[norm_path] = updated_manifest
+                self._last_scan_times[norm_path] = time.monotonic()
 
-        # 1. Active remediation: remove confirmed high-confidence malware payloads from USB storage
-        deleted_threats: list[str] = []
-        if result.has_threats:
-            for finding in result.files:
-                is_active_malware = any(
-                    flag == "eicar_test_file"
-                    or flag.startswith(("malware_hash:", "yara:", "os_detected_malware"))
-                    for flag in finding.flags
-                )
-                if is_active_malware:
-                    threat_abs = Path(volume_path) / finding.path
-                    try:
-                        if threat_abs.exists():
-                            threat_abs.unlink()
-                            deleted_threats.append(finding.path)
-                            logger.critical("Quarantined and deleted malware file: %s", threat_abs)
-                    except Exception as err:
-                        logger.warning("Could not delete infected file %s: %s", threat_abs, err)
+        # Strictly read-only scanning: never unlink, rename, or mutate files on disk.
+        containment_recommended = [finding.path for finding in result.files if _needs_containment(finding)]
+        details["deleted_threats"] = []
+        details["quarantined_threats"] = []
+        details["containment_recommended"] = containment_recommended
 
-            if deleted_threats and Path(volume_path).is_dir():
-                self._volume_manifests[norm_path] = _snapshot_volume(Path(volume_path))
-
-        details["deleted_threats"] = deleted_threats
         max_score = result.max_risk_score
         new_count = int(details.get("new_files_count", 0)) + int(details.get("modified_files_count", 0))
         new_note = f"{new_count} newly introduced file(s)" if new_count > 0 else f"{len(result.files)} file(s) inspected"
+
+        policy_mode_val = (
+            self.policy_engine.mode.value
+            if self.policy_engine is not None and hasattr(self.policy_engine.mode, "value")
+            else str(self.policy_engine.mode).lower()
+            if self.policy_engine is not None
+            else "enforce"
+        )
+        can_enforce_port_block = self.policy_engine is not None and policy_mode_val != "audit_only"
 
         if result.has_threats:
             severity = EventSeverity.CRITICAL
             details["verdict"] = "DANGER"
             details["risk"] = f"Malware Threat Detected (Risk {max_score}/100)"
-            if deleted_threats:
-                threat_names = ", ".join(deleted_threats)
-                details["action_taken"] = (
-                    f"Malware Deleted ({len(deleted_threats)} file{'s' if len(deleted_threats) != 1 else ''})"
-                )
+            if policy_mode_val == "audit_only" and self.policy_engine is not None:
+                details["action_taken"] = f"Audit Only — Threat Logged (Risk {max_score}/100)"
                 details["summary"] = (
-                    f"Malware detected on USB ({volume_path}) — Risk Score {max_score}/100. "
-                    f"Action taken: {threat_names} removed from drive."
+                    f"Malware threat detected on USB ({volume_path}) — Risk Score {max_score}/100. "
+                    f"Audit-only mode active: files left untouched and port left enabled."
                 )
             else:
-                details["action_taken"] = f"Threat Detected (Risk {max_score}/100)"
+                details["action_taken"] = f"Threat Detected — Quarantine Recommended (Risk {max_score}/100)"
+                rec_list = ", ".join(containment_recommended) if containment_recommended else "flagged artifact(s)"
                 details["summary"] = (
-                    f"Malware threat detected on USB ({volume_path}) — Risk Score {max_score}/100."
+                    f"Malware threat detected on USB ({volume_path}) — Risk Score {max_score}/100. "
+                    f"Files left read-only on drive; containment recommended for {rec_list}."
                 )
         elif result.flagged or result.errors or max_score >= 20:
             severity = EventSeverity.WARNING
@@ -289,7 +363,7 @@ class StorageScanService:
                 f"SAFE: 0 threats detected (Risk Score {max_score}/100)."
             )
 
-        if result.has_threats and self.policy_engine is not None:
+        if result.has_threats and can_enforce_port_block:
             details["suppress_toast"] = True
 
         self._publish_terminal_event(
@@ -302,19 +376,22 @@ class StorageScanService:
             )
         )
 
-        if result.has_threats and self.policy_engine is not None:
+        if result.has_threats and can_enforce_port_block and self.policy_engine is not None:
             reason = (
-                f"Malware detected on {volume_path} (Risk {max_score}/100). Removed {', '.join(deleted_threats)}"
-                if deleted_threats
-                else f"Storage volume {volume_path} flagged with Risk Score {max_score}/100 (YARA/masquerade indicators)"
+                f"Storage volume {volume_path} flagged with Risk Score {max_score}/100 "
+                f"(containment recommended for {', '.join(containment_recommended) if containment_recommended else 'detected threats'})"
             )
             block_decision, block_event = self.policy_engine.block_threat(
                 device_id=device_id,
                 reason=reason,
                 threat_type="storage_malware",
                 details={
+                    "scan_id": effective_scan_id,
+                    "rule_set_version": sig_engine.rule_set_version,
                     "volume_path": volume_path,
-                    "deleted_threats": deleted_threats,
+                    "deleted_threats": [],
+                    "quarantined_threats": [],
+                    "containment_recommended": containment_recommended,
                     "flagged": details["flagged"],
                     "max_risk_score": max_score,
                     "verdict": "DANGER",
@@ -323,28 +400,16 @@ class StorageScanService:
                 },
             )
             if not block_decision.blocked_successfully:
-                block_event.details["action_taken"] = (
-                    f"Malware Removed ({len(deleted_threats)}) — Admin Needed to Block Port"
-                    if deleted_threats
-                    else "Port Block Failed (Administrator Privileges Required)"
-                )
+                block_event.details["action_taken"] = "Port Block Failed (Administrator Privileges Required)"
                 block_event.details["summary"] = (
-                    f"Malware detected on USB ({volume_path}) — Risk Score {max_score}/100. "
-                    f"Action taken: {', '.join(deleted_threats)} removed (run as Administrator to disable hardware port)."
-                    if deleted_threats
-                    else f"Malware threat detected on USB ({volume_path}) — Risk Score {max_score}/100 (run as Administrator to disable hardware port)."
+                    f"Malware threat detected on USB ({volume_path}) — Risk Score {max_score}/100 "
+                    "(run as Administrator to disable hardware port)."
                 )
             else:
-                block_event.details["action_taken"] = (
-                    f"Malware Deleted ({len(deleted_threats)} file{'s' if len(deleted_threats) != 1 else ''}) & Port Blocked"
-                    if deleted_threats
-                    else "Hardware Port Isolated & Blocked"
-                )
+                block_event.details["action_taken"] = "Hardware Port Isolated & Blocked"
                 block_event.details["summary"] = (
-                    f"Malware detected on USB ({volume_path}) — Risk Score {max_score}/100. "
-                    f"Action taken: {', '.join(deleted_threats)} removed and hardware port disabled."
-                    if deleted_threats
-                    else f"Malware threat detected on USB ({volume_path}) — Risk Score {max_score}/100. Hardware port disabled."
+                    f"Malware threat detected on USB ({volume_path}) — Risk Score {max_score}/100. "
+                    "Hardware port disabled; suspicious files remain read-only until quarantined."
                 )
             block_event.details["verdict"] = "DANGER"
             self._publish_terminal_event(block_event)
@@ -371,7 +436,7 @@ class StorageScanService:
 
     @staticmethod
     def _log_unhandled_failure(
-        future: Future[None],
+        future: Future[Any],
         device_id: str,
         volume_path: str,
     ) -> None:
@@ -387,9 +452,10 @@ class StorageScanService:
     def close(self) -> None:
         if not self._closed:
             self._closed = True
+            self._snapshot_executor.shutdown(wait=True)
             self._executor.shutdown(wait=True)
 
-    def __enter__(self) -> "StorageScanService":
+    def __enter__(self) -> StorageScanService:
         if self._closed:
             raise RuntimeError("StorageScanService is closed")
         return self

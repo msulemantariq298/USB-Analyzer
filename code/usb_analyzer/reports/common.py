@@ -1,8 +1,9 @@
 """Shared telemetry summarization and formatting helpers for CSV and PDF reports."""
 
-from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
+import json
 import re
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from usb_analyzer.core.events import DeviceEvent, EventSeverity
@@ -182,7 +183,7 @@ def classify_event_verdict(ev: DeviceEvent) -> tuple[str, str, str]:
 
 
 def _ensure_utc(dt: datetime) -> datetime:
-    return dt if dt.tzinfo is not None else dt.replace(tzinfo=timezone.utc)
+    return dt if dt.tzinfo is not None else dt.replace(tzinfo=UTC)
 
 
 def _summarize_single_device(device_id: str, ev_list: list[DeviceEvent]) -> DeviceReportState:
@@ -281,7 +282,7 @@ def _summarize_single_device(device_id: str, ev_list: list[DeviceEvent]) -> Devi
     dev_type = str(merged_details.get("device_type") or "USB Peripheral")
 
     reason_det = reason_ev.details or {}
-    if is_allowed:
+    if is_allowed and latest_decision is not None:
         reason = str((latest_decision.details or {}).get("reason") or "Approved by operator")
     elif is_blocked or is_warning:
         reason = str(
@@ -297,7 +298,7 @@ def _summarize_single_device(device_id: str, ev_list: list[DeviceEvent]) -> Devi
     else:
         reason = "Standard peripheral verified"
 
-    if is_allowed:
+    if is_allowed and latest_decision is not None:
         action = str((latest_decision.details or {}).get("action_taken") or "Allowed & Active")
     elif is_blocked:
         if last_block_ev and (last_block_ev.details or {}).get("blocked") is False:
@@ -367,7 +368,7 @@ def summarize_telemetry(events: list[DeviceEvent]) -> ReportSummary:
                 flagged_files += 1
 
     # 6-bucket 1h recent activity chart aligned with analytics endpoint
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     step = timedelta(minutes=10)
     window_start = now - timedelta(hours=1)
     activity_labels = [
@@ -409,6 +410,17 @@ def summarize_telemetry(events: list[DeviceEvent]) -> ReportSummary:
     )
 
 
+def classify_file_risk_verdict(score: int) -> tuple[str, str]:
+    """Return ``(verdict, severity_label)`` for a 0-100 static file risk score."""
+    if score >= 80:
+        return "CRITICAL", "CRITICAL"
+    if score >= 50:
+        return "HIGH", "CRITICAL"
+    if score >= 20:
+        return "SUSPICIOUS", "WARNING"
+    return "CLEAN", "INFO"
+
+
 def collect_file_analyses(events: list[DeviceEvent]) -> list[dict[str, Any]]:
     """Collect deduplicated storage file analysis records ordered highest-risk first."""
     seen: set[tuple[str, str]] = set()
@@ -432,10 +444,7 @@ def collect_file_analyses(events: list[DeviceEvent]) -> list[dict[str, Any]]:
                 continue
             seen.add((fpath, fsha))
             score = int(item.get("risk_score", 0))
-            verdict = (
-                "CRITICAL" if score >= 80
-                else ("HIGH" if score >= 50 else ("SUSPICIOUS" if score >= 20 else "CLEAN"))
-            )
+            verdict, _ = classify_file_risk_verdict(score)
             entry = dict(item)
             entry.setdefault("volume_path", volume)
             entry["verdict"] = verdict
@@ -446,6 +455,56 @@ def collect_file_analyses(events: list[DeviceEvent]) -> list[dict[str, Any]]:
 
     rows.sort(key=lambda r: (-int(r.get("risk_score", 0)), str(r.get("path", ""))))
     return rows
+
+
+def format_scan_file_csv_row(
+    *,
+    event_id: Any,
+    timestamp_iso: str,
+    dev_name: str,
+    device_id: str,
+    vid: str,
+    pid: str,
+    serial: str,
+    vol_or_path: str,
+    item: dict[str, Any],
+) -> list[str]:
+    """Format a single file-analysis dict from ``scan.completed`` into a 22-column CSV row."""
+    score = int(item.get("risk_score", 0))
+    fverdict, fsev = classify_file_risk_verdict(score)
+    meta = item.get("metadata") or {}
+    ftype = str(item.get("file_type") or "Unknown")
+    if isinstance(meta, dict) and meta.get("extension_mismatch"):
+        ftype = f"{ftype} [Mismatch: {meta.get('extension', '')}]"
+    fpath = str(item.get("path") or "")
+    clean_vol = vol_or_path.rstrip("\\/")
+    full_loc = f"{clean_vol}\\{fpath}" if clean_vol and fpath else (fpath or vol_or_path)
+    flags = [str(x) for x in (item.get("flags") or [])]
+    freason = "; ".join(flags) if flags else "Clean storage file"
+    return [
+        csv_safe_cell(event_id),
+        "FILE",
+        csv_safe_cell(timestamp_iso),
+        csv_safe_cell(fsev),
+        csv_safe_cell(fverdict),
+        "storage.file_analysis",
+        "storage-scanner",
+        csv_safe_cell(dev_name),
+        csv_safe_cell(device_id),
+        csv_safe_cell(vid),
+        csv_safe_cell(pid),
+        csv_safe_cell(serial),
+        csv_safe_cell(full_loc),
+        csv_safe_cell(ftype),
+        csv_safe_cell(f"{float(item.get('entropy', 0.0)):.2f}"),
+        csv_safe_cell(f"{score}/100"),
+        csv_safe_cell(item.get("sha256") or ""),
+        csv_safe_cell(item.get("md5") or ""),
+        csv_safe_cell(", ".join(flags)),
+        csv_safe_cell(freason),
+        "FLAGGED" if score >= 20 else "CLEAN",
+        csv_safe_cell(json.dumps(meta, sort_keys=True)),
+    ]
 
 
 def csv_safe_cell(value: Any) -> str:

@@ -1,144 +1,134 @@
-# USB Analyzer — Endpoint Hardware Defense & Malware Inspection Console
+# USB Analyzer v0.2.0 — Endpoint Hardware Defense & Malware Inspection Console
 
-Real-time endpoint USB security monitoring, removable storage malware analysis, BadUSB keystroke-injection defense, and zero-trust policy enforcement for **Windows** and **Linux**, powered by a FastAPI backend, WAL-mode SQLite store, WebSocket telemetry stream, and a layered local web console.
-
----
-
-## 1. The Problem
-
-Removable USB peripherals are one of the highest-risk physical attack vectors on modern endpoints:
-
-1. **BadUSB / HID Keystroke Injection**: Programmable microcontrollers (e.g., Digispark, Teensy, Rubber Ducky) impersonate trusted keyboards and inject malicious shell commands at superhuman typing speeds (`>100 chars/sec`) within seconds of insertion.
-2. **Infected Removable Media**: USB flash drives carry worms, ransomware droppers, `autorun.inf` payloads, double-extension masquerades (`invoice.pdf.exe`), RTLO-spoofed filenames, and disguised executables (e.g., PE binaries renamed to `.pdf` or `.jpg`).
-3. **Spoofed Hardware Identities**: Malicious devices clone legitimate corporate Vendor/Product IDs (`VID:PID`) to bypass naive allowlists.
-4. **Lack of Real-Time Visibility**: Standard OS tools do not give operators an immediate, unified forensic view of connected USB hardware, file-level entropy/YARA indicators, and one-click containment.
+**USB Analyzer** is a local-first endpoint USB security monitor, read-only removable storage malware analyzer, non-logging BadUSB keystroke-injection detector, and policy enforcement console with a FastAPI backend, WAL-mode SQLite v3 event store, authenticated WebSocket telemetry stream, and a prebuilt React + TypeScript dashboard.
 
 ---
 
-## 2. Our Solution
+## Verification & Hardware-Support Status Notice
 
-**USB Analyzer** acts as a continuous, zero-trust endpoint defense layer:
-
-- **Hardware Fingerprinting & Spoof Detection**: Extracts `VID`, `PID`, serial number, PNP device class, and USB interfaces on attach; flags cloned `VID:PID` pairs with mismatched serial numbers.
-- **USB Storage Malware Analyzer (`0–100` Risk Score)**:
-  - **Cryptographic Digests & IOC Matching**: Single-pass `SHA-256` and `MD5` hashing checked against known malware IOCs (`malware_hashes.txt`).
-  - **Magic-Byte Signature & PE Header Verification**: Detects disguised executables and extension/signature mismatches, double extensions, and RTLO Unicode spoofing.
-  - **Shannon Entropy (`0.00–8.00` b/B)**: Identifies packed, encrypted, or obfuscated payloads and scripts.
-  - **YARA Signature Engine**: Evaluates custom rules (`usb_malware.yar`) for `autorun.inf` abuse, PowerShell download cradles, encoded commands, and ransomware extortion indicators.
-- **BadUSB / HID Cadence Detector**: Monitors keystroke timing intervals across sliding windows to detect robotic injection cadence and isolate offending HID interfaces.
-- **Zero-Trust Policy Engine**: Supports **Enforce** mode (active port/device disabling via Windows `pnputil` or Linux `sysfs`) and **Audit Only** mode, with interactive **Allow** / **Block** / **Whitelist** controls.
-- **Real-Time Web Console & Styled In-App Notifications**:
-  - 5-layer Bento UI (**Horchata Cream / Loden Green / Pachino Red**) with **Device Posture** ring & **Safe Ratio** analytics, **Hardware & File Inspection** (`Devices`, `Event Log`, `Files`), **Activity Timeline**, **Whitelist & Policy**, and **MITRE ATT&CK Threat Matrix**.
-  - Live WebSocket in-app notification cards with **Inspect**, **Allow**, and **Block** triage actions.
-  - **Forensic Exports**: UTF-8 CSV audit exports and zero-dependency vector **PDF Incident Reports**.
+> [!IMPORTANT]
+> Be explicit about what has been verified on real hardware versus simulated test harnesses:
+> - **Verified on Windows 11 Home (Python `3.14.7`)**: FastAPI/Uvicorn API (`127.0.0.1:8000`), SQLite v3 WAL persistence + SHA-256 event hash chain + online backup/restore, VirusTotal `yara-x` storage scanner (`21` rules = `18` `.yar` + `3` built-in, `7` hash IOCs), reversible Quarantine Vault with cross-drive restore, Windows SetupAPI + `cfgmgr32` fast USB discovery (`30.86 ms` live vs `4391.0 ms` WMI fallback = `142.3x` faster on connected host USB hardware), UASP `USBSTOR`/`SCSI\DISK` ancestor normalization, `pnputil` port enforcement probe (`cfgmgr32` `CM_Get_DevNode_Status`), Windows Raw Input (`WM_INPUT`) HID backend, prebuilt offline Vite dashboard (`code/usb_analyzer/api/static/dist/`), Windows batch launchers (`start_usb_analyzer.bat` / `stop_usb_analyzer.bat`), Windows bundle staging (`deploy/windows/build_bundle.ps1` -> `131` hashed files), PowerShell AST syntax checks, Git Bash `bash -n` on Linux scripts, `uv build --wheel` (`119` files), Playwright Chromium E2E, and automated backend tests (`code/tests/`, with `2` symlink tests skipped in `test_storage_scanner.py` due to unprivileged Windows `WinError 1314`). Static checks (`ruff`, `mypy`, `bandit -ll`, `pip-audit`) all exited **`0`**.
+> - **Verified in Simulated Linux Harness Only (Physical Kernel Unverified)**: Linux `pyudev` netlink / `sysfs` enumeration (`LinuxUdevProvider`, `enumerate_sysfs_devices`) + LUKS `/dev/mapper` correlation, `sysfs` port authorization (`LinuxSysfsBlocker`), Linux hot-plug `evdev` HID timing (`LinuxEvdevBackend`), and `deploy/linux/*` (`systemd` units, `99-usb-analyzer.rules`, `install.sh`, `uninstall.sh`, `build_wheelhouse.sh`) have been tested only via mocked/temporary filesystem fixtures (`test_linux_monitor.py`, `test_cross_platform_capabilities.py`, `test_hid_detector.py`) and `bash -n` syntax checks—**not** on a physical Linux kernel with live USB hardware.
+> - **Unsigned Developer Distribution**: No Authenticode code-signing certificate or kernel minifilter/WDM driver (`WDK`/`WHQL`) is included in this repository (`deploy/windows/usb_analyzer.iss` builds an unsigned installer when Inno Setup 6 `ISCC.exe` is installed).
 
 ---
 
-## 3. System Architecture
+## Key Capabilities & Security Guarantees
+
+- **Hardware Fingerprinting, UASP Linking & Spoof Detection**: Extracts `VID`, `PID`, revision, interfaces, real vs port-synthesized serial numbers, and traverses PnP/`sysfs` ancestors (`USB\...`, `USBSTOR\...`, UASP `SCSI\DISK...`, Linux `/dev/mapper/*`); checks `KNOWN_ATTACKER_SIGNATURES` (`5` BadUSB hardware profiles) and `expected_serials` spoofing + `serial_omitted_or_placeholder` anomalies without false positives on twin devices.
+- **Read-Only Storage Malware Analyzer (`0–100` Risk Score)**:
+  - **VirusTotal YARA-X Engine (`yara-x`)**: Evaluates **21** compiled YARA-X rules (rule set `e600cd7e...`, classifying bare PE MZ+API rules cleanly as `warning` below `confirmed_malicious` and using `36 KiB` ISO-9660 `CD001` header coverage) plus **7** SHA-256/MD5 malware IOCs.
+  - **Archive, Tail & Stream Inspection**: Single-pass SHA-256/MD5 hashing, Shannon entropy (`0.00–8.00` b/B), magic-byte + PE heuristics, double-extension & RTLO (`U+202E`) checks, bounded `.zip`/`.tar`/`.tgz`/OOXML archive inspection, NTFS Alternate Data Stream (ADS) inspection, `>5 MiB` tail YARA check, explicit `unable_to_scan` / `partially_scanned` outcomes for encrypted/corrupted ZIPs & `.iso`/`.img` containers (never masked as `0/100 SAFE`), and opt-in Host AV CLI integration (`USB_ANALYZER_HOST_AV_SCAN_ENABLED=true`).
+  - **Never Mutates During Scan**: Opens files read-only and skips symlinks/reparse points and OS metadata folders (`System Volume Information`, `$Recycle.Bin`).
+- **Operator-Controlled Reversible Quarantine Vault**: Moves suspicious files off verified mounted removable USB drives into `data/quarantine/<uuid>.quar` using atomic `O_EXCL` + `fsync`, strict symlink/reparse/traversal blocking (including dangling symlinks & alternate restore dirs), triple SHA-256 verification, restrictive DACLs/ACL (`SYSTEM`, `Administrators`, owner only), unlinking removable sources before DB insertion, and reversible restore (including alternate `target_dir` cross-drive fallback on mounted USB volumes). Refuses mutations in `audit_only` mode.
+- **Non-Keylogging BadUSB HID Timing Defense**: Uses x64-typed Windows Raw Input (`WM_INPUT` + `GetRawInputDeviceInfoW`) and hot-plug Linux `evdev` (`/dev/input/event*`) to measure inter-keystroke intervals (`IKIs`), robotic cadence standard deviation, and short `8`-key injection bursts while isolating `hDevice == 0` synthetic events to `"SOFTWARE\\UNATTRIBUTED_INPUT"`. Key identifiers are salted immediately with ephemeral random 16-byte BLAKE2b keys; **plaintext keystrokes are never stored or logged**.
+- **Safe Zero-Trust Policy Engine (`balanced` / `enforce` / `audit_only`)**:
+  - `balanced` *(default)*: Wires `console_hid_self_protect = true` to safeguard active console keyboards/mice from self-lockout at startup and permits standard peripherals while strictly checking serial spoofing, BadUSB HID cadence, and removable storage scans.
+  - `enforce`: Strict allowlist—unregistered devices are disabled at the USB port (`pnputil` + `cfgmgr32` verification on Windows when elevated; `sysfs` `authorized=0` on Linux), while safeguarding active console HID inputs.
+  - `audit_only`: Observe-and-log only; never invokes port blockers and refuses quarantine mutations.
+- **Hardened Local API & WCAG 2.2 AA Offline Console**: Enforces strict loopback `Origin` & scheme/port rules (`"testserver"` opt-in only for tests), authenticates **all** `16` sensitive GET + `12` POST + `3` DELETE + WS routes with HMAC-bound TTL (`3600s`) `HttpOnly; SameSite=Lax` cookie + `X-CSRF-Token` or `.api_token`, offloads blocking I/O via `asyncio.to_thread`, syncs monitor heartbeat/capabilities via SQLite v3, and serves a prebuilt React 19 + Vite 6 console with Light/Dark/System themes, first-run onboarding, backup/restore UI, and zero external CDN requests.
+
+---
+
+## Architecture Summary
 
 ```text
-  Physical USB Attach / Storage Volume Mount / HID Input
-                          │
-                          ▼
-  ┌────────────────────────────────────────────────────────┐
-  │   Background Monitor Agent (Windows WMI / Linux sysfs) │
-  │   ├─ Hardware Fingerprinting (VID, PID, Serial, Class) │
-  │   ├─ BadUSB HID Cadence Detector (timing & burst rate) │
-  │   └─ Storage Scanner (SHA-256/MD5, Magic, Entropy,     │
-  │                       YARA Rules, Risk Scoring 0–100)  │
-  └───────────────────────┬────────────────────────────────┘
-                          │
-                          ▼
-  ┌────────────────────────────────────────────────────────┐
-  │   Zero-Trust Policy Engine                             │
-  │   ├─ Whitelist Lookup (Serial + VID:PID + Spoof Check) │
-  │   └─ Enforcement (pnputil / sysfs isolate or Audit)    │
-  └───────────────────────┬────────────────────────────────┘
-                          │
-                          ▼
-  ┌────────────────────────────────────────────────────────┐
-  │   FastAPI Server + SQLite (WAL Mode) + WebSockets      │
-  │   ├─ REST API (/api/v1/events, /storage, /policy)      │
-  │   ├─ WebSocket Stream (/api/v1/ws/telemetry)           │
-  │   └─ Forensic Reports (/reports/events.csv & /pdf)     │
-  └───────────────────────┬────────────────────────────────┘
-                          │
-                          ▼
-  ┌────────────────────────────────────────────────────────┐
-  │   Web Console (http://127.0.0.1:8000/)                 │
-  │   ├─ Device Posture & 2×2 KPI Bento Overview           │
-  │   ├─ Hardware & File Inspection + Forensic Drawer      │
-  │   ├─ Activity Timeline & Whitelist / Policy Controls   │
-  │   └─ Real-Time Styled In-App Notification Cards        │
-  └────────────────────────────────────────────────────────┘
+  Physical USB / Storage / HID Events
+                 │
+                 ▼
+  Device Monitor (Windows SetupAPI+cfgmgr32+WMI | Linux pyudev/sysfs+evdev)
+    ├─ Canonical UASP/LUKS Identity & Spoof Detection
+    ├─ StorageScanService (read-only YARA-X, hashes, archives, ADS, opt-in AV)
+    ├─ BadUsbDetector (non-logging IKI timing & robotic burst heuristics)
+    └─ PolicyEngine (balanced [default] | enforce | audit_only -> pnputil | sysfs)
+                 │
+                 ▼  (ApiEventClient + ResilientEventSink + FIFO OfflineEventSpool)
+  FastAPI + Uvicorn (127.0.0.1:8000, asyncio.to_thread offload)
+    ├─ SQLite v3 (WAL, composite indexes, SHA-256 hash chain, backup/restore, retention)
+    ├─ Authenticated REST & WebSocket (/api/v1/ws/telemetry)
+    └─ CSV / JSON / Pure-Python Vector PDF Forensic Reports
+                 │
+                 ▼
+  Prebuilt React 19 + Vite 6 Console (http://127.0.0.1:8000/, Light/Dark, WCAG AA)
 ```
 
 ---
 
-## 4. Technologies Used
-
-| Layer | Technologies |
-| :--- | :--- |
-| **Backend & API** | Python 3.12+, FastAPI, Uvicorn, Pydantic, WebSockets, `httpx` |
-| **Persistence** | SQLite 3 with **WAL (`Write-Ahead Logging`)** mode & indexed queries |
-| **Threat & Malware Engine** | `yara-python`, SHA-256 / MD5 hashing, Shannon Entropy, Magic-Byte & PE/COFF inspection |
-| **OS Hardware Integration** | Windows WMI (`wmi`, `pywin32`), `pnputil` port isolation; Linux `pyudev` / `sysfs` |
-| **Frontend Console** | Semantic HTML5, 5-Layer CSS Design System (`Montserrat`), Vanilla ES6+ JavaScript, `Chart.js`, `Lucide` Icons |
-| **Reporting & Testing** | Custom Zero-Dependency Vector PDF Generator, CSV Exporter, `pytest` |
-
----
-
-## 5. Project Structure
-
-```text
-USB Analyzer/
-├── start_usb_analyzer.bat          # Starts background API + monitor & opens dashboard
-├── stop_usb_analyzer.bat           # Gracefully stops background API + monitor processes
-├── README.md                       # Complete project documentation
-├── data/                           # Runtime SQLite database (WAL) & service PIDs
-└── code/
-    ├── pyproject.toml              # Package metadata & test configuration
-    ├── usb_analyzer/
-    │   ├── service.py              # Background service lifecycle manager
-    │   ├── api/
-    │   │   ├── main.py             # FastAPI endpoints, WebSocket stream & static host
-    │   │   └── static/             # Frontend console (index.html, styles.css, app.js)
-    │   ├── core/
-    │   │   ├── config.py           # Environment & database path configuration
-    │   │   ├── database.py         # WAL-mode SQLite event store
-    │   │   ├── events.py           # DeviceEvent & EventSeverity models
-    │   │   └── windows_notifier.py # In-app WebSocket notification dispatcher
-    │   ├── device_monitor/         # Windows WMI, Linux udev, & hardware fingerprinting
-    │   ├── hid_detector/           # BadUSB keystroke-injection cadence detector
-    │   ├── policy/                 # Zero-trust policy engine, whitelist store & enforcer
-    │   ├── reports/                # Forensic CSV & vector PDF incident report builders
-    │   └── storage_scanner/        # Static analyzer, scanner, YARA rules & IOC hashes
-    └── tests/                      # Automated pytest suite
-```
-
----
-
-## 6. Quick Start
+## Quick Start
 
 ### Prerequisites
-- **Python 3.12+**
-- Virtual environment at `.\venv` with project dependencies installed (`pip install -e ./code[dev]`).
-- *(Optional for active hardware port disabling on Windows)*: Run terminal as **Administrator** when using **Enforce** mode.
+- **Python `>=3.11`** (tested on Python `3.14.7` on Windows).
+- Virtual environment at `code\.venv` (or root `venv` / `.venv`) with dependencies installed:
+  ```powershell
+  py -3.12 -m venv code\.venv
+  .\code\.venv\Scripts\python.exe -m pip install -e ".\code[dev]"
+  ```
+- **Node.js 20+ (optional)**: Only required if modifying frontend TypeScript/React code, because `code/usb_analyzer/api/static/dist/` is prebuilt for immediate offline startup.
+- **Administrator / root privileges (for active port blocking)**: Unprivileged processes can still monitor, scan storage, inspect capabilities, and export reports; Windows `pnputil /disable-device` requires an elevated Administrator shell or Scheduled Task.
 
-### Start the Application
-Double-click or run:
+### Option A: Windows Batch Launchers (Recommended for Local Evaluation)
 ```powershell
 .\start_usb_analyzer.bat
-```
-This launches the FastAPI server (`http://127.0.0.1:8000/`), starts the background hardware device monitor, and opens the dashboard in your default browser.
-
-### Stop the Application
-Double-click or run:
-```powershell
+.\start_usb_analyzer.bat --open
 .\stop_usb_analyzer.bat
 ```
 
-### Run Automated Tests
+### Option B: Direct Service CLI (`usb_analyzer.service`)
 ```powershell
-.\venv\Scripts\python.exe -m pytest code/tests
+$env:PYTHONPATH = "$PWD\code"
+.\venv\Scripts\python.exe -m usb_analyzer.service start --no-browser
+.\venv\Scripts\python.exe -m usb_analyzer.service status --json
+.\venv\Scripts\python.exe -m usb_analyzer.service stop
 ```
+
+### Option C: Direct Foreground Processes (Two Terminals)
+```powershell
+$env:PYTHONPATH = "$PWD\code"
+# Terminal 1 — FastAPI backend + web console
+.\venv\Scripts\python.exe -m uvicorn usb_analyzer.api.main:app --host 127.0.0.1 --port 8000
+
+# Terminal 2 — Windows monitor (or usb_analyzer.device_monitor.linux on Linux)
+.\venv\Scripts\python.exe -m usb_analyzer.device_monitor.windows
+```
+
+### Option D: Windows Bundles / Scheduled Tasks & Linux `systemd`/`udev`
+See [DEPLOYMENT.md](docs/DEPLOYMENT.md) for [`deploy/windows/bootstrap_venv.ps1`](deploy/windows/bootstrap_venv.ps1), [`deploy/windows/build_bundle.ps1`](deploy/windows/build_bundle.ps1), [`deploy/windows/usb_analyzer.iss`](deploy/windows/usb_analyzer.iss), [`deploy/windows/install_service.ps1`](deploy/windows/install_service.ps1), [`deploy/linux/build_wheelhouse.sh`](deploy/linux/build_wheelhouse.sh), and [`deploy/linux/install.sh`](deploy/linux/install.sh).
+
+---
+
+## Development & Verification Commands
+
+```powershell
+# Install Playwright Chromium once if running test_e2e_browser.py locally
+.\venv\Scripts\python.exe -m playwright install chromium
+
+# Full backend, API, benchmark, and Chromium E2E test suite
+Push-Location code
+..\venv\Scripts\python.exe -W error::ResourceWarning -m pytest tests -ra
+
+# Static analysis, security scan & type checking (matches .github/workflows/ci.yml)
+..\venv\Scripts\ruff.exe check --no-cache .
+..\venv\Scripts\mypy.exe --config-file pyproject.toml usb_analyzer
+..\venv\Scripts\bandit.exe -r usb_analyzer -ll -q
+Pop-Location
+
+# Frontend verification & production bundle rebuild (code/frontend/)
+Push-Location code\frontend
+npx tsc --noEmit
+npx biome check src
+npm run build
+Pop-Location
+```
+
+---
+
+## Documentation Suite
+
+| Document | Contents |
+| :--- | :--- |
+| [Architecture Guide](docs/ARCHITECTURE.md) | Subsystem pipeline, SQLite v3 schema, SetupAPI/UASP normalization, API & React/Vite dashboard |
+| [Capability Matrix](docs/CAPABILITY_MATRIX.md) | Ground-truth classification: Verified on Windows vs Simulated Linux vs Opt-In vs Unsupported |
+| [Security Threat Model](docs/SECURITY_THREAT_MODEL.md) | Non-keylogging HID privacy, hash-chain boundary, PnP/sysfs/IOMMU limits, quarantine & CSRF/WS auth |
+| [Deployment & Operations](docs/DEPLOYMENT.md) | `USB_ANALYZER_*` env vars, Windows bundles/Inno Setup/tasks, Linux wheelhouse/`systemd`/`udev`, SQLite backup/restore |
+| [Troubleshooting](docs/TROUBLESHOOTING.md) | Privilege elevation, Session 0 `WM_INPUT`, SetupAPI/WMI fallback, encrypted archive alerts, auth/Origin errors |

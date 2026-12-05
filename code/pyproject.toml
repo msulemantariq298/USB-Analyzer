@@ -1,30 +1,70 @@
 [build-system]
-requires = ["setuptools>=68"]
+requires = ["setuptools>=77.0.3"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "usb-analyzer"
-version = "0.1.0"
-description = "Cross-platform USB device security analyzer."
-readme = "README.md"
+version = "0.2.0"
+description = "Cross-platform endpoint USB security monitor, YARA-X storage scanner, HID defense, and zero-trust policy engine."
 requires-python = ">=3.11"
+license = "MIT"
 dependencies = [
     "fastapi>=0.115,<1.0",
     "httpx>=0.28,<1.0",
+    "psutil>=7.0,<8.0",
     "pydantic-settings>=2.6,<3.0",
+    "pywin32>=310; sys_platform == 'win32'",
     "uvicorn[standard]>=0.34,<1.0",
     "wmi>=1.5.1; sys_platform == 'win32'",
+    "yara-x>=1.10,<2.0",
 ]
 
 [project.optional-dependencies]
-dev = [
-    "pytest>=8.3,<9.0",
-    "pytest-cov>=6.0,<7.0",
+linux = [
+    "evdev>=1.9,<3.0; sys_platform == 'linux'",
+    "pyudev>=0.24,<1.0; sys_platform == 'linux'",
 ]
+dev = [
+    "bandit>=1.8,<2.0",
+    "httpx2>=2.15,<3.0",
+    "mypy>=1.15,<3.0",
+    "pip-audit>=2.9,<3.0",
+    "playwright>=1.60,<2.0",
+    "pytest>=9.0.3,<10.0",
+    "pytest-cov>=6.0,<8.0",
+    "ruff>=0.11,<1.0",
+]
+
+[project.scripts]
+usb-analyzer = "usb_analyzer.service:main"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-ra"
 
+[tool.ruff]
+line-length = 120
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "B", "I", "UP", "S", "BLE", "SIM"]
+ignore = ["E501", "S101"]
+
+[tool.mypy]
+python_version = "3.11"
+ignore_missing_imports = true
+warn_unused_ignores = true
+
+[tool.setuptools]
+include-package-data = true
+
 [tool.setuptools.packages.find]
 include = ["usb_analyzer*"]
+
+[tool.setuptools.package-data]
+"usb_analyzer" = [
+    "storage_scanner/rules/*.yar",
+    "storage_scanner/rules/*.txt",
+    "api/static/dist/*.html",
+    "api/static/dist/assets/*",
+]
