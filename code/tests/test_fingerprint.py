@@ -122,7 +122,7 @@ class FakeSink:
 
 def _run_one_cycle(monitor: DeviceMonitor) -> None:
     stop_event = Event()
-    timer = threading.Timer(0.1, stop_event.set)
+    timer = threading.Timer(0.35, stop_event.set)
     timer.start()
     try:
         monitor.run(stop_event)
@@ -316,3 +316,79 @@ def test_monitor_balanced_and_audit_only_modes(tmp_path: Path) -> None:
     )
     assert audit_blocker.blocked_devices == []
     assert any(e.event_type == "policy.violation" for e in audit_sink.events)
+
+
+def test_detect_spoofed_identity_allows_whitelisted_twins_and_flags_placeholder_serial() -> None:
+    twin_a = WhitelistEntry(
+        name="Lab Kingston Drive #1",
+        vendor_id="0951",
+        product_id="1666",
+        serial_number="TWINSERIAL_001",
+    )
+    twin_b = WhitelistEntry(
+        name="Lab Kingston Drive #2",
+        vendor_id="0951",
+        product_id="1666",
+        serial_number="TWINSERIAL_002",
+    )
+    fp_twin_b = DeviceFingerprint(
+        vendor_id="0951",
+        product_id="1666",
+        serial_number="TWINSERIAL_002",
+    )
+    is_spoofed_twin, _, _ = detect_spoofed_identity(fp_twin_b, [twin_a, twin_b])
+    assert is_spoofed_twin is False
+
+    # Model-level rule (no serial) authorizes all units of the model cleanly
+    model_rule = WhitelistEntry(name="Lab Logitech Model", vendor_id="046D", product_id="C31C")
+    model_unit = DeviceFingerprint(vendor_id="046D", product_id="C31C", serial_number="UNIT_ABC")
+    assert detect_spoofed_identity(model_unit, [model_rule])[0] is False
+
+    # Blank / placeholder zero serial on non-synthesized device claiming serial-bound VID:PID flags spoof
+    stripped_fp = DeviceFingerprint(
+        vendor_id="0951",
+        product_id="1666",
+        serial_number="00000000",
+        serial_is_synthesized=False,
+    )
+    is_spoofed_blank, _, details = detect_spoofed_identity(stripped_fp, [twin_a, twin_b])
+    assert is_spoofed_blank is True
+    assert details["serial_omitted_or_placeholder"] is True
+
+
+def test_enforce_startup_protects_existing_console_hid_without_allowing_new_or_attackers(tmp_path: Path) -> None:
+    from usb_analyzer.core.config import Settings
+
+    assert Settings().policy_mode == "balanced"
+    assert PolicyEngine(store=WhitelistStore(tmp_path / "def.db"), blocker=MockDeviceBlocker()).mode == PolicyMode.BALANCED
+
+    store = WhitelistStore(tmp_path / "boot_enforce.db")
+    blocker = MockDeviceBlocker()
+    engine = PolicyEngine(store=store, blocker=blocker, mode=PolicyMode.ENFORCE)
+
+    existing_kbd = UsbDevice(
+        device_id=r"USB\VID_046D&PID_C31C\EXISTING_KBD",
+        name="Primary Console Keyboard",
+        device_type="Keyboard",
+    )
+    unlisted_late_kbd = UsbDevice(
+        device_id=r"USB\VID_046D&PID_C31C\NEW_UNTRUSTED_KBD",
+        name="Late Plugged Keyboard",
+        device_type="Keyboard",
+    )
+    provider = FakeProvider([
+        {existing_kbd.device_id: existing_kbd},
+        {existing_kbd.device_id: existing_kbd, unlisted_late_kbd.device_id: unlisted_late_kbd},
+    ])
+    sink = FakeSink()
+    monitor = DeviceMonitor(provider=provider, event_sink=sink, interval_seconds=0.01, policy_engine=engine)
+    stop_event = Event()
+    timer = threading.Timer(0.1, stop_event.set)
+    timer.start()
+    try:
+        monitor.run(stop_event, populate_initial=True)
+    finally:
+        timer.cancel()
+
+    assert existing_kbd.device_id not in blocker.blocked_devices
+    assert unlisted_late_kbd.device_id in blocker.blocked_devices

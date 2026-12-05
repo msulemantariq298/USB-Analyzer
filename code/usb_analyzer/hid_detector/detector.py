@@ -10,6 +10,7 @@ import threading
 import time
 from collections import deque
 from collections.abc import Callable
+from contextlib import suppress
 from ctypes import wintypes
 from dataclasses import dataclass
 from typing import Any, Protocol
@@ -123,6 +124,37 @@ class NullHidBackend:
         }
 
 
+def _configure_basic_user32_signatures(user32: Any, kernel32: Any | None = None) -> None:
+    """Apply explicit 64-bit safe argtypes/restype signatures for Win32 message control."""
+    user32.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+    user32.PostMessageW.restype = wintypes.BOOL
+    user32.PostQuitMessage.argtypes = [ctypes.c_int]
+    user32.PostQuitMessage.restype = None
+    user32.TranslateMessage.argtypes = [ctypes.POINTER(wintypes.MSG)]
+    user32.TranslateMessage.restype = wintypes.BOOL
+    user32.DispatchMessageW.argtypes = [ctypes.POINTER(wintypes.MSG)]
+    user32.DispatchMessageW.restype = ctypes.c_ssize_t
+    if kernel32 is not None:
+        kernel32.GetModuleHandleW.argtypes = [wintypes.LPCWSTR]
+        kernel32.GetModuleHandleW.restype = wintypes.HMODULE
+
+
+def _current_windows_session_id() -> int | None:
+    """Return current Windows Session ID, or None if unavailable."""
+    if os.name != "nt":
+        return None
+    try:
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.ProcessIdToSessionId.argtypes = [wintypes.DWORD, ctypes.POINTER(wintypes.DWORD)]
+        kernel32.ProcessIdToSessionId.restype = wintypes.BOOL
+        sid = wintypes.DWORD(0)
+        if kernel32.ProcessIdToSessionId(os.getpid(), ctypes.byref(sid)):
+            return int(sid.value)
+    except OSError:
+        return None
+    return None
+
+
 class WindowsRawInputBackend:
     """Windows Raw Input (WM_INPUT) keyboard timing backend via ctypes/user32.
 
@@ -183,6 +215,7 @@ class WindowsRawInputBackend:
             if hwnd and os.name == "nt":
                 try:
                     user32 = ctypes.WinDLL("user32", use_last_error=True)
+                    _configure_basic_user32_signatures(user32)
                     user32.PostMessageW(hwnd, 0x0010, 0, 0)  # WM_CLOSE
                 except OSError as exc:
                     logger.debug("Error posting WM_CLOSE to Raw Input window: %s", exc)
@@ -192,7 +225,7 @@ class WindowsRawInputBackend:
             self._hwnd = None
             self._wndproc_ref = None
             self._on_event = None
-            if self._status == "ACTIVE":
+            if self._status in ("ACTIVE", "DEGRADED"):
                 self._status = "INACTIVE"
                 self._detail = "Windows Raw Input listener stopped"
 
@@ -289,6 +322,7 @@ class WindowsRawInputBackend:
                 ("data", _RAWINPUT_DATA),
             ]
 
+        _configure_basic_user32_signatures(user32, kernel32)
         user32.DefWindowProcW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
         user32.DefWindowProcW.restype = lresult_type
         user32.RegisterClassExW.argtypes = [ctypes.POINTER(WNDCLASSEXW)]
@@ -416,7 +450,7 @@ class WindowsRawInputBackend:
                                 )
                                 try:
                                     self._on_event(ev)
-                                except Exception:
+                                except (RuntimeError, ValueError, TypeError, OSError, LookupError):
                                     logger.exception("Error dispatching Raw Input keystroke timing event")
                 return 0
             if msg == wm_close:
@@ -484,8 +518,16 @@ class WindowsRawInputBackend:
             return
 
         self._hwnd = hwnd
-        self._status = "ACTIVE"
-        self._detail = "Windows Raw Input WM_INPUT keyboard sink active (timing-only, no keylogging)"
+        session_id = _current_windows_session_id()
+        if session_id == 0:
+            self._status = "DEGRADED"
+            self._detail = (
+                "Running in Windows Session 0 service context: Raw Input cannot observe desktop "
+                "session keystrokes; launch interactive desktop HID helper for full visibility"
+            )
+        else:
+            self._status = "ACTIVE"
+            self._detail = "Windows Raw Input WM_INPUT keyboard sink active (timing-only, no keylogging)"
         self._ready.set()
 
         msg = wintypes.MSG()
@@ -505,7 +547,7 @@ class WindowsRawInputBackend:
 
 
 class LinuxEvdevBackend:
-    """Linux evdev (/dev/input/event*) non-logging keyboard timing backend."""
+    """Linux evdev (/dev/input/event*) non-logging keyboard timing backend with hot-plug support."""
 
     name = "linux_evdev"
     per_device_attribution = True
@@ -515,13 +557,16 @@ class LinuxEvdevBackend:
         *,
         evdev_module: Any | None = None,
         select_module: Any | None = None,
+        hotplug_rescan_seconds: float = 0.5,
     ) -> None:
         self._evdev_module = evdev_module
         self._select_module = select_module
+        self._hotplug_rescan_seconds = max(0.05, float(hotplug_rescan_seconds))
         self._salt = secrets.token_bytes(16)
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
         self._devices: list[Any] = []
+        self._devices_lock = threading.Lock()
         self._on_event: Callable[[HidKeystrokeEvent], None] | None = None
         self._status = "INACTIVE"
         self._detail = "Linux evdev listener not started"
@@ -540,6 +585,64 @@ class LinuxEvdevBackend:
         import select
         return select
 
+    def _scan_new_keyboards(
+        self,
+        evdev_mod: Any,
+        known_paths: set[str],
+    ) -> tuple[list[Any], int]:
+        """Discover and open any newly attached accessible keyboard evdev nodes."""
+        ecodes = evdev_mod.ecodes
+        paths = list(evdev_mod.list_devices())
+        newly_opened: list[Any] = []
+        permission_denied = 0
+
+        for path in paths:
+            if path in known_paths:
+                continue
+            try:
+                dev = evdev_mod.InputDevice(path)
+                caps = dev.capabilities(verbose=False)
+                key_codes = set(caps.get(ecodes.EV_KEY, ()))
+                if ecodes.KEY_A in key_codes and ecodes.KEY_ENTER in key_codes:
+                    newly_opened.append(dev)
+                else:
+                    close_fn = getattr(dev, "close", None)
+                    if callable(close_fn):
+                        close_fn()
+            except PermissionError:
+                permission_denied += 1
+            except OSError as exc:
+                logger.debug("Skipping evdev input %s: %s", path, exc)
+        return newly_opened, permission_denied
+
+    def _emit_evdev_event(self, ev: Any, dev: Any, ecodes: Any) -> None:
+        if ev.type != ecodes.EV_KEY or ev.value not in (1, 2) or self._on_event is None:
+            return
+        info = getattr(dev, "info", None)
+        vid = f"{int(info.vendor):04X}" if info and getattr(info, "vendor", 0) else None
+        pid = f"{int(info.product):04X}" if info and getattr(info, "product", 0) else None
+        phys = getattr(dev, "phys", None)
+        uniq = getattr(dev, "uniq", None)
+        port = _extract_linux_evdev_bus_port(phys)
+        dev_id: str | None = None
+        if port and vid and pid:
+            dev_id = f"USB/{port}/VID_{vid}&PID_{pid}"
+            if uniq:
+                dev_id += f"/{uniq}"
+        self._on_event(
+            HidKeystrokeEvent(
+                timestamp=time.monotonic(),
+                key_token=self._hash_code(int(ev.code)),
+                device_path=getattr(dev, "path", None),
+                device_id=dev_id,
+                vendor_id=vid,
+                product_id=pid,
+                device_name=getattr(dev, "name", None),
+                attribution_method="linux_evdev",
+                is_auto_repeat=(ev.value == 2),
+            )
+        )
+
     def start(self, on_event: Callable[[HidKeystrokeEvent], None]) -> bool:
         if not sys.platform.startswith("linux") and self._evdev_module is None:
             self._status = "UNAVAILABLE"
@@ -554,49 +657,29 @@ class LinuxEvdevBackend:
             return False
 
         try:
-            paths = list(evdev_mod.list_devices())
+            keyboards, permission_denied = self._scan_new_keyboards(evdev_mod, set())
         except OSError as exc:
             self._status = "UNAVAILABLE"
             self._detail = f"Failed to enumerate /dev/input/event*: {exc}"
             return False
 
-        ecodes = evdev_mod.ecodes
-        keyboards: list[Any] = []
-        permission_denied = 0
-
-        for path in paths:
-            try:
-                dev = evdev_mod.InputDevice(path)
-                caps = dev.capabilities(verbose=False)
-                key_codes = set(caps.get(ecodes.EV_KEY, ()))
-                if ecodes.KEY_A in key_codes and ecodes.KEY_ENTER in key_codes:
-                    keyboards.append(dev)
-                else:
-                    close_fn = getattr(dev, "close", None)
-                    if callable(close_fn):
-                        close_fn()
-            except PermissionError:
-                permission_denied += 1
-            except OSError as exc:
-                logger.debug("Skipping evdev input %s: %s", path, exc)
-
-        if not keyboards:
-            if permission_denied > 0:
-                self._status = "UNAVAILABLE"
-                self._detail = (
-                    "Permission denied accessing /dev/input/event*; "
-                    "add user to 'input' group or grant CAP_DAC_READ_SEARCH"
-                )
-            else:
-                self._status = "UNAVAILABLE"
-                self._detail = "No accessible evdev keyboard devices detected"
+        if not keyboards and permission_denied > 0:
+            self._status = "UNAVAILABLE"
+            self._detail = (
+                "Permission denied accessing /dev/input/event*; "
+                "add user to 'input' group or grant CAP_DAC_READ_SEARCH"
+            )
             return False
 
-        self._devices = keyboards
+        with self._devices_lock:
+            self._devices = keyboards
         self._on_event = on_event
         self._stop_event.clear()
         self._status = "ACTIVE"
-        self._detail = f"Linux evdev active on {len(keyboards)} keyboard device(s) (timing-only)"
+        if keyboards:
+            self._detail = f"Linux evdev active on {len(keyboards)} keyboard device(s) (hot-plug timing-only)"
+        else:
+            self._detail = "Linux evdev active (watching for hot-plugged USB keyboards)"
         self._thread = threading.Thread(
             target=self._read_loop,
             args=(evdev_mod,),
@@ -609,14 +692,54 @@ class LinuxEvdevBackend:
     def _read_loop(self, evdev_mod: Any) -> None:
         select_mod = self._load_select()
         ecodes = evdev_mod.ecodes
-        fd_map = {dev.fd: dev for dev in self._devices}
+        with self._devices_lock:
+            fd_map: dict[int, Any] = {dev.fd: dev for dev in self._devices}
+        known_paths: set[str] = {
+            str(getattr(dev, "path", "")) for dev in fd_map.values() if getattr(dev, "path", None)
+        }
+        next_hotplug_scan = time.monotonic() + self._hotplug_rescan_seconds
 
-        while not self._stop_event.is_set() and fd_map:
+        while not self._stop_event.is_set():
+            now = time.monotonic()
+            if now >= next_hotplug_scan:
+                next_hotplug_scan = now + self._hotplug_rescan_seconds
+                try:
+                    new_devs, _ = self._scan_new_keyboards(evdev_mod, known_paths)
+                    if new_devs:
+                        with self._devices_lock:
+                            for dev in new_devs:
+                                self._devices.append(dev)
+                                fd_map[dev.fd] = dev
+                                if getattr(dev, "path", None):
+                                    known_paths.add(str(dev.path))
+                        self._detail = (
+                            f"Linux evdev active on {len(fd_map)} keyboard device(s) (hot-plug timing-only)"
+                        )
+                except OSError as exc:
+                    logger.debug("evdev hot-plug rescan skipped: %s", exc)
+
+            if not fd_map:
+                self._stop_event.wait(min(0.2, self._hotplug_rescan_seconds))
+                continue
+
             try:
-                readable, _, _ = select_mod.select(list(fd_map.keys()), [], [], 0.25)
+                readable, _, _ = select_mod.select(
+                    list(fd_map.keys()),
+                    [],
+                    [],
+                    min(0.25, self._hotplug_rescan_seconds),
+                )
             except (OSError, ValueError) as exc:
                 logger.debug("evdev select interrupted: %s", exc)
-                break
+                # Drop any closed descriptors before exiting loop
+                dead_fds = [fd for fd, dev in fd_map.items() if getattr(dev, "fd", -1) < 0]
+                for fd in dead_fds:
+                    removed = fd_map.pop(fd, None)
+                    if removed is not None and getattr(removed, "path", None):
+                        known_paths.discard(str(removed.path))
+                if not dead_fds:
+                    break
+                continue
 
             for fd in readable:
                 dev = fd_map.get(fd)
@@ -624,54 +747,35 @@ class LinuxEvdevBackend:
                     continue
                 try:
                     for ev in dev.read():
-                        if ev.type != ecodes.EV_KEY:
-                            continue
-                        # value: 1=press, 2=auto-repeat, 0=release
-                        if ev.value not in (1, 2):
-                            continue
-                        if self._on_event is None:
-                            continue
-                        info = getattr(dev, "info", None)
-                        vid = f"{int(info.vendor):04X}" if info and getattr(info, "vendor", 0) else None
-                        pid = f"{int(info.product):04X}" if info and getattr(info, "product", 0) else None
-                        phys = getattr(dev, "phys", None)
-                        uniq = getattr(dev, "uniq", None)
-                        port = _extract_linux_evdev_bus_port(phys)
-                        dev_id: str | None = None
-                        if port and vid and pid:
-                            dev_id = f"USB/{port}/VID_{vid}&PID_{pid}"
-                            if uniq:
-                                dev_id += f"/{uniq}"
-                        self._on_event(
-                            HidKeystrokeEvent(
-                                timestamp=time.monotonic(),
-                                key_token=self._hash_code(int(ev.code)),
-                                device_path=getattr(dev, "path", None),
-                                device_id=dev_id,
-                                vendor_id=vid,
-                                product_id=pid,
-                                device_name=getattr(dev, "name", None),
-                                attribution_method="linux_evdev",
-                                is_auto_repeat=(ev.value == 2),
-                            )
-                        )
+                        self._emit_evdev_event(ev, dev, ecodes)
                 except BlockingIOError:
                     continue
                 except OSError:
                     fd_map.pop(fd, None)
+                    if getattr(dev, "path", None):
+                        known_paths.discard(str(dev.path))
+                    with self._devices_lock:
+                        if dev in self._devices:
+                            self._devices.remove(dev)
+                    close_fn = getattr(dev, "close", None)
+                    if callable(close_fn):
+                        with suppress(OSError):
+                            close_fn()
 
     def stop(self) -> None:
         self._stop_event.set()
         if self._thread is not None and self._thread.is_alive():
             self._thread.join(timeout=2.0)
-        for dev in self._devices:
+        with self._devices_lock:
+            devices = list(self._devices)
+            self._devices = []
+        for dev in devices:
             close_fn = getattr(dev, "close", None)
             if callable(close_fn):
                 try:
                     close_fn()
                 except OSError as exc:
                     logger.debug("Error closing evdev device: %s", exc)
-        self._devices = []
         self._thread = None
         self._on_event = None
         if self._status == "ACTIVE":
@@ -852,7 +956,15 @@ class BadUsbDetector:
                 attribution_method or "hardware_device_path",
             )
 
-        # 4. Unattributed direct call fallback (e.g., synthetic tests calling on_keystroke)
+        # 4. Never attribute OS software/synthetic events (hDevice == 0) to a physical USB keyboard
+        if attribution_method == "software_or_unattributed":
+            return (
+                "SOFTWARE\\UNATTRIBUTED_INPUT",
+                device_name or "Virtual / Software Input Source",
+                "software_or_unattributed",
+            )
+
+        # 5. Unattributed direct call fallback (explicit legacy test helper calls without backend attribution)
         if registered:
             latest = registered[-1]
             return (
@@ -902,8 +1014,14 @@ class BadUsbDetector:
             attribution_method=attribution_method,
         )
 
-        # Keep direct default tracker compatibility when unattributed
-        if device_id is None and device_path is None and vendor_id is None and product_id is None:
+        # Keep isolated tracker bucket for software-injected / unattributed input
+        if (
+            device_id is None
+            and device_path is None
+            and vendor_id is None
+            and product_id is None
+            and attribution_method != "software_or_unattributed"
+        ):
             dev_tracker = self.tracker
         else:
             key = resolved_id.casefold()
@@ -935,7 +1053,13 @@ class BadUsbDetector:
         device_id: str,
         device_name: str,
     ) -> None:
-        logger.critical(
+        is_software_origin = (
+            alert.device_attribution_method == "software_or_unattributed"
+            or device_id == "SOFTWARE\\UNATTRIBUTED_INPUT"
+        )
+        severity = EventSeverity.WARNING if is_software_origin else EventSeverity.CRITICAL
+        log_fn = logger.warning if is_software_origin else logger.critical
+        log_fn(
             "ALERT: %s on %s (%s) [attribution=%s]",
             alert.summary,
             device_id,
@@ -946,10 +1070,14 @@ class BadUsbDetector:
         event = DeviceEvent(
             device_id=device_id,
             source="hid-detector",
-            severity=EventSeverity.CRITICAL,
+            severity=severity,
             event_type="hid.injection_detected",
             details={
-                "threat": "Keystroke Injection Attack (BadUSB / Rubber Ducky)",
+                "threat": (
+                    "High-Speed Synthetic / Unattributed Input Burst"
+                    if is_software_origin
+                    else "Keystroke Injection Attack (BadUSB / Rubber Ducky)"
+                ),
                 "summary": alert.summary,
                 "typing_speed_cps": alert.characters_per_second,
                 "average_iki_ms": alert.average_iki_ms,
@@ -962,12 +1090,15 @@ class BadUsbDetector:
                 "device_attribution_method": alert.device_attribution_method,
                 "evidence": dict(alert.evidence),
                 "device_name": device_name,
-                "suppress_toast": self.policy_engine is not None,
+                "software_origin": is_software_origin,
+                "suppress_toast": (self.policy_engine is not None and not is_software_origin),
             },
         )
+        if is_software_origin:
+            event.details["action_taken"] = "Logged Only (Software/Unattributed Input — Physical Ports Preserved)"
         self.event_sink.add(event)
 
-        if self.policy_engine is not None:
+        if self.policy_engine is not None and not is_software_origin:
             block_decision, block_event = self.policy_engine.block_threat(
                 device_id=device_id,
                 reason=alert.summary,

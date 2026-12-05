@@ -1,4 +1,5 @@
 import argparse
+import ctypes
 import gc
 import importlib.util
 import logging
@@ -9,6 +10,8 @@ import threading
 import time
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
+from ctypes import wintypes
+from dataclasses import dataclass
 from threading import Event, Lock, Thread
 from typing import Any, TypeVar
 
@@ -38,12 +41,459 @@ _T = TypeVar("_T")
 _USB_PNP_WQL = (
     "SELECT DeviceID, PNPDeviceID, Name, Manufacturer, PNPClass, Service, HardwareID, Status "
     "FROM Win32_PnPEntity "
-    "WHERE Present = TRUE AND (PNPDeviceID LIKE 'USB%' OR PNPDeviceID LIKE 'USBSTOR%' OR PNPDeviceID LIKE 'HID%')"
+    "WHERE Present = TRUE AND ("
+    "PNPDeviceID LIKE 'USB%' OR PNPDeviceID LIKE 'USBSTOR%' OR PNPDeviceID LIKE 'HID%' OR PNPDeviceID LIKE 'SCSI%DISK%'"
+    ")"
 )
 _DEVICE_CHANGE_WQL = "SELECT * FROM Win32_DeviceChangeEvent WHERE EventType = 2 OR EventType = 3"
 _VID_RE = re.compile(r"VID_([0-9A-F]{4})", re.IGNORECASE)
 _PID_RE = re.compile(r"PID_([0-9A-F]{4})", re.IGNORECASE)
 _ZERO_GUID = "{00000000-0000-0000-FFFF-FFFFFFFFFFFF}"
+
+
+@dataclass
+class _SetupApiEntity:
+    """Lightweight PnP entity duck-typed cleanly to WMI Win32_PnPEntity records."""
+
+    DeviceID: str
+    PNPDeviceID: str
+    Name: str | None = None
+    Manufacturer: str | None = None
+    PNPClass: str | None = None
+    Service: str | None = None
+    HardwareID: tuple[str, ...] = ()
+    Status: str = "OK"
+    ParentDeviceID: str | None = None
+    LocationInfo: str | None = None
+    ContainerId: str | None = None
+    RootUsbAncestorID: str | None = None
+
+
+def _read_setupapi_reg_prop(
+    setupapi: Any,
+    hdevinfo: Any,
+    devinfo: Any,
+    prop_code: int,
+) -> str | tuple[str, ...] | None:
+    reg_type = ctypes.c_uint32()
+    req_size = ctypes.c_uint32()
+    setupapi.SetupDiGetDeviceRegistryPropertyW(
+        hdevinfo,
+        ctypes.byref(devinfo),
+        prop_code,
+        ctypes.byref(reg_type),
+        None,
+        0,
+        ctypes.byref(req_size),
+    )
+    if req_size.value == 0:
+        return None
+    buf = (ctypes.c_ubyte * req_size.value)()
+    if not setupapi.SetupDiGetDeviceRegistryPropertyW(
+        hdevinfo,
+        ctypes.byref(devinfo),
+        prop_code,
+        ctypes.byref(reg_type),
+        buf,
+        req_size.value,
+        ctypes.byref(req_size),
+    ):
+        return None
+    raw = bytes(buf)
+    if reg_type.value == 7:  # REG_MULTI_SZ
+        return tuple(s for s in raw.decode("utf-16-le", errors="ignore").split("\x00") if s)
+    if reg_type.value in (1, 2):  # REG_SZ / REG_EXPAND_SZ
+        return raw.decode("utf-16-le", errors="ignore").rstrip("\x00")
+    return None
+
+
+def _setupapi_volume_paths_by_device(target_disk_ids: set[str]) -> dict[str, tuple[str, ...]]:
+    """Map USBSTOR / UASP SCSI disk PnP IDs to mounted drive letters and NTFS folder paths via Win32."""
+    if os.name != "nt" or not target_disk_ids:
+        return {}
+
+    setupapi = ctypes.WinDLL("setupapi", use_last_error=True)
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+
+    class _GUID(ctypes.Structure):
+        _fields_ = [
+            ("Data1", ctypes.c_uint32),
+            ("Data2", ctypes.c_uint16),
+            ("Data3", ctypes.c_uint16),
+            ("Data4", ctypes.c_ubyte * 8),
+        ]
+
+    class _SP_DEVINFO_DATA(ctypes.Structure):
+        _fields_ = [
+            ("cbSize", ctypes.c_uint32),
+            ("ClassGuid", _GUID),
+            ("DevInst", ctypes.c_uint32),
+            ("Reserved", ctypes.POINTER(ctypes.c_ulong)),
+        ]
+
+    class _SP_DEVICE_INTERFACE_DATA(ctypes.Structure):
+        _fields_ = [
+            ("cbSize", ctypes.c_uint32),
+            ("InterfaceClassGuid", _GUID),
+            ("Flags", ctypes.c_uint32),
+            ("Reserved", ctypes.POINTER(ctypes.c_ulong)),
+        ]
+
+    class _STORAGE_DEVICE_NUMBER(ctypes.Structure):
+        _fields_ = [
+            ("DeviceType", wintypes.DWORD),
+            ("DeviceNumber", wintypes.DWORD),
+            ("PartitionNumber", wintypes.DWORD),
+        ]
+
+    setupapi.SetupDiGetClassDevsW.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p, ctypes.c_void_p, ctypes.c_uint32]
+    setupapi.SetupDiGetClassDevsW.restype = ctypes.c_void_p
+    setupapi.SetupDiEnumDeviceInterfaces.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.POINTER(_GUID),
+        ctypes.c_uint32,
+        ctypes.POINTER(_SP_DEVICE_INTERFACE_DATA),
+    ]
+    setupapi.SetupDiEnumDeviceInterfaces.restype = ctypes.c_bool
+    setupapi.SetupDiGetDeviceInterfaceDetailW.argtypes = [
+        ctypes.c_void_p,
+        ctypes.POINTER(_SP_DEVICE_INTERFACE_DATA),
+        ctypes.c_void_p,
+        ctypes.c_uint32,
+        ctypes.POINTER(ctypes.c_uint32),
+        ctypes.POINTER(_SP_DEVINFO_DATA),
+    ]
+    setupapi.SetupDiGetDeviceInterfaceDetailW.restype = ctypes.c_bool
+    setupapi.SetupDiGetDeviceInstanceIdW.argtypes = [
+        ctypes.c_void_p,
+        ctypes.POINTER(_SP_DEVINFO_DATA),
+        ctypes.c_wchar_p,
+        ctypes.c_uint32,
+        ctypes.POINTER(ctypes.c_uint32),
+    ]
+    setupapi.SetupDiGetDeviceInstanceIdW.restype = ctypes.c_bool
+    setupapi.SetupDiDestroyDeviceInfoList.argtypes = [ctypes.c_void_p]
+    setupapi.SetupDiDestroyDeviceInfoList.restype = ctypes.c_bool
+
+    kernel32.CreateFileW.argtypes = [
+        wintypes.LPCWSTR,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        ctypes.c_void_p,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        wintypes.HANDLE,
+    ]
+    kernel32.CreateFileW.restype = wintypes.HANDLE
+    kernel32.DeviceIoControl.argtypes = [
+        wintypes.HANDLE,
+        wintypes.DWORD,
+        ctypes.c_void_p,
+        wintypes.DWORD,
+        ctypes.c_void_p,
+        wintypes.DWORD,
+        ctypes.POINTER(wintypes.DWORD),
+        ctypes.c_void_p,
+    ]
+    kernel32.DeviceIoControl.restype = wintypes.BOOL
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel32.CloseHandle.restype = wintypes.BOOL
+    kernel32.FindFirstVolumeW.argtypes = [wintypes.LPWSTR, wintypes.DWORD]
+    kernel32.FindFirstVolumeW.restype = wintypes.HANDLE
+    kernel32.FindNextVolumeW.argtypes = [wintypes.HANDLE, wintypes.LPWSTR, wintypes.DWORD]
+    kernel32.FindNextVolumeW.restype = wintypes.BOOL
+    kernel32.FindVolumeClose.argtypes = [wintypes.HANDLE]
+    kernel32.FindVolumeClose.restype = wintypes.BOOL
+    kernel32.GetVolumePathNamesForVolumeNameW.argtypes = [
+        wintypes.LPCWSTR,
+        wintypes.LPWSTR,
+        wintypes.DWORD,
+        ctypes.POINTER(wintypes.DWORD),
+    ]
+    kernel32.GetVolumePathNamesForVolumeNameW.restype = wintypes.BOOL
+
+    invalid_handle = ctypes.c_void_p(-1).value
+    ioctl_get_dev_num = 0x002D1080
+    guid_disk = _GUID(0x53F56307, 0xB6BF, 0x11D0, (ctypes.c_ubyte * 8)(0x94, 0xF2, 0x00, 0xA0, 0xC9, 0x1E, 0x9E, 0xFB))
+
+    disk_key_to_pnp_cf: dict[tuple[int, int], str] = {}
+    hdev = setupapi.SetupDiGetClassDevsW(ctypes.byref(guid_disk), None, None, 0x12)  # DIGCF_PRESENT | DIGCF_DEVICEINTERFACE
+    if hdev and hdev != invalid_handle:
+        try:
+            iface_data = _SP_DEVICE_INTERFACE_DATA()
+            iface_data.cbSize = ctypes.sizeof(_SP_DEVICE_INTERFACE_DATA)
+            idx = 0
+            while setupapi.SetupDiEnumDeviceInterfaces(hdev, None, ctypes.byref(guid_disk), idx, ctypes.byref(iface_data)):
+                idx += 1
+                req = ctypes.c_uint32()
+                setupapi.SetupDiGetDeviceInterfaceDetailW(hdev, ctypes.byref(iface_data), None, 0, ctypes.byref(req), None)
+                if req.value <= 4:
+                    continue
+                detail_buf = (ctypes.c_ubyte * req.value)()
+                cb_detail = 8 if ctypes.sizeof(ctypes.c_void_p) == 8 else 6
+                ctypes.cast(detail_buf, ctypes.POINTER(ctypes.c_uint32))[0] = cb_detail
+                devinfo = _SP_DEVINFO_DATA()
+                devinfo.cbSize = ctypes.sizeof(_SP_DEVINFO_DATA)
+                if not setupapi.SetupDiGetDeviceInterfaceDetailW(
+                    hdev,
+                    ctypes.byref(iface_data),
+                    detail_buf,
+                    req.value,
+                    ctypes.byref(req),
+                    ctypes.byref(devinfo),
+                ):
+                    continue
+                id_buf = ctypes.create_unicode_buffer(512)
+                id_req = ctypes.c_uint32()
+                if not setupapi.SetupDiGetDeviceInstanceIdW(hdev, ctypes.byref(devinfo), id_buf, 512, ctypes.byref(id_req)):
+                    continue
+                pnp_cf = id_buf.value.casefold()
+                if pnp_cf not in target_disk_ids:
+                    continue
+                dev_path = bytes(detail_buf)[4:].decode("utf-16-le", errors="ignore").split("\x00", 1)[0]
+                fh = kernel32.CreateFileW(dev_path, 0, 3, None, 3, 0, None)
+                if fh not in (None, 0, -1, invalid_handle):
+                    try:
+                        sdn = _STORAGE_DEVICE_NUMBER()
+                        br = wintypes.DWORD()
+                        if kernel32.DeviceIoControl(
+                            fh,
+                            ioctl_get_dev_num,
+                            None,
+                            0,
+                            ctypes.byref(sdn),
+                            ctypes.sizeof(sdn),
+                            ctypes.byref(br),
+                            None,
+                        ):
+                            disk_key_to_pnp_cf[(int(sdn.DeviceType), int(sdn.DeviceNumber))] = pnp_cf
+                    finally:
+                        kernel32.CloseHandle(fh)
+        finally:
+            setupapi.SetupDiDestroyDeviceInfoList(hdev)
+
+    if not disk_key_to_pnp_cf:
+        return {}
+
+    paths_by_device: dict[str, set[str]] = {}
+    vol_buf = ctypes.create_unicode_buffer(1024)
+    hfind = kernel32.FindFirstVolumeW(vol_buf, 1024)
+    if hfind not in (None, 0, -1, invalid_handle):
+        try:
+            while True:
+                vol_guid = vol_buf.value
+                # Open volume root without trailing backslash for IOCTL_STORAGE_GET_DEVICE_NUMBER
+                vol_target = vol_guid.rstrip("\\")
+                fh = kernel32.CreateFileW(vol_target, 0, 3, None, 3, 0, None)
+                if fh not in (None, 0, -1, invalid_handle):
+                    try:
+                        sdn = _STORAGE_DEVICE_NUMBER()
+                        br = wintypes.DWORD()
+                        if kernel32.DeviceIoControl(
+                            fh,
+                            ioctl_get_dev_num,
+                            None,
+                            0,
+                            ctypes.byref(sdn),
+                            ctypes.sizeof(sdn),
+                            ctypes.byref(br),
+                            None,
+                        ):
+                            matched_pnp = disk_key_to_pnp_cf.get((int(sdn.DeviceType), int(sdn.DeviceNumber)))
+                            if matched_pnp:
+                                needed = wintypes.DWORD(0)
+                                kernel32.GetVolumePathNamesForVolumeNameW(vol_guid, None, 0, ctypes.byref(needed))
+                                if needed.value > 1:
+                                    pbuf = ctypes.create_unicode_buffer(needed.value)
+                                    if kernel32.GetVolumePathNamesForVolumeNameW(
+                                        vol_guid,
+                                        pbuf,
+                                        needed.value,
+                                        ctypes.byref(needed),
+                                    ):
+                                        raw_mounts = ctypes.wstring_at(pbuf, needed.value)
+                                        for mp in raw_mounts.split("\x00"):
+                                            mp_clean = mp.strip()
+                                            if mp_clean:
+                                                paths_by_device.setdefault(matched_pnp, set()).add(mp_clean)
+                    finally:
+                        kernel32.CloseHandle(fh)
+
+                if not kernel32.FindNextVolumeW(hfind, vol_buf, 1024):
+                    break
+        finally:
+            kernel32.FindVolumeClose(hfind)
+
+    return {dev_id: tuple(sorted(mounts)) for dev_id, mounts in paths_by_device.items()}
+
+
+def _collect_devices_setupapi() -> dict[str, UsbDevice]:
+    """Enumerate Windows USB, USBSTOR, USB-HID, and UASP SCSI devices via native SetupAPI."""
+    setupapi = ctypes.WinDLL("setupapi", use_last_error=True)
+    cfgmgr32 = ctypes.WinDLL("cfgmgr32", use_last_error=True)
+
+    class _GUID(ctypes.Structure):
+        _fields_ = [
+            ("Data1", ctypes.c_uint32),
+            ("Data2", ctypes.c_uint16),
+            ("Data3", ctypes.c_uint16),
+            ("Data4", ctypes.c_ubyte * 8),
+        ]
+
+    class _SP_DEVINFO_DATA(ctypes.Structure):
+        _fields_ = [
+            ("cbSize", ctypes.c_uint32),
+            ("ClassGuid", _GUID),
+            ("DevInst", ctypes.c_uint32),
+            ("Reserved", ctypes.POINTER(ctypes.c_ulong)),
+        ]
+
+    setupapi.SetupDiGetClassDevsW.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p, ctypes.c_void_p, ctypes.c_uint32]
+    setupapi.SetupDiGetClassDevsW.restype = ctypes.c_void_p
+    setupapi.SetupDiEnumDeviceInfo.argtypes = [ctypes.c_void_p, ctypes.c_uint32, ctypes.POINTER(_SP_DEVINFO_DATA)]
+    setupapi.SetupDiEnumDeviceInfo.restype = ctypes.c_bool
+    setupapi.SetupDiGetDeviceInstanceIdW.argtypes = [
+        ctypes.c_void_p,
+        ctypes.POINTER(_SP_DEVINFO_DATA),
+        ctypes.c_wchar_p,
+        ctypes.c_uint32,
+        ctypes.POINTER(ctypes.c_uint32),
+    ]
+    setupapi.SetupDiGetDeviceInstanceIdW.restype = ctypes.c_bool
+    setupapi.SetupDiGetDeviceRegistryPropertyW.argtypes = [
+        ctypes.c_void_p,
+        ctypes.POINTER(_SP_DEVINFO_DATA),
+        ctypes.c_uint32,
+        ctypes.POINTER(ctypes.c_uint32),
+        ctypes.c_void_p,
+        ctypes.c_uint32,
+        ctypes.POINTER(ctypes.c_uint32),
+    ]
+    setupapi.SetupDiGetDeviceRegistryPropertyW.restype = ctypes.c_bool
+    setupapi.SetupDiDestroyDeviceInfoList.argtypes = [ctypes.c_void_p]
+    setupapi.SetupDiDestroyDeviceInfoList.restype = ctypes.c_bool
+
+    cfgmgr32.CM_Get_Parent.argtypes = [ctypes.POINTER(ctypes.c_uint32), ctypes.c_uint32, ctypes.c_uint32]
+    cfgmgr32.CM_Get_Parent.restype = ctypes.c_uint32
+    cfgmgr32.CM_Get_Device_IDW.argtypes = [ctypes.c_uint32, ctypes.c_wchar_p, ctypes.c_uint32, ctypes.c_uint32]
+    cfgmgr32.CM_Get_Device_IDW.restype = ctypes.c_uint32
+    cfgmgr32.CM_Get_DevNode_Status.argtypes = [
+        ctypes.POINTER(ctypes.c_uint32),
+        ctypes.POINTER(ctypes.c_uint32),
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+    ]
+    cfgmgr32.CM_Get_DevNode_Status.restype = ctypes.c_uint32
+
+    invalid_handle = ctypes.c_void_p(-1).value
+    dn_has_problem = 0x00000400
+    cm_prob_disabled = 22
+
+    def _get_parent_id(devinst: int) -> tuple[str | None, int | None]:
+        parent_inst = ctypes.c_uint32()
+        if cfgmgr32.CM_Get_Parent(ctypes.byref(parent_inst), devinst, 0) != 0:
+            return None, None
+        pbuf = ctypes.create_unicode_buffer(512)
+        if cfgmgr32.CM_Get_Device_IDW(parent_inst.value, pbuf, 512, 0) != 0:
+            return None, None
+        return pbuf.value, int(parent_inst.value)
+
+    def _find_usb_ancestor(devinst: int) -> tuple[str | None, str | None]:
+        direct_parent, cur_inst = _get_parent_id(devinst)
+        ancestor = direct_parent
+        hops = 0
+        while cur_inst and ancestor and hops < 8:
+            up = ancestor.upper()
+            if up.startswith("USB\\") and "ROOT_HUB" not in up and "&MI_" not in up:
+                return direct_parent, ancestor
+            next_parent, next_inst = _get_parent_id(cur_inst)
+            if not next_parent or not next_inst:
+                break
+            if next_parent.upper().startswith("USB\\") and "ROOT_HUB" not in next_parent.upper() and "&MI_" not in next_parent.upper():
+                return direct_parent, next_parent
+            ancestor = next_parent
+            cur_inst = next_inst
+            hops += 1
+        return direct_parent, None
+
+    entities: list[_SetupApiEntity] = []
+    seen_cf: set[str] = set()
+    disk_targets: set[str] = set()
+    id_buf = ctypes.create_unicode_buffer(512)
+
+    for enumerator in ("USB", "USBSTOR", "SCSI", "HID"):
+        hdev = setupapi.SetupDiGetClassDevsW(None, enumerator, None, 0x06)  # DIGCF_PRESENT | DIGCF_ALLCLASSES
+        if not hdev or hdev == invalid_handle:
+            continue
+        try:
+            devinfo = _SP_DEVINFO_DATA()
+            devinfo.cbSize = ctypes.sizeof(_SP_DEVINFO_DATA)
+            idx = 0
+            while setupapi.SetupDiEnumDeviceInfo(hdev, idx, ctypes.byref(devinfo)):
+                idx += 1
+                req = ctypes.c_uint32()
+                if not setupapi.SetupDiGetDeviceInstanceIdW(hdev, ctypes.byref(devinfo), id_buf, 512, ctypes.byref(req)):
+                    continue
+                inst_id = id_buf.value
+                if not inst_id:
+                    continue
+                inst_cf = inst_id.casefold()
+                if inst_cf in seen_cf:
+                    continue
+                upper_id = inst_id.upper()
+                if "ROOT_HUB" in upper_id:
+                    continue
+
+                direct_parent, usb_ancestor = _find_usb_ancestor(devinfo.DevInst)
+                if enumerator == "SCSI":
+                    if not upper_id.startswith("SCSI\\DISK") or usb_ancestor is None:
+                        continue
+                elif enumerator == "HID" and "VID_" not in upper_id and usb_ancestor is None:
+                    continue
+
+                seen_cf.add(inst_cf)
+                if upper_id.startswith(("USBSTOR\\", "SCSI\\DISK")):
+                    disk_targets.add(inst_cf)
+
+                st_flags = ctypes.c_uint32()
+                prob_code = ctypes.c_uint32()
+                status_text = "OK"
+                if cfgmgr32.CM_Get_DevNode_Status(ctypes.byref(st_flags), ctypes.byref(prob_code), devinfo.DevInst, 0) == 0:
+                    if prob_code.value == cm_prob_disabled:
+                        status_text = "Disabled"
+                    elif st_flags.value & dn_has_problem:
+                        status_text = f"Error (Code {prob_code.value})"
+
+                friendly = _read_setupapi_reg_prop(setupapi, hdev, devinfo, 0x0C)  # SPDRP_FRIENDLYNAME
+                desc = _read_setupapi_reg_prop(setupapi, hdev, devinfo, 0x00)      # SPDRP_DEVICEDESC
+                mfg = _read_setupapi_reg_prop(setupapi, hdev, devinfo, 0x0B)       # SPDRP_MFG
+                cls_name = _read_setupapi_reg_prop(setupapi, hdev, devinfo, 0x07)  # SPDRP_CLASS
+                svc = _read_setupapi_reg_prop(setupapi, hdev, devinfo, 0x04)       # SPDRP_SERVICE
+                hw = _read_setupapi_reg_prop(setupapi, hdev, devinfo, 0x01)        # SPDRP_HARDWAREID
+                loc = _read_setupapi_reg_prop(setupapi, hdev, devinfo, 0x0D)       # SPDRP_LOCATION_INFORMATION
+
+                hw_tuple = hw if isinstance(hw, tuple) else ((hw,) if isinstance(hw, str) else ())
+                entities.append(
+                    _SetupApiEntity(
+                        DeviceID=inst_id,
+                        PNPDeviceID=inst_id,
+                        Name=str(friendly or desc) if (friendly or desc) else None,
+                        Manufacturer=str(mfg) if isinstance(mfg, str) else None,
+                        PNPClass=str(cls_name) if isinstance(cls_name, str) else None,
+                        Service=str(svc) if isinstance(svc, str) else None,
+                        HardwareID=hw_tuple,
+                        Status=status_text,
+                        ParentDeviceID=direct_parent,
+                        LocationInfo=str(loc) if isinstance(loc, str) else None,
+                        RootUsbAncestorID=usb_ancestor,
+                    )
+                )
+        finally:
+            setupapi.SetupDiDestroyDeviceInfoList(hdev)
+
+    volume_paths = _setupapi_volume_paths_by_device(disk_targets) if disk_targets else {}
+    return _consolidate_usb_entities(entities, volume_paths, inventory_source="windows_setupapi")
 
 
 def extract_parent_key(device_id: str) -> tuple[str, str, str]:
@@ -84,10 +534,30 @@ def _execute_in_com_sta(fn: Callable[[], _T]) -> _T:
 def _collect_devices_from_connection(connection: Any) -> dict[str, UsbDevice]:
     """Query Win32_PnPEntity and Win32_DiskDrive from an active WMI connection into UsbDevice objects."""
     entities = list(connection.query(_USB_PNP_WQL))
+    usb_query_ids: set[str] = set()
+    for entity in entities:
+        dev_id = _string_value(entity, "PNPDeviceID") or _string_value(entity, "DeviceID")
+        if (
+            dev_id
+            and dev_id.upper().startswith(("USB\\", "USBSTOR\\", "SCSI\\DISK"))
+            and "ROOT_HUB" not in dev_id.upper()
+        ):
+            usb_query_ids.add(dev_id.casefold())
 
-    # Pre-read PnP properties (DEVPKEY_Device_Parent, LocationInfo, ContainerId) into plain dicts
+    volume_paths_by_device = _usb_volume_paths_by_device(connection, usb_query_ids)
+    return _consolidate_usb_entities(entities, volume_paths_by_device, inventory_source="windows_wmi")
+
+
+def _consolidate_usb_entities(
+    entities: Any,
+    volume_paths_by_device: dict[str, tuple[str, ...]],
+    *,
+    inventory_source: str = "windows_wmi",
+) -> dict[str, UsbDevice]:
+    """Consolidate composite USB, HID, USBSTOR, and UASP SCSI PnP entities into canonical UsbDevices."""
     props_by_id: dict[str, dict[str, str | None]] = {}
     usb_entities: list[tuple[Any, str]] = []
+    scsi_entities: list[tuple[Any, str]] = []
     hid_entities: list[tuple[Any, str]] = []
 
     for entity in entities:
@@ -101,15 +571,10 @@ def _collect_devices_from_connection(connection: Any) -> dict[str, UsbDevice]:
             if "ROOT_HUB" in upper_id:
                 continue
             usb_entities.append((entity, device_id))
+        elif upper_id.startswith("SCSI\\DISK"):
+            scsi_entities.append((entity, device_id))
         elif upper_id.startswith("HID\\"):
             hid_entities.append((entity, device_id))
-
-    del entities
-
-    volume_paths_by_device = _usb_volume_paths_by_device(
-        connection,
-        {device_id.casefold() for _, device_id in usb_entities},
-    )
 
     parents: dict[tuple[str, str, str], tuple[Any, str]] = {}
     parents_by_device_id: dict[str, tuple[str, str, str]] = {}
@@ -282,7 +747,7 @@ def _collect_devices_from_connection(connection: Any) -> dict[str, UsbDevice]:
         )
 
         provenance = dict(fp.provenance)
-        provenance["inventory_source"] = "windows_wmi"
+        provenance["inventory_source"] = inventory_source
         if p_props.get("location_info"):
             provenance["port_location"] = str(p_props["location_info"])
 
@@ -336,7 +801,7 @@ def _collect_devices_from_connection(connection: Any) -> dict[str, UsbDevice]:
             manufacturer=raw_mfg,
         )
         provenance = dict(fp.provenance)
-        provenance["inventory_source"] = "windows_wmi"
+        provenance["inventory_source"] = inventory_source
         devices[device_id] = UsbDevice(
             device_id=device_id,
             name=friendly,
@@ -355,20 +820,62 @@ def _collect_devices_from_connection(connection: Any) -> dict[str, UsbDevice]:
             provenance=provenance,
         )
 
-    # 3. Standalone devices (e.g. USBSTOR disk drives)
+    # Promote validated USB-parented UASP SCSI disks (SCSI\DISK...) alongside USBSTOR storage nodes
+    scsi_usb_parent: dict[str, str] = {}
+    for entity, scsi_id in scsi_entities:
+        explicit_ancestor = getattr(entity, "RootUsbAncestorID", None)
+        s_props = props_by_id.get(scsi_id.casefold(), {})
+        resolved_usb_parent: str | None = explicit_ancestor
+        cur_parent = s_props.get("parent_device_id")
+        hops = 0
+        while resolved_usb_parent is None and cur_parent and hops < 8:
+            cur_cf = cur_parent.casefold()
+            if cur_cf in parents_by_device_id:
+                resolved_usb_parent = parents[parents_by_device_id[cur_cf]][1]
+                break
+            if cur_cf in child_id_to_parent_id:
+                resolved_usb_parent = child_id_to_parent_id[cur_cf]
+                break
+            up_parent = cur_parent.upper()
+            if up_parent.startswith("USB\\") and "ROOT_HUB" not in up_parent and "&MI_" not in up_parent:
+                resolved_usb_parent = cur_parent
+                break
+            cur_parent = props_by_id.get(cur_cf, {}).get("parent_device_id")
+            hops += 1
+        if resolved_usb_parent is not None:
+            scsi_usb_parent[scsi_id.casefold()] = resolved_usb_parent
+            standalone.append((entity, scsi_id))
+
+    # 3. Standalone devices (e.g. USBSTOR and UASP SCSI USB disk drives)
     for entity, device_id in standalone:
         s_props = props_by_id.get(device_id.casefold(), {})
         vol = volume_paths_by_device.get(device_id.casefold(), ())
         hw_ids = set(_string_sequence(entity, "HardwareID"))
-        parent_id = s_props.get("parent_device_id")
+        parent_id = scsi_usb_parent.get(device_id.casefold()) or s_props.get("parent_device_id")
+        canonical_usb_id: str | None = None
 
         if parent_id and parent_id.casefold() in parent_hw_by_device_id:
             hw_ids.update(parent_hw_by_device_id[parent_id.casefold()])
             hw_ids.add(parent_id)
+            canonical_usb_id = parent_id
         else:
             serial_hint = extract_serial_number(device_id)
             if serial_hint and serial_hint.casefold() in parent_hw_by_serial:
                 hw_ids.update(parent_hw_by_serial[serial_hint.casefold()])
+                for candidate in parent_hw_by_serial[serial_hint.casefold()]:
+                    if candidate.upper().startswith("USB\\") and "&MI_" not in candidate.upper():
+                        canonical_usb_id = candidate
+                        break
+            elif parent_id and parent_id.upper().startswith("USB\\") and "ROOT_HUB" not in parent_id.upper():
+                hw_ids.add(parent_id)
+                canonical_usb_id = parent_id
+
+        parent_serial_hint = extract_serial_number(canonical_usb_id) if canonical_usb_id else None
+        explicit_serial = (
+            parent_serial_hint
+            if (device_id.upper().startswith("SCSI\\DISK") and parent_serial_hint)
+            else None
+        )
 
         sorted_hw = tuple(sorted(hw_ids))
         raw_name = _string_value(entity, "Name")
@@ -396,9 +903,12 @@ def _collect_devices_from_connection(connection: Any) -> dict[str, UsbDevice]:
             service=raw_service,
             name=friendly,
             manufacturer=raw_mfg,
+            explicit_serial=explicit_serial,
         )
         provenance = dict(fp.provenance)
-        provenance["inventory_source"] = "windows_wmi"
+        provenance["inventory_source"] = inventory_source
+        if canonical_usb_id:
+            provenance["canonical_usb_id"] = canonical_usb_id
         if s_props.get("location_info"):
             provenance["port_location"] = str(s_props["location_info"])
 
@@ -439,17 +949,22 @@ def _wait_sleep_or_stop(timeout_seconds: float, stop_event: Event | None) -> boo
 class WindowsDeviceInventoryService:
     """Thread-safe COM STA inventory service ensuring CoInitialize/CoUninitialize cleanup."""
 
-    def __init__(self, persistent: bool = False) -> None:
+    def __init__(self, persistent: bool = False, use_setupapi: bool = True) -> None:
         if os.name != "nt":
             raise OSError("WindowsDeviceInventoryService can only run on Windows")
-        if importlib.util.find_spec("wmi") is None:
+        self._use_setupapi = use_setupapi
+        if importlib.util.find_spec("wmi") is None and not use_setupapi:
             raise RuntimeError(
                 "The WMI dependency is missing; install the project dependencies "
                 'with `python -m pip install -e ".[dev]"`'
             )
-        import wmi  # Initialize module-level COM wrappers outside transient STA worker threads
+        wmi_mod: Any = None
+        if importlib.util.find_spec("wmi") is not None:
+            import wmi as imported_wmi  # Initialize module-level COM wrappers outside transient STA worker threads
 
-        self._wmi_module = wmi
+            wmi_mod = imported_wmi
+
+        self._wmi_module: Any = wmi_mod
         self._persistent = persistent
         self._closed = False
         self._executor: ThreadPoolExecutor | None = (
@@ -471,7 +986,18 @@ class WindowsDeviceInventoryService:
             return pool.submit(_execute_in_com_sta, fn).result()
 
     def list_devices(self) -> dict[str, UsbDevice]:
+        if self._use_setupapi:
+            try:
+                return _collect_devices_setupapi()
+            except OSError as exc:
+                logger.debug("SetupAPI enumeration failed (%s); falling back to WMI", exc)
+
         wmi_mod = self._wmi_module
+        if wmi_mod is None:
+            raise RuntimeError(
+                "The WMI dependency is missing; install the project dependencies "
+                'with `python -m pip install -e ".[dev]"`'
+            )
 
         def _query() -> dict[str, UsbDevice]:
             conn = wmi_mod.WMI()
@@ -482,6 +1008,8 @@ class WindowsDeviceInventoryService:
     def wait_for_device_change(self, timeout_ms: int = 1000) -> bool:
         """Wait for a WMI Win32_DeviceChangeEvent (arrival/removal). Returns True if triggered."""
         wmi_mod = self._wmi_module
+        if wmi_mod is None:
+            raise RuntimeError("The WMI dependency is unavailable for device change watching")
 
         def _watch() -> bool:
             conn = wmi_mod.WMI()
@@ -495,14 +1023,17 @@ class WindowsDeviceInventoryService:
         return self._run_in_sta(_watch)
 
     def _run_wmi_event_loop(self) -> None:
-        conn = self._wmi_module.WMI()
+        wmi_mod = self._wmi_module
+        if wmi_mod is None:
+            raise RuntimeError("The WMI dependency is unavailable for background event watching")
+        conn = wmi_mod.WMI()
         watcher = conn.watch_for(raw_wql=_DEVICE_CHANGE_WQL)
         try:
             while not self._watcher_stop.is_set():
                 try:
                     watcher(timeout_ms=250)
                     self._change_event.set()
-                except self._wmi_module.x_wmi_timed_out:
+                except wmi_mod.x_wmi_timed_out:
                     continue
         finally:
             del watcher
@@ -729,9 +1260,14 @@ def _usb_volume_paths_by_device(
         volume_paths = paths_by_device.setdefault(device_id.casefold(), set())
         for partition in disk.associators("Win32_DiskDriveToDiskPartition"):
             for logical_disk in partition.associators("Win32_LogicalDiskToPartition"):
-                drive_id = _string_value(logical_disk, "DeviceID")
-                if drive_id and len(drive_id) == 2 and drive_id[1] == ":":
-                    volume_paths.add(f"{drive_id}\\")
+                drive_id = _string_value(logical_disk, "DeviceID") or _string_value(logical_disk, "Name")
+                if not drive_id:
+                    continue
+                cleaned = drive_id.strip()
+                if len(cleaned) == 2 and cleaned[1] == ":":
+                    volume_paths.add(f"{cleaned}\\")
+                elif "\\" in cleaned or "/" in cleaned:
+                    volume_paths.add(cleaned if cleaned.endswith(("\\", "/")) else f"{cleaned}\\")
 
     return {
         device_id: tuple(sorted(paths))
@@ -803,7 +1339,11 @@ def main() -> None:
         ensure_api_token(settings.auth_token_path)
         policy_store = WhitelistStore(settings.database_path)
         effective_mode = policy_store.get_policy_mode() or settings.policy_mode
-        policy_engine = PolicyEngine(store=policy_store, mode=effective_mode)
+        policy_engine = PolicyEngine(
+            store=policy_store,
+            mode=effective_mode,
+            protect_initial_console_hid=settings.console_hid_self_protect,
+        )
         logger.info(
             "Starting USB Analyzer Windows device monitor; API base URL: %s, Policy mode: %s",
             settings.api_base_url,

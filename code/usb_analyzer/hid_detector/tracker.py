@@ -59,6 +59,18 @@ class KeystrokeDynamicsTracker:
         self._history: deque[KeystrokeMetric] = deque(maxlen=window_size)
         self._last_alert_time: float = 0.0
 
+    def _matches_short_robotic_burst(self) -> bool:
+        """Detect compressed ultra-robotic short payloads (8-14 distinct keys at <=12ms IKI)."""
+        if len(self._history) < 8:
+            return False
+        tail = list(self._history)[-8:]
+        tail_span = max(0.001, tail[-1].timestamp - tail[0].timestamp)
+        tail_ikis = [(tail[i].timestamp - tail[i - 1].timestamp) * 1000.0 for i in range(1, len(tail))]
+        tail_avg = sum(tail_ikis) / len(tail_ikis)
+        tail_std = math.sqrt(sum((x - tail_avg) ** 2 for x in tail_ikis) / len(tail_ikis))
+        tail_transitions = sum(1 for i in range(1, len(tail)) if tail[i].key_token != tail[i - 1].key_token)
+        return tail_avg <= 12.0 and tail_std <= 3.0 and tail_transitions >= 6 and (len(tail) / tail_span) >= 75.0
+
     def _hash_key_token(self, key: str) -> str:
         digest = hashlib.blake2b(
             self._salt + key.encode("utf-8", errors="replace"),
@@ -82,36 +94,35 @@ class KeystrokeDynamicsTracker:
         token = self._hash_key_token(key)
         self._history.append(KeystrokeMetric(timestamp=ts, key_token=token))
 
-        if len(self._history) < self.window_size:
+        if len(self._history) < self.window_size and not self._matches_short_robotic_burst():
             return None
 
-        span = self._history[-1].timestamp - self._history[0].timestamp
-        if span <= 0:
-            span = 0.001
-
-        cps = len(self._history) / span
+        metrics = list(self._history)
+        span = max(0.001, metrics[-1].timestamp - metrics[0].timestamp)
+        cps = len(metrics) / span
         ikis_ms = [
-            (self._history[i].timestamp - self._history[i - 1].timestamp) * 1000.0
-            for i in range(1, len(self._history))
+            (metrics[i].timestamp - metrics[i - 1].timestamp) * 1000.0
+            for i in range(1, len(metrics))
         ]
         avg_iki = sum(ikis_ms) / len(ikis_ms)
         variance = sum((x - avg_iki) ** 2 for x in ikis_ms) / len(ikis_ms)
         std_dev = math.sqrt(variance)
         is_robotic = std_dev <= self.robotic_std_dev_ms
 
-        distinct_keys = len({item.key_token for item in self._history})
+        distinct_keys = len({item.key_token for item in metrics})
         distinct_transitions = sum(
             1
-            for idx in range(1, len(self._history))
-            if self._history[idx].key_token != self._history[idx - 1].key_token
+            for idx in range(1, len(metrics))
+            if metrics[idx].key_token != metrics[idx - 1].key_token
         )
 
         # Eliminate false positives from holding down a single key (OS typematic auto-repeat)
         if distinct_transitions < self.min_distinct_transitions or distinct_keys < self.min_distinct_keys:
             return None
 
-        speed_exceeded = cps >= self.burst_threshold_cps or (
-            avg_iki <= self.max_avg_iki_ms and len(self._history) >= 10
+        short_burst = len(metrics) < self.window_size and self._matches_short_robotic_burst()
+        speed_exceeded = short_burst or cps >= self.burst_threshold_cps or (
+            avg_iki <= self.max_avg_iki_ms and len(metrics) >= 10
         )
         if not speed_exceeded:
             return None

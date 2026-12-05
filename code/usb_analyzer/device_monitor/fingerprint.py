@@ -112,6 +112,8 @@ def analyze_serial_number(
             if len(amp_parts) == 2 and amp_parts[1].isdigit():
                 return amp_parts[0], False, "usbstor_lun_serial"
             if len(amp_parts) >= 3:
+                if explicit_serial and explicit_serial.strip() and not is_synthesized_serial(explicit_serial):
+                    return explicit_serial.strip(), False, "explicit_parent_serial"
                 return raw_serial, True, "windows_location_synthesized"
             return raw_serial, False, "pnp_instance_serial"
         return raw_serial, False, "pnp_instance_serial"
@@ -347,52 +349,90 @@ def extract_fingerprint(
     )
 
 
+def _is_placeholder_serial(serial: str | None) -> bool:
+    """Return True for empty, whitespace-only, or trivial zero/placeholder serial strings."""
+    if not serial:
+        return True
+    cleaned = serial.strip()
+    if not cleaned:
+        return True
+    stripped_zeros = cleaned.replace("0", "").replace("-", "").replace("_", "").replace("&", "")
+    if not stripped_zeros:
+        return True
+    return cleaned.upper() in {"NONE", "NULL", "N/A", "NA", "UNKNOWN", "DEFAULT", "FFFFFFFF", "12345678"}
+
+
 def detect_spoofed_identity(
     fingerprint: DeviceFingerprint,
     trusted_entries: Iterable[WhitelistEntry],
 ) -> tuple[bool, str | None, dict[str, Any]]:
-    """Detect if a connected device has a trusted VID/PID but a mismatched factory serial number.
+    """Detect VID/PID identity spoofing without flagging whitelisted twin hardware.
 
-    Port-synthesized Windows PnP instance IDs (e.g. '6&1234567&0') are NOT hardware
-    serial numbers and therefore must never be flagged as identity spoofing.
+    Evaluation rules:
+    1. Devices with Windows port-synthesized instance IDs (e.g. ``6&1234567&0``)
+       cannot reliably provide a factory USB serial and are never falsely accused.
+    2. Multiple whitelisted twin units sharing the same VID:PID (distinct factory
+       serials) are all trusted when the presented serial matches ANY entry.
+    3. A VID:PID whitelist entry without an explicit serial authorizes the model
+       as a class and suppresses serial-mismatch spoofing false positives.
+    4. If registered entries for this VID:PID require explicit hardware serials,
+       presenting an unrecognized, blank, or placeholder serial triggers a
+       spoofed-identity detection.
     """
     if not fingerprint.vendor_id or not fingerprint.product_id:
         return False, None, {}
 
-    if (
-        not fingerprint.serial_number
-        or fingerprint.serial_is_synthesized
-        or is_synthesized_serial(fingerprint.serial_number)
+    if fingerprint.serial_is_synthesized or (
+        fingerprint.serial_number and is_synthesized_serial(fingerprint.serial_number)
     ):
         return False, None, {}
 
-    observed_serial = fingerprint.serial_number.strip()
-    for entry in trusted_entries:
-        if (
-            entry.vendor_id
-            and entry.product_id
-            and entry.serial_number
-            and not is_synthesized_serial(entry.serial_number)
-            and entry.vendor_id.strip().upper() == fingerprint.vendor_id.upper()
-            and entry.product_id.strip().upper() == fingerprint.product_id.upper()
-            and observed_serial.casefold() != entry.serial_number.strip().casefold()
-        ):
-            reason = (
-                f"Identity spoofing detected: device claims trusted VID {fingerprint.vendor_id}:"
-                f"PID {fingerprint.product_id} ({entry.name}), but presents unauthorized serial "
-                f"'{fingerprint.serial_number}' instead of registered serial '{entry.serial_number}'."
-            )
-            details = {
-                "trusted_entry_id": str(entry.id),
-                "trusted_name": entry.name,
-                "claimed_vid": fingerprint.vendor_id,
-                "claimed_pid": fingerprint.product_id,
-                "expected_serial": entry.serial_number,
-                "observed_serial": fingerprint.serial_number,
-            }
-            return True, reason, details
+    vid_upper = fingerprint.vendor_id.upper()
+    pid_upper = fingerprint.product_id.upper()
 
-    return False, None, {}
+    matching_vid_pid = [
+        entry
+        for entry in trusted_entries
+        if entry.vendor_id
+        and entry.product_id
+        and entry.vendor_id.strip().upper() == vid_upper
+        and entry.product_id.strip().upper() == pid_upper
+    ]
+    if not matching_vid_pid:
+        return False, None, {}
+
+    observed_serial = (fingerprint.serial_number or "").strip()
+    observed_is_blank = _is_placeholder_serial(observed_serial)
+
+    serial_bearing_entries: list[WhitelistEntry] = []
+    for entry in matching_vid_pid:
+        entry_serial = (entry.serial_number or "").strip()
+        # Model-level VID/PID whitelist (empty or synthesized entry serial) covers all matching units
+        if not entry_serial or is_synthesized_serial(entry_serial):
+            return False, None, {}
+        serial_bearing_entries.append(entry)
+        if not observed_is_blank and observed_serial.casefold() == entry_serial.casefold():
+            return False, None, {}
+
+    reference = serial_bearing_entries[0]
+    expected_serials = [str(e.serial_number).strip() for e in serial_bearing_entries if e.serial_number]
+    observed_display = observed_serial if not observed_is_blank else "<missing/placeholder serial>"
+    reason = (
+        f"Identity spoofing detected: device claims trusted VID {fingerprint.vendor_id}:"
+        f"PID {fingerprint.product_id} ({reference.name}), but presents unauthorized serial "
+        f"'{observed_display}' instead of registered serial '{reference.serial_number}'."
+    )
+    details = {
+        "trusted_entry_id": str(reference.id),
+        "trusted_name": reference.name,
+        "claimed_vid": fingerprint.vendor_id,
+        "claimed_pid": fingerprint.product_id,
+        "expected_serial": reference.serial_number,
+        "expected_serials": expected_serials,
+        "observed_serial": observed_display,
+        "serial_omitted_or_placeholder": observed_is_blank,
+    }
+    return True, reason, details
 
 
 KNOWN_ATTACKER_SIGNATURES: dict[tuple[str, str], str] = {
