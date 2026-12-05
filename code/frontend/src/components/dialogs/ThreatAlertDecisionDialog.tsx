@@ -1,5 +1,5 @@
-import { ShieldAlert, ShieldCheck } from "lucide-react";
-import { useState } from "react";
+import { AlertTriangle, ShieldAlert, ShieldCheck } from "lucide-react";
+import { useEffect, useState } from "react";
 import type { PolicyMode } from "../../types/api";
 import { ModalDialog } from "../ModalDialog";
 
@@ -29,6 +29,11 @@ export function ThreatAlertDecisionDialog({
   onInspectDevice,
 }: ThreatAlertDecisionDialogProps) {
   const [busy, setBusy] = useState(false);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (open) setErrorMsg(null);
+  }, [open]);
 
   if (!deviceId) return null;
 
@@ -54,9 +59,12 @@ export function ThreatAlertDecisionDialog({
           disabled={busy}
           onClick={async () => {
             setBusy(true);
+            setErrorMsg(null);
             try {
               await onAllowDevice(deviceId);
               onClose();
+            } catch (err) {
+              setErrorMsg(err instanceof Error ? err.message : "Failed to allow device");
             } finally {
               setBusy(false);
             }
@@ -71,9 +79,12 @@ export function ThreatAlertDecisionDialog({
           disabled={busy}
           onClick={async () => {
             setBusy(true);
+            setErrorMsg(null);
             try {
               await onBlockDevice(deviceId);
               onClose();
+            } catch (err) {
+              setErrorMsg(err instanceof Error ? err.message : "Failed to block device");
             } finally {
               setBusy(false);
             }
@@ -95,6 +106,16 @@ export function ThreatAlertDecisionDialog({
       footer={footer}
     >
       <p className="confirm-lead-text">{message}</p>
+
+      {errorMsg ? (
+        <div className="inline-danger-banner" role="alert">
+          <AlertTriangle size={16} aria-hidden="true" />
+          <div className="inline-banner-copy">
+            <strong>Action Failed</strong>
+            <span>{errorMsg}</span>
+          </div>
+        </div>
+      ) : null}
 
       <div className="detail-meta-grid">
         <div className="detail-meta-cell">

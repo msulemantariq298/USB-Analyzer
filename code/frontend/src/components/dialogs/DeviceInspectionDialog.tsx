@@ -31,6 +31,7 @@ interface DeviceInspectionDialogProps {
     vendorId: string;
     productId: string;
     serialNumber: string;
+    deviceClass?: string;
   }) => void;
   onRescanVolume: (volumePath: string, deviceId: string) => Promise<void>;
   onInspectFile: (file: FileAnalysisRecord) => void;
@@ -51,14 +52,17 @@ export function DeviceInspectionDialog({
   const [deviceEvents, setDeviceEvents] = useState<DeviceEvent[]>([]);
   const [loadingEvents, setLoadingEvents] = useState(false);
   const [busyAction, setBusyAction] = useState(false);
+  const [actionError, setActionError] = useState<string | null>(null);
 
   useEffect(() => {
     if (!open || !deviceId) {
       setDeviceEvents([]);
+      setActionError(null);
       return;
     }
     let cancelled = false;
     setLoadingEvents(true);
+    setActionError(null);
     apiClient
       .getDeviceEvents(deviceId, 50)
       .then((list) => {
@@ -160,9 +164,12 @@ export function DeviceInspectionDialog({
             disabled={busyAction}
             onClick={async () => {
               setBusyAction(true);
+              setActionError(null);
               try {
                 await onAllowDevice(deviceId);
                 onClose();
+              } catch (err) {
+                setActionError(err instanceof Error ? err.message : "Failed to allow device");
               } finally {
                 setBusyAction(false);
               }
@@ -178,9 +185,12 @@ export function DeviceInspectionDialog({
               disabled={busyAction}
               onClick={async () => {
                 setBusyAction(true);
+                setActionError(null);
                 try {
                   await onBlockDevice(deviceId);
                   onClose();
+                } catch (err) {
+                  setActionError(err instanceof Error ? err.message : "Failed to block device");
                 } finally {
                   setBusyAction(false);
                 }
@@ -194,9 +204,12 @@ export function DeviceInspectionDialog({
               disabled={busyAction}
               onClick={async () => {
                 setBusyAction(true);
+                setActionError(null);
                 try {
                   await onAllowDevice(deviceId);
                   onClose();
+                } catch (err) {
+                  setActionError(err instanceof Error ? err.message : "Failed to allow device");
                 } finally {
                   setBusyAction(false);
                 }
@@ -212,9 +225,12 @@ export function DeviceInspectionDialog({
             disabled={busyAction}
             onClick={async () => {
               setBusyAction(true);
+              setActionError(null);
               try {
                 await onBlockDevice(deviceId);
                 onClose();
+              } catch (err) {
+                setActionError(err instanceof Error ? err.message : "Failed to block device");
               } finally {
                 setBusyAction(false);
               }
@@ -234,7 +250,9 @@ export function DeviceInspectionDialog({
               name,
               vendorId: rawVid,
               productId: rawPid,
-              serialNumber: serial !== "N/A" ? serial : deviceId,
+              serialNumber: serial !== "N/A" ? serial : "",
+              deviceClass:
+                summaryDevice?.device_type || String(connectEv?.details?.device_type ?? ""),
             });
           }}
         >
@@ -253,6 +271,16 @@ export function DeviceInspectionDialog({
       icon={<ShieldAlert size={18} className="modal-icon-loden" aria-hidden="true" />}
       footer={footer}
     >
+      {actionError ? (
+        <div className="inline-danger-banner" role="alert">
+          <AlertTriangle size={16} aria-hidden="true" />
+          <div className="inline-banner-copy">
+            <strong>Action Error</strong>
+            <span>{actionError}</span>
+          </div>
+        </div>
+      ) : null}
+
       <div className="detail-meta-grid">
         <div className="detail-meta-cell">
           <div className="detail-label">DEVICE IDENTIFIER</div>
@@ -318,8 +346,11 @@ export function DeviceInspectionDialog({
                 disabled={busyAction}
                 onClick={async () => {
                   setBusyAction(true);
+                  setActionError(null);
                   try {
                     await onRescanVolume(primaryVolume, deviceId);
+                  } catch (err) {
+                    setActionError(err instanceof Error ? err.message : "Rescan failed");
                   } finally {
                     setBusyAction(false);
                   }
@@ -357,49 +388,51 @@ export function DeviceInspectionDialog({
           </div>
 
           {analyzedList.length > 0 ? (
-            <table className="detail-factor-table">
-              <thead>
-                <tr>
-                  <th scope="col">File</th>
-                  <th scope="col">Magic Type</th>
-                  <th scope="col">Entropy</th>
-                  <th scope="col">Risk Score</th>
-                  <th scope="col" className="col-align-right">
-                    Details
-                  </th>
-                </tr>
-              </thead>
-              <tbody>
-                {analyzedList.slice(0, 12).map((f, idx) => (
-                  <tr key={`${f.path}-${idx}`}>
-                    <td>
-                      <strong>{f.path}</strong>{" "}
-                      <span className="file-sub-meta">({formatBytes(getFileSizeBytes(f))})</span>
-                    </td>
-                    <td>{f.file_type || f.metadata?.magic_type || "Unclassified Binary"}</td>
-                    <td className="tabular-num">{Number(f.entropy ?? 0).toFixed(2)} b/B</td>
-                    <td className="tabular-num">
-                      <strong>{Number(f.risk_score ?? 0)}/100</strong>
-                    </td>
-                    <td className="col-align-right">
-                      <button
-                        type="button"
-                        className="btn-table-inspect"
-                        onClick={() =>
-                          onInspectFile({
-                            ...f,
-                            volume_path: primaryVolume || f.volume_path,
-                            device_id: deviceId,
-                          })
-                        }
-                      >
-                        Inspect
-                      </button>
-                    </td>
+            <section className="table-responsive" aria-label="Volume files">
+              <table className="detail-factor-table">
+                <thead>
+                  <tr>
+                    <th scope="col">File</th>
+                    <th scope="col">Magic Type</th>
+                    <th scope="col">Entropy</th>
+                    <th scope="col">Risk Score</th>
+                    <th scope="col" className="col-align-right">
+                      Details
+                    </th>
                   </tr>
-                ))}
-              </tbody>
-            </table>
+                </thead>
+                <tbody>
+                  {analyzedList.slice(0, 12).map((f, idx) => (
+                    <tr key={`${f.path}-${idx}`}>
+                      <td>
+                        <strong>{f.path}</strong>{" "}
+                        <span className="file-sub-meta">({formatBytes(getFileSizeBytes(f))})</span>
+                      </td>
+                      <td>{f.file_type || f.metadata?.magic_type || "Unclassified Binary"}</td>
+                      <td className="tabular-num">{Number(f.entropy ?? 0).toFixed(2)} b/B</td>
+                      <td className="tabular-num">
+                        <strong>{Number(f.risk_score ?? 0)}/100</strong>
+                      </td>
+                      <td className="col-align-right">
+                        <button
+                          type="button"
+                          className="btn-table-inspect"
+                          onClick={() =>
+                            onInspectFile({
+                              ...f,
+                              volume_path: primaryVolume || f.volume_path,
+                              device_id: deviceId,
+                            })
+                          }
+                        >
+                          Inspect
+                        </button>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </section>
           ) : null}
         </div>
       ) : null}

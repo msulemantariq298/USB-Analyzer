@@ -7,6 +7,7 @@ import contextlib
 import hashlib
 import hmac
 import json
+import os
 import secrets
 import threading
 import time
@@ -21,7 +22,9 @@ from usb_analyzer.service import ensure_api_token
 SESSION_COOKIE_NAME = "usb_analyzer_session"
 CSRF_HEADER_NAME = "X-CSRF-Token"
 API_TOKEN_HEADER_NAME = "X-API-Token"  # noqa: S105 - HTTP header name, not a secret
-ALLOWED_ORIGIN_HOSTS = frozenset({"127.0.0.1", "localhost", "::1", "testserver"})
+LOOPBACK_ORIGIN_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+ALLOWED_DEV_ORIGIN_PORTS = frozenset({5173, 4173})
+ALLOWED_ORIGIN_HOSTS = LOOPBACK_ORIGIN_HOSTS
 WS_AUTH_TIMEOUT_SECONDS = 5.0
 
 
@@ -30,8 +33,22 @@ def load_api_token(settings: Settings) -> str:
     return ensure_api_token(settings.auth_token_path)
 
 
-def is_allowed_origin(origin: str | None) -> bool:
-    """Return True only if ``origin`` is a clean HTTP(S) loopback/testserver origin."""
+def _is_testserver_allowed(settings: Settings | None = None) -> bool:
+    if settings is not None and settings.allow_testserver_origin:
+        return True
+    if os.environ.get("USB_ANALYZER_ALLOW_TESTSERVER") == "1":
+        return True
+    return bool(os.environ.get("PYTEST_CURRENT_TEST"))
+
+
+def is_allowed_origin(
+    origin: str | None,
+    *,
+    settings: Settings | None = None,
+    server_port: int | None = None,
+    allow_testserver: bool | None = None,
+) -> bool:
+    """Return True only if ``origin`` is an allowed loopback Origin with an authorized port."""
     if not origin:
         return False
     cleaned = origin.strip()
@@ -45,14 +62,44 @@ def is_allowed_origin(origin: str | None) -> bool:
     if parsed.path not in ("", "/") or parsed.query or parsed.fragment:
         return False
     host = (parsed.hostname or "").lower()
-    return host in ALLOWED_ORIGIN_HOSTS
+    testserver_ok = allow_testserver if allow_testserver is not None else _is_testserver_allowed(settings)
+    if host == "testserver":
+        return testserver_ok and parsed.port is None
+    if host not in LOOPBACK_ORIGIN_HOSTS:
+        return False
+
+    try:
+        origin_port = parsed.port
+    except ValueError:
+        return False
+
+    allowed_ports = set(ALLOWED_DEV_ORIGIN_PORTS)
+    if server_port is not None:
+        allowed_ports.add(int(server_port))
+    if settings is not None:
+        allowed_ports.add(int(settings.api_port))
+    elif server_port is None:
+        allowed_ports.add(8000)
+
+    effective_port = (
+        origin_port
+        if origin_port is not None
+        else (443 if parsed.scheme.lower() == "https" else 80)
+    )
+    return effective_port in allowed_ports
 
 
-def validate_request_origin_and_fetch_metadata(request: Request) -> str | None:
+def validate_request_origin_and_fetch_metadata(
+    request: Request,
+    *,
+    settings: Settings | None = None,
+) -> str | None:
     """Return an error message if a request violates Origin or Fetch Metadata rules, else None."""
     origin = request.headers.get("origin")
-    if origin is not None and not is_allowed_origin(origin):
-        return f"Forbidden Origin header: {origin}"
+    if origin is not None:
+        req_port = request.url.port
+        if not is_allowed_origin(origin, settings=settings, server_port=req_port):
+            return f"Forbidden Origin header: {origin}"
 
     sec_fetch_site = request.headers.get("sec-fetch-site", "").strip().lower()
     sec_fetch_mode = request.headers.get("sec-fetch-mode", "").strip().lower()
@@ -65,10 +112,14 @@ def validate_request_origin_and_fetch_metadata(request: Request) -> str | None:
     return None
 
 
-def validate_websocket_origin(websocket: WebSocket) -> bool:
+def validate_websocket_origin(
+    websocket: WebSocket,
+    *,
+    settings: Settings | None = None,
+) -> bool:
     """Validate strict loopback Origin and Fetch Metadata before accepting a WebSocket."""
     origin = websocket.headers.get("origin")
-    if not is_allowed_origin(origin):
+    if not is_allowed_origin(origin, settings=settings, server_port=websocket.url.port):
         return False
     sec_fetch_site = websocket.headers.get("sec-fetch-site", "").strip().lower()
     return sec_fetch_site != "cross-site"
@@ -102,25 +153,35 @@ def _derive_session_secret(settings: Settings) -> bytes:
 
 
 def create_session_tokens(settings: Settings) -> tuple[str, str]:
-    """Mint a paired (HttpOnly cookie value, CSRF header token) bound by HMAC."""
+    """Mint a paired (HttpOnly cookie value, CSRF header token) bound by HMAC and TTL."""
     session_id = secrets.token_urlsafe(24)
+    ttl = max(60, int(getattr(settings, "session_token_ttl_seconds", 3600)))
+    expires_at = int(time.time()) + ttl
+    payload = f"{session_id}.{expires_at}"
     secret = _derive_session_secret(settings)
-    cookie_sig = hmac.new(secret, f"sid:{session_id}".encode(), hashlib.sha256).hexdigest()
-    csrf_token = hmac.new(secret, f"csrf:{session_id}".encode(), hashlib.sha256).hexdigest()
-    return f"{session_id}.{cookie_sig}", csrf_token
+    cookie_sig = hmac.new(secret, f"sid:{payload}".encode(), hashlib.sha256).hexdigest()
+    csrf_token = hmac.new(secret, f"csrf:{payload}".encode(), hashlib.sha256).hexdigest()
+    return f"{payload}.{cookie_sig}", csrf_token
 
 
 def _extract_verified_session_id(cookie_value: str | None, settings: Settings) -> str | None:
-    if not cookie_value or "." not in cookie_value:
+    if not cookie_value or cookie_value.count(".") != 2:
         return None
-    session_id, presented_sig = cookie_value.strip().split(".", 1)
-    if not session_id or not presented_sig:
+    session_id, exp_str, presented_sig = cookie_value.strip().split(".", 2)
+    if not session_id or not exp_str or not presented_sig:
         return None
+    try:
+        expires_at = int(exp_str)
+    except ValueError:
+        return None
+    payload = f"{session_id}.{exp_str}"
     secret = _derive_session_secret(settings)
-    expected_sig = hmac.new(secret, f"sid:{session_id}".encode(), hashlib.sha256).hexdigest()
+    expected_sig = hmac.new(secret, f"sid:{payload}".encode(), hashlib.sha256).hexdigest()
     if not secrets.compare_digest(presented_sig, expected_sig):
         return None
-    return session_id
+    if int(time.time()) > expires_at:
+        return None
+    return payload
 
 
 def verify_session_cookie(cookie_value: str | None, settings: Settings) -> bool:

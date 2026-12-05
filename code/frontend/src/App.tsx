@@ -38,6 +38,7 @@ import type {
   ScannerRulesResponse,
   SummaryResponse,
   SystemCapabilities,
+  ThemePreference,
   ToastItem,
   WhitelistEntry,
   WsNotificationPayload,
@@ -51,7 +52,41 @@ import {
 } from "./utils/format";
 
 const SIDEBAR_STORAGE_KEY = "usb_analyzer_sidebar_collapsed";
+const SOUND_STORAGE_KEY = "usb_analyzer_sound_enabled";
+const THEME_STORAGE_KEY = "usb_analyzer_theme";
 const EVENTS_PAGE_SIZE = 50;
+
+function readInitialThemePreference(): ThemePreference {
+  try {
+    const raw = window.localStorage.getItem(THEME_STORAGE_KEY);
+    if (raw === "light" || raw === "dark") return raw;
+  } catch {
+    // Ignore storage access failure
+  }
+  return "system";
+}
+
+function applyThemePreference(pref: ThemePreference, persist = true): void {
+  try {
+    if (persist) {
+      if (pref === "system") {
+        window.localStorage.removeItem(THEME_STORAGE_KEY);
+      } else {
+        window.localStorage.setItem(THEME_STORAGE_KEY, pref);
+      }
+    }
+  } catch {
+    // Ignore storage access failure
+  }
+  const meta = document.querySelector<HTMLMetaElement>('meta[name="color-scheme"]');
+  if (pref === "light" || pref === "dark") {
+    meta?.setAttribute("content", pref);
+    document.documentElement.dataset.theme = pref;
+  } else {
+    meta?.setAttribute("content", "light dark");
+    document.documentElement.removeAttribute("data-theme");
+  }
+}
 
 function isMobileViewport(): boolean {
   return typeof window !== "undefined" && window.innerWidth <= 1024;
@@ -102,7 +137,16 @@ export function App() {
   const [activeTab, setActiveTab] = useState<InspectionTab>("devices");
   const [verdictFilter, setVerdictFilter] = useState<VerdictFilterValue>("all");
   const [searchTerm, setSearchTerm] = useState("");
-  const [soundEnabled, setSoundEnabled] = useState(true);
+  const [soundEnabled, setSoundEnabled] = useState<boolean>(() => {
+    try {
+      return window.localStorage.getItem(SOUND_STORAGE_KEY) !== "0";
+    } catch {
+      return true;
+    }
+  });
+  const [themePreference, setThemePreference] = useState<ThemePreference>(() =>
+    readInitialThemePreference(),
+  );
   const [dismissedBlockedSignature, setDismissedBlockedSignature] = useState<string | null>(null);
 
   // Busy flags
@@ -198,6 +242,7 @@ export function App() {
       sevFilter = verdictFilter,
       query = searchTerm,
       evType = eventTypeFilter,
+      signal?: AbortSignal,
     ) => {
       const apiSeverity =
         sevFilter === "danger"
@@ -213,6 +258,7 @@ export function App() {
         severity: apiSeverity,
         search: query,
         eventType: evType,
+        signal,
       });
       setEvents(res.events);
       setEventsTotalCount(res.totalCount);
@@ -284,6 +330,20 @@ export function App() {
     }, 350);
   }, [refreshAll]);
 
+  // Cross-tab theme sync + initial document metadata sync
+  useEffect(() => {
+    applyThemePreference(themePreference, false);
+    const onStorage = (ev: StorageEvent) => {
+      if (ev.key === THEME_STORAGE_KEY) {
+        setThemePreference(readInitialThemePreference());
+      } else if (ev.key === SOUND_STORAGE_KEY && ev.newValue !== null) {
+        setSoundEnabled(ev.newValue !== "0");
+      }
+    };
+    window.addEventListener("storage", onStorage);
+    return () => window.removeEventListener("storage", onStorage);
+  }, [themePreference]);
+
   // --- Initial Session Bootstrap & Telemetry Load ---
   const refreshAllRef = useRef(refreshAll);
   refreshAllRef.current = refreshAll;
@@ -332,14 +392,23 @@ export function App() {
         } catch {
           // Ignore history restriction
         }
-        if (toastAction === "allow" && inspectDev) {
-          await apiClient.allowDevice(inspectDev, "User clicked Let It Run");
-          await refreshAllRef.current();
-        } else if (toastAction === "block" && inspectDev) {
-          await apiClient.blockDevice(inspectDev, "Blocked via notification action");
-          await refreshAllRef.current();
-        } else if (inspectDev) {
-          setInspectDeviceId(inspectDev);
+        try {
+          if (toastAction === "allow" && inspectDev) {
+            await apiClient.allowDevice(inspectDev, "User clicked Let It Run");
+            await refreshAllRef.current();
+            pushToast(`Device ${inspectDev} permitted via notification action.`, "safe");
+          } else if (toastAction === "block" && inspectDev) {
+            await apiClient.blockDevice(inspectDev, "Blocked via notification action");
+            await refreshAllRef.current();
+            pushToast(`Device ${inspectDev} blocked via notification action.`, "warning");
+          } else if (inspectDev) {
+            setInspectDeviceId(inspectDev);
+          }
+        } catch (err) {
+          pushToast(
+            `Notification action failed: ${err instanceof Error ? err.message : "Request failed"}`,
+            "danger",
+          );
         }
       }
     };
@@ -349,12 +418,31 @@ export function App() {
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [pushToast]);
 
-  // Re-fetch paginated events when filters or page change
+  // Debounced re-fetch of paginated events with AbortController to avoid search races
   useEffect(() => {
     if (!sessionReady) return;
-    void fetchPaginatedEvents(eventsPage, verdictFilter, searchTerm, eventTypeFilter);
+    const controller = new AbortController();
+    const timer = window.setTimeout(
+      () => {
+        void fetchPaginatedEvents(
+          eventsPage,
+          verdictFilter,
+          searchTerm,
+          eventTypeFilter,
+          controller.signal,
+        ).catch((err) => {
+          if (err instanceof DOMException && err.name === "AbortError") return;
+        });
+      },
+      searchTerm.trim() ? 180 : 0,
+    );
+
+    return () => {
+      window.clearTimeout(timer);
+      controller.abort();
+    };
   }, [sessionReady, eventsPage, verdictFilter, searchTerm, eventTypeFilter, fetchPaginatedEvents]);
 
   // Periodic fallback sync (12s) in case WS is disconnected
@@ -460,7 +548,7 @@ export function App() {
   };
 
   // --- Operator Action Handlers ---
-  const handleBlockDevice = async (deviceId: string) => {
+  const handleBlockDevice = async (deviceId: string, rethrow = false) => {
     try {
       const res = await apiClient.blockDevice(deviceId, "Manual containment by security officer");
       soundEngine.playThreatAlert(soundEnabled);
@@ -468,10 +556,11 @@ export function App() {
       await refreshAll();
     } catch (err) {
       pushToast(`Failed to block device: ${formatApiError(err, "Request failed")}`, "danger");
+      if (rethrow) throw err;
     }
   };
 
-  const handleAllowDevice = async (deviceId: string) => {
+  const handleAllowDevice = async (deviceId: string, rethrow = false) => {
     try {
       const res = await apiClient.allowDevice(deviceId, "Approved by security officer");
       soundEngine.playSuccessChime(soundEnabled);
@@ -483,6 +572,7 @@ export function App() {
       await refreshAll();
     } catch (err) {
       pushToast(`Failed to allow device: ${formatApiError(err, "Request failed")}`, "danger");
+      if (rethrow) throw err;
     }
   };
 
@@ -510,7 +600,7 @@ export function App() {
     }
   };
 
-  const handleRescanVolume = async (volumePath: string, deviceId: string) => {
+  const handleRescanVolume = async (volumePath: string, deviceId: string, rethrow = false) => {
     try {
       const res = await apiClient.scanUsbStorage({
         volume_path: volumePath,
@@ -523,6 +613,7 @@ export function App() {
       );
     } catch (err) {
       pushToast(`Volume rescan failed: ${formatApiError(err, "Rescan error")}`, "danger");
+      if (rethrow) throw err;
     }
   };
 
@@ -532,6 +623,8 @@ export function App() {
       await apiClient.scanConnectedDevices().catch(() => null);
       await refreshAll();
       pushToast("Hardware inventory, capabilities, and telemetry synchronized.", "info");
+    } catch (err) {
+      pushToast(`Telemetry refresh failed: ${formatApiError(err, "Network error")}`, "danger");
     } finally {
       setRefreshing(false);
     }
@@ -552,13 +645,13 @@ export function App() {
     }
   };
 
-  const handleIsolateFile = async (file: FileAnalysisRecord) => {
+  const handleIsolateFile = async (file: FileAnalysisRecord, rethrow = false) => {
     const fullPath = resolveFullSourcePath(file, fileScans);
     if (!fullPath || !file.device_id) {
-      pushToast(
-        "Cannot isolate file: resolved USB source path or parent device ID is unavailable.",
-        "warning",
-      );
+      const errMsg =
+        "Cannot isolate file: resolved USB source path or parent device ID is unavailable.";
+      pushToast(errMsg, "warning");
+      if (rethrow) throw new Error(errMsg);
       return;
     }
 
@@ -589,16 +682,18 @@ export function App() {
       await refreshAll();
     } catch (err) {
       pushToast(`Quarantine isolation failed: ${formatApiError(err, "Error")}`, "danger");
+      if (rethrow) throw err;
     }
   };
 
   const handleQuarantineConfirm = async (
     record: QuarantineRecord,
     action: "restore" | "delete",
+    targetDir?: string,
   ) => {
     try {
       if (action === "restore") {
-        await apiClient.restoreQuarantine(record.id);
+        await apiClient.restoreQuarantine(record.id, targetDir);
         soundEngine.playSuccessChime(soundEnabled);
         pushToast(`Restored '${record.original_filename}' after SHA-256 verification.`, "safe");
       } else {
@@ -608,10 +703,11 @@ export function App() {
       await refreshAll();
     } catch (err) {
       pushToast(`Quarantine ${action} failed: ${formatApiError(err, "Action failed")}`, "danger");
+      throw err;
     }
   };
 
-  const handlePolicyModeChange = async (mode: PolicyMode) => {
+  const handlePolicyModeChange = async (mode: PolicyMode, rethrow = false) => {
     try {
       const res = await apiClient.updatePolicyMode(mode);
       const updated = normalizePolicyMode(res.mode);
@@ -621,6 +717,7 @@ export function App() {
       await refreshCoreData();
     } catch (err) {
       pushToast(`Failed to update policy: ${formatApiError(err, "Error")}`, "danger");
+      if (rethrow) throw err;
     }
   };
 
@@ -662,7 +759,7 @@ export function App() {
     }
   };
 
-  const handleCreateBackup = async () => {
+  const handleCreateBackup = async (rethrow = false) => {
     setBackupBusy(true);
     try {
       const res = await apiClient.createDatabaseBackup();
@@ -671,14 +768,55 @@ export function App() {
       await refreshCoreData();
     } catch (err) {
       pushToast(`Database backup failed: ${formatApiError(err, "Error")}`, "danger");
+      if (rethrow) throw err;
     } finally {
       setBackupBusy(false);
     }
   };
 
+  const handleRestoreBackup = async (filename: string) => {
+    try {
+      const res = await apiClient.restoreDatabaseBackup(filename);
+      await refreshAll();
+      pushToast(
+        `Restored SQLite database from '${res.restored_from}' (${res.event_count} events verified).`,
+        "safe",
+      );
+    } catch (err) {
+      pushToast(`Database restore failed: ${formatApiError(err, "Restore error")}`, "danger");
+      throw err;
+    }
+  };
+
+  const handlePurgeRetention = async (days: number) => {
+    try {
+      const res = await apiClient.purgeRetention(days);
+      await refreshAll();
+      pushToast(
+        `Retention cleanup pruned ${res.deleted_events} event(s) older than ${res.retention_days} day(s).`,
+        "safe",
+      );
+    } catch (err) {
+      pushToast(`Retention cleanup failed: ${formatApiError(err, "Purge error")}`, "danger");
+      throw err;
+    }
+  };
+
   const handleDownloadReport = (url: string, label: string) => {
-    window.open(url, "_blank", "noopener");
-    pushToast(`Downloading ${label}...`, "info");
+    const defaultName = url.endsWith(".csv")
+      ? "usb_forensic_audit_events.csv"
+      : url.endsWith(".json")
+        ? "usb_forensic_audit_events.json"
+        : "usb_analyzer_incident_report.pdf";
+    pushToast(`Preparing ${label}...`, "info");
+    void apiClient
+      .downloadReport(url, defaultName)
+      .then((downloadedName) => {
+        pushToast(`Downloaded ${downloadedName}.`, "safe");
+      })
+      .catch((err) => {
+        pushToast(`Download failed: ${formatApiError(err, "Report error")}`, "danger");
+      });
   };
 
   const handleRangeChange = async (range: ActivityTimeRange) => {
@@ -770,6 +908,11 @@ export function App() {
           onToggleSound={() => {
             setSoundEnabled((prev) => {
               const next = !prev;
+              try {
+                window.localStorage.setItem(SOUND_STORAGE_KEY, next ? "1" : "0");
+              } catch {
+                // Storage unavailable
+              }
               pushToast(`Audio alerts ${next ? "enabled" : "muted"}.`, "info");
               return next;
             });
@@ -911,13 +1054,13 @@ export function App() {
         summaryDevice={inspectSummaryDevice}
         allScans={fileScans}
         onClose={() => setInspectDeviceId(null)}
-        onBlockDevice={handleBlockDevice}
-        onAllowDevice={handleAllowDevice}
+        onBlockDevice={(devId) => handleBlockDevice(devId, true)}
+        onAllowDevice={(devId) => handleAllowDevice(devId, true)}
         onOpenWhitelistPrefill={(prefill) => {
           setWhitelistPrefill(prefill);
           setWhitelistModalOpen(true);
         }}
-        onRescanVolume={handleRescanVolume}
+        onRescanVolume={(volPath, devId) => handleRescanVolume(volPath, devId, true)}
         onInspectFile={(f) => {
           setInspectDeviceId(null);
           setInspectFile(f);
@@ -929,9 +1072,20 @@ export function App() {
         file={inspectFile}
         scans={fileScans}
         policyMode={policyMode}
+        alreadyQuarantined={Boolean(
+          inspectFile &&
+            quarantineRecords.some((rec) => {
+              if (rec.status !== "quarantined") return false;
+              const fullSrc = resolveFullSourcePath(inspectFile, fileScans);
+              return (
+                (fullSrc !== null && rec.original_path.toLowerCase() === fullSrc.toLowerCase()) ||
+                (Boolean(inspectFile.sha256) && rec.sha256 === inspectFile.sha256)
+              );
+            }),
+        )}
         onClose={() => setInspectFile(null)}
         onInspectParentDevice={(devId) => setInspectDeviceId(devId)}
-        onIsolateFile={handleIsolateFile}
+        onIsolateFile={(f) => handleIsolateFile(f, true)}
       />
 
       <QuarantineConfirmDialog
@@ -957,8 +1111,8 @@ export function App() {
         policyMode={policyMode}
         canBlockPorts={Boolean(capabilities?.enforcement.can_block_ports)}
         onClose={() => setThreatDecision(null)}
-        onBlockDevice={handleBlockDevice}
-        onAllowDevice={handleAllowDevice}
+        onBlockDevice={(devId) => handleBlockDevice(devId, true)}
+        onAllowDevice={(devId) => handleAllowDevice(devId, true)}
         onInspectDevice={(devId) => setInspectDeviceId(devId)}
       />
 
@@ -981,19 +1135,31 @@ export function App() {
         open={settingsOpen}
         policyMode={policyMode}
         soundEnabled={soundEnabled}
+        themePreference={themePreference}
         capabilities={capabilities}
         integrity={integrity}
         onClose={() => setSettingsOpen(false)}
         onSaveSettings={async (nextMode, nextSound) => {
           setSoundEnabled(nextSound);
+          try {
+            window.localStorage.setItem(SOUND_STORAGE_KEY, nextSound ? "1" : "0");
+          } catch {
+            // Storage unavailable
+          }
           if (nextMode !== policyMode) {
-            await handlePolicyModeChange(nextMode);
+            await handlePolicyModeChange(nextMode, true);
           } else {
             pushToast("Preferences updated.", "safe");
           }
         }}
+        onThemeChange={(nextTheme) => {
+          setThemePreference(nextTheme);
+          applyThemePreference(nextTheme, true);
+        }}
         onVerifyIntegrity={handleVerifyIntegrity}
-        onCreateBackup={handleCreateBackup}
+        onCreateBackup={() => handleCreateBackup(true)}
+        onRestoreBackup={handleRestoreBackup}
+        onPurgeRetention={handlePurgeRetention}
         onDownloadReport={handleDownloadReport}
       />
 

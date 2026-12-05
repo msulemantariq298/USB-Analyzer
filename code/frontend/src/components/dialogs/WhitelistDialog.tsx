@@ -12,6 +12,7 @@ export interface WhitelistPrefill {
   vendorId?: string;
   productId?: string;
   serialNumber?: string;
+  deviceClass?: string;
 }
 
 interface ConnectedPickerItem {
@@ -169,7 +170,7 @@ export function WhitelistDialog({
       setPid((prefill.productId ?? "").slice(0, 4));
       setSerialNumber(prefill.serialNumber ?? "");
       setDeviceId(prefill.deviceId ?? "");
-      setDeviceClass("");
+      setDeviceClass(prefill.deviceClass ?? "");
       void loadConnected(prefill.deviceId);
     } else {
       setMode("connected");

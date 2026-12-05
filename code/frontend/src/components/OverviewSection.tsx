@@ -285,6 +285,46 @@ export function OverviewSection({
         </div>
       </div>
 
+      {summary && summary.total_events === 0 && (summary.devices?.length ?? 0) === 0 ? (
+        <section className="onboarding-card" aria-label="First-run readiness guide">
+          <div className="onboarding-copy">
+            <strong>Ready to Monitor USB Endpoints</strong>
+            <span>
+              Connect a USB drive or peripheral, or run a manual scan below.{" "}
+              {capabilities?.is_admin
+                ? "Running with elevated Administrator/root privileges — automatic port lock is ready."
+                : "Running in Standard User mode — real-time YARA-X file inspection & HID monitoring work, while hardware port disablement requires Administrator/root elevation."}
+            </span>
+          </div>
+          <div className="onboarding-actions">
+            <button
+              type="button"
+              className="btn-secondary btn-sm"
+              onClick={onOpenCapabilitiesMatrix}
+            >
+              Capability Matrix
+            </button>
+            <button type="button" className="btn-primary btn-sm" onClick={onOpenSettings}>
+              Configure Policy
+            </button>
+          </div>
+        </section>
+      ) : null}
+
+      {summary?.recent_events_truncated ? (
+        <output className="inline-warning-banner onboarding-truncation-banner">
+          <AlertTriangle size={16} aria-hidden="true" />
+          <div className="inline-banner-copy">
+            <strong>Telemetry Summary Window Active</strong>
+            <span>
+              Device posture and recent trend charts reflect the latest 10,000 events while total
+              KPI counters cover all {summary.total_events.toLocaleString()} stored records. Use the
+              Event Log tab or Settings retention cleanup to prune archived telemetry.
+            </span>
+          </div>
+        </output>
+      ) : null}
+
       <div className="bento-overview-grid">
         <div className="bento-health-hero">
           <div className="bento-health-ring-wrap">

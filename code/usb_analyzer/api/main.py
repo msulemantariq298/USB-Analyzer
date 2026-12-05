@@ -10,6 +10,7 @@ import json
 import logging
 import os
 import sys
+import threading
 import time
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager, suppress
@@ -23,14 +24,20 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
 from usb_analyzer.api.schemas import (
+    DatabaseBackupItem,
     DatabaseBackupRequest,
     DatabaseBackupResponse,
+    DatabaseRestoreRequest,
+    DatabaseRestoreResponse,
     DeviceAllowRequest,
     DeviceBlockRequest,
     EventsIntegrityResponse,
     HealthResponse,
     PolicyModeUpdateRequest,
     QuarantineCreateRequest,
+    QuarantineRestoreRequest,
+    RetentionPurgeRequest,
+    RetentionPurgeResponse,
     SessionBootstrapResponse,
     StorageResultsResponse,
     StorageScanRequest,
@@ -70,6 +77,7 @@ from usb_analyzer.reports.common import (
     csv_safe_cell,
     extract_device_name,
     extract_usb_ids,
+    format_scan_file_csv_row,
     summarize_telemetry,
 )
 from usb_analyzer.reports.incident_pdf import generate_incident_pdf
@@ -115,6 +123,7 @@ class _ApiScanEventSink:
 
     def __init__(self, runtime: ApiRuntime) -> None:
         self._runtime = runtime
+        self._lock = threading.Lock()
         self.pending_broadcasts: list[DeviceEvent] = []
 
     def add(self, event: DeviceEvent) -> DeviceEvent:
@@ -122,8 +131,19 @@ class _ApiScanEventSink:
         added = store.add(event)
         if added.event_type == "scan.completed":
             _persist_scan_if_completed(store, added)
-        self.pending_broadcasts.append(added)
+        with self._lock:
+            self.pending_broadcasts.append(added)
         return added
+
+    def clear_pending(self) -> None:
+        with self._lock:
+            self.pending_broadcasts.clear()
+
+    def drain_pending(self) -> list[DeviceEvent]:
+        with self._lock:
+            drained = list(self.pending_broadcasts)
+            self.pending_broadcasts.clear()
+            return drained
 
 
 class ApiRuntime:
@@ -139,9 +159,12 @@ class ApiRuntime:
             store=self.whitelist_store,
             blocker=get_platform_blocker(dry_run=bool(os.environ.get("PYTEST_CURRENT_TEST"))),
             mode=self.current_policy_mode,
+            protect_initial_console_hid=settings.console_hid_self_protect,
         )
         self.quarantine_vault = QuarantineVault(settings.quarantine_dir, settings.database_path)
+        self.signature_engine = SignatureEngine()
         self.scan_sink = _ApiScanEventSink(self)
+        self.scan_mutex = threading.Lock()
         self.storage_scan_service = StorageScanService(
             event_sink=self.scan_sink,
             policy_engine=self.policy_engine,
@@ -151,9 +174,20 @@ class ApiRuntime:
         self.rate_limiter = SlidingWindowRateLimiter(max_requests=60, window_seconds=60.0)
         self.inventory_service: Any = None
         self.main_event_loop: asyncio.AbstractEventLoop | None = None
+        self._cached_av_probe: tuple[float, dict[str, Any]] | None = None
         if os.name == "nt" and importlib.util.find_spec("wmi") is not None:
             import wmi  # noqa: F401 - bind wmi module-level COM wrappers on creator/main thread
         load_api_token(settings)
+
+    def get_cached_av_probe(self, ttl_seconds: float = 15.0) -> dict[str, Any]:
+        from usb_analyzer.storage_scanner.analyzer import probe_antivirus_capabilities
+
+        now = time.monotonic()
+        if self._cached_av_probe is not None and (now - self._cached_av_probe[0]) < ttl_seconds:
+            return dict(self._cached_av_probe[1])
+        probe = probe_antivirus_capabilities()
+        self._cached_av_probe = (now, dict(probe))
+        return probe
 
     async def broadcast_telemetry(self, msg_type: str = "telemetry_update", payload: Any = None) -> None:
         await self.ws_manager.broadcast(
@@ -270,10 +304,10 @@ def get_connected_usb_devices(runtime: ApiRuntime | None = None) -> dict[str, Us
     return {}
 
 
-def get_mounted_usb_volumes() -> list[tuple[str, Path]]:
+def get_mounted_usb_volumes(runtime: ApiRuntime | None = None) -> list[tuple[str, Path]]:
     """Independently discover mounted removable USB storage volume paths from OS hardware inventory."""
-    runtime = getattr(app.state, "runtime", None)
-    devs = get_connected_usb_devices(runtime)
+    active_rt = runtime if runtime is not None else getattr(app.state, "runtime", None)
+    devs = get_connected_usb_devices(active_rt)
     mounted: list[tuple[str, Path]] = []
     seen_paths: set[Path] = set()
     system_drive = os.environ.get("SYSTEMDRIVE", "C:").rstrip("\\/").casefold()
@@ -294,6 +328,46 @@ def get_mounted_usb_volumes() -> list[tuple[str, Path]]:
                 mounted.append((dev.device_id, resolved))
 
     return mounted
+
+
+def _resolve_mounted_volumes(rt: ApiRuntime) -> list[tuple[str, Path]]:
+    """Resolve mounted removable volumes for the active runtime while honoring monkeypatches."""
+    fn = get_mounted_usb_volumes
+    if getattr(fn, "__module__", "") != __name__:
+        return _normalize_mounted_volumes(fn())
+    return _normalize_mounted_volumes(fn(rt))
+
+
+def _resolve_safe_backup_path(
+    backups_dir: Path,
+    raw_filename: str | None,
+    *,
+    require_explicit: bool = False,
+) -> Path:
+    """Validate and resolve a backup ``.db`` path strictly inside ``backups_dir``."""
+    resolved_dir = backups_dir.resolve()
+    if raw_filename:
+        candidate_name = raw_filename.strip()
+        if (
+            not candidate_name
+            or "/" in candidate_name
+            or "\\" in candidate_name
+            or ".." in candidate_name
+            or Path(candidate_name).name != candidate_name
+        ):
+            raise HTTPException(status_code=400, detail="Invalid backup filename")
+        if not candidate_name.endswith(".db"):
+            candidate_name = f"{candidate_name}.db"
+    elif require_explicit:
+        raise HTTPException(status_code=400, detail="Backup filename is required")
+    else:
+        stamp = datetime.now(UTC).strftime("%Y%m%d_%H%M%S")
+        candidate_name = f"usb_analyzer_backup_{stamp}.db"
+
+    dest = (resolved_dir / candidate_name).resolve()
+    if dest.parent != resolved_dir:
+        raise HTTPException(status_code=400, detail="Backup destination escapes backups directory")
+    return dest
 
 
 def _normalize_mounted_volumes(raw_items: list[tuple[str, Any]]) -> list[tuple[str, Path]]:
@@ -417,6 +491,16 @@ def create_app(
             except (OSError, RuntimeError, ImportError) as exc:
                 logger.warning("Could not initialize persistent Windows WMI STA service: %s", exc)
 
+        if rt.settings.max_event_retention_days > 0:
+            with suppress(OSError, ValueError):
+                pruned = _active_event_store(rt).purge_older_than(rt.settings.max_event_retention_days)
+                if pruned:
+                    logger.info(
+                        "Startup retention cleanup purged %d event(s) older than %d day(s).",
+                        pruned,
+                        rt.settings.max_event_retention_days,
+                    )
+
         register_notification_handler(rt.dispatch_in_app_notification)
         try:
             yield
@@ -439,7 +523,7 @@ def create_app(
 
     @fastapi_app.middleware("http")
     async def security_headers_and_origin_guard(request: Request, call_next: Any) -> Response:
-        origin_error = validate_request_origin_and_fetch_metadata(request)
+        origin_error = validate_request_origin_and_fetch_metadata(request, settings=resolved_settings)
         if origin_error is not None:
             denied = JSONResponse({"detail": origin_error}, status_code=403)
             return attach_security_headers(denied)
@@ -497,12 +581,14 @@ def create_app(
         if sec_fetch_site == "cross-site":
             raise HTTPException(status_code=403, detail="Cross-site session bootstrap forbidden")
         cookie_val, csrf_token = create_session_tokens(rt.settings)
+        ttl_seconds = max(60, int(getattr(rt.settings, "session_token_ttl_seconds", 3600)))
         response.set_cookie(
             key=SESSION_COOKIE_NAME,
             value=cookie_val,
             httponly=True,
             samesite="lax",
             path="/",
+            max_age=ttl_seconds,
             secure=False,
         )
         return SessionBootstrapResponse(
@@ -511,70 +597,85 @@ def create_app(
         )
 
     @fastapi_app.get(f"{prefix}/capabilities", response_model=SystemCapabilities)
-    def get_capabilities(rt: RuntimeDep) -> SystemCapabilities:
-        mode = _sync_policy_mode(rt)
-        store = _active_event_store(rt)
-        return collect_system_capabilities(
-            settings=rt.settings,
-            event_store=store,
-            policy_mode=mode.value,
-            signature_engine=SignatureEngine(),
-            websocket_client_count=len(rt.ws_manager.active_connections),
-        )
+    async def get_capabilities(_actor: AuthDep, rt: RuntimeDep) -> SystemCapabilities:
+        def _collect() -> SystemCapabilities:
+            mode = _sync_policy_mode(rt)
+            store = _active_event_store(rt)
+            return collect_system_capabilities(
+                settings=rt.settings,
+                event_store=store,
+                policy_mode=mode.value,
+                signature_engine=rt.signature_engine,
+                websocket_client_count=len(rt.ws_manager.active_connections),
+                av_probe=rt.get_cached_av_probe(),
+            )
+
+        return await asyncio.to_thread(_collect)
 
     @fastapi_app.get(f"{prefix}/summary", response_model=SummaryResponse)
-    def get_summary(rt: RuntimeDep) -> SummaryResponse:
-        store = _active_event_store(rt)
-        vault = _active_quarantine_vault(rt)
-        mode = _sync_policy_mode(rt)
+    async def get_summary(_actor: AuthDep, rt: RuntimeDep) -> SummaryResponse:
+        def _build_summary() -> SummaryResponse:
+            store = _active_event_store(rt)
+            vault = _active_quarantine_vault(rt)
+            mode = _sync_policy_mode(rt)
 
-        total_count = store.count()
-        events = store.list(limit=10000)
-        summary = summarize_telemetry(events)
-        quarantined_count = len(vault.list_records(status="quarantined", limit=10000))
+            counts = store.get_summary_counts()
+            total_count = int(counts["total_events"])
+            events = store.list(limit=10000)
+            summary = summarize_telemetry(events)
+            quarantined_count = len(vault.list_records(status="quarantined", limit=10000))
+            by_sev = counts["by_severity"]
+            by_type = counts["by_event_type"]
+            finished_scans = int(by_type.get("scan.completed", 0)) + int(by_type.get("scan.failed", 0))
+            started_scans = int(by_type.get("scan.started", 0))
+            critical_alerts = int(by_sev.get("critical", 0))
+            warning_alerts = int(by_sev.get("warning", 0))
+            active_scans = max(0, started_scans - finished_scans)
 
-        return SummaryResponse(
-            total_events=total_count,
-            connected_devices=summary.connected_devices,
-            critical_alerts=summary.critical_alerts,
-            warning_alerts=summary.warning_alerts,
-            blocked_devices=summary.blocked_devices,
-            warning_devices=summary.warning_devices,
-            safe_devices=summary.safe_devices,
-            storage_scans=summary.storage_scans,
-            active_scans=summary.active_scans,
-            flagged_files=summary.flagged_files,
-            quarantined_count=quarantined_count,
-            health_score_pct=summary.health_score_pct,
-            policy_mode=mode.value,
-            devices=[
-                SummaryDeviceItem(
-                    device_id=d.device_id,
-                    name=d.name,
-                    device_type=d.device_type,
-                    vendor_id=d.vendor_id,
-                    product_id=d.product_id,
-                    serial_number=d.serial_number,
-                    verdict=d.verdict,
-                    severity=d.severity,
-                    reason=d.reason,
-                    action=d.action,
-                    is_disconnected=d.is_disconnected,
-                    latest_time=d.latest_time,
-                )
-                for d in summary.devices
-            ],
-            recent_events_truncated=(total_count > len(events)),
-            activity_labels=summary.activity_labels,
-            activity_counts=summary.activity_counts,
-            window_events=summary.window_events,
-            window_alerts=summary.window_alerts,
-        )
+            return SummaryResponse(
+                total_events=total_count,
+                connected_devices=summary.connected_devices,
+                critical_alerts=critical_alerts,
+                warning_alerts=warning_alerts,
+                blocked_devices=summary.blocked_devices,
+                warning_devices=summary.warning_devices,
+                safe_devices=summary.safe_devices,
+                storage_scans=finished_scans,
+                active_scans=active_scans,
+                flagged_files=summary.flagged_files,
+                quarantined_count=quarantined_count,
+                health_score_pct=summary.health_score_pct,
+                policy_mode=mode.value,
+                devices=[
+                    SummaryDeviceItem(
+                        device_id=d.device_id,
+                        name=d.name,
+                        device_type=d.device_type,
+                        vendor_id=d.vendor_id,
+                        product_id=d.product_id,
+                        serial_number=d.serial_number,
+                        verdict=d.verdict,
+                        severity=d.severity,
+                        reason=d.reason,
+                        action=d.action,
+                        is_disconnected=d.is_disconnected,
+                        latest_time=d.latest_time,
+                    )
+                    for d in summary.devices
+                ],
+                recent_events_truncated=(total_count > len(events)),
+                activity_labels=summary.activity_labels,
+                activity_counts=summary.activity_counts,
+                window_events=summary.window_events,
+                window_alerts=summary.window_alerts,
+            )
+
+        return await asyncio.to_thread(_build_summary)
 
     @fastapi_app.websocket(f"{prefix}/ws/telemetry")
     async def websocket_telemetry_endpoint(websocket: WebSocket) -> None:
         rt: ApiRuntime = websocket.app.state.runtime
-        if not validate_websocket_origin(websocket):
+        if not validate_websocket_origin(websocket, settings=rt.settings):
             await websocket.close(code=1008, reason="Origin rejected")
             return
 
@@ -602,8 +703,9 @@ def create_app(
             rt.ws_manager.disconnect(websocket)
 
     @fastapi_app.get(f"{prefix}/events", response_model=list[DeviceEvent])
-    def list_events(
+    async def list_events(
         response: Response,
+        _actor: AuthDep,
         rt: RuntimeDep,
         limit: Annotated[int, Query(ge=1, le=2000)] = 100,
         offset: Annotated[int, Query(ge=0)] = 0,
@@ -611,21 +713,27 @@ def create_app(
         search: Annotated[str | None, Query()] = None,
         event_type: Annotated[str | None, Query()] = None,
     ) -> list[DeviceEvent]:
-        store = _active_event_store(rt)
-        total = store.count(severity=severity, search=search, event_type=event_type)
+        def _query() -> tuple[int, list[DeviceEvent]]:
+            store = _active_event_store(rt)
+            total = store.count(severity=severity, search=search, event_type=event_type)
+            rows = store.list_paginated(
+                limit=limit,
+                offset=offset,
+                severity=severity,
+                search=search,
+                event_type=event_type,
+            )
+            return total, rows
+
+        total, rows = await asyncio.to_thread(_query)
         response.headers["X-Total-Count"] = str(total)
-        return store.list_paginated(
-            limit=limit,
-            offset=offset,
-            severity=severity,
-            search=search,
-            event_type=event_type,
-        )
+        return rows
 
     @fastapi_app.get(f"{prefix}/events/integrity", response_model=EventsIntegrityResponse)
-    def verify_events_integrity(rt: RuntimeDep) -> EventsIntegrityResponse:
+    async def verify_events_integrity(_actor: AuthDep, rt: RuntimeDep) -> EventsIntegrityResponse:
         store = _active_event_store(rt)
-        return EventsIntegrityResponse(**store.verify_chain())
+        chain = await asyncio.to_thread(store.verify_chain)
+        return EventsIntegrityResponse(**chain)
 
     @fastapi_app.post(
         f"{prefix}/events",
@@ -637,9 +745,13 @@ def create_app(
         _actor: AuthDep,
         rt: RuntimeDep,
     ) -> DeviceEvent:
-        store = _active_event_store(rt)
-        added = store.add(event)
-        _persist_scan_if_completed(store, added)
+        def _persist() -> DeviceEvent:
+            store = _active_event_store(rt)
+            added_ev = store.add(event)
+            _persist_scan_if_completed(store, added_ev)
+            return added_ev
+
+        added = await asyncio.to_thread(_persist)
         await rt.broadcast_telemetry("event_added", added.model_dump(mode="json"))
 
         details = event.details or {}
@@ -694,15 +806,20 @@ def create_app(
                 status_code=400,
                 detail="Explicit confirmation required: pass ?confirm=true to clear event history.",
             )
-        store = _active_event_store(rt)
-        count = store.clear()
-        store.log_audit_action(
-            actor=actor,
-            action="events.clear",
-            target_type="events",
-            status="ok",
-            details={"deleted": count},
-        )
+
+        def _clear_sync() -> int:
+            store = _active_event_store(rt)
+            deleted_count = store.clear()
+            store.log_audit_action(
+                actor=actor,
+                action="events.clear",
+                target_type="events",
+                status="ok",
+                details={"deleted": deleted_count},
+            )
+            return deleted_count
+
+        count = await asyncio.to_thread(_clear_sync)
         await rt.broadcast_telemetry("events_cleared", {"deleted": count})
         return {"deleted": count}
 
@@ -715,7 +832,8 @@ def create_app(
         store = _active_event_store(rt)
         eng = _active_policy_engine(rt)
         if not is_enforceable_usb_device_id(req.device_id):
-            store.log_audit_action(
+            await asyncio.to_thread(
+                store.log_audit_action,
                 actor=actor,
                 action="device.block",
                 target_type="device",
@@ -728,29 +846,33 @@ def create_app(
                 detail=f"Refused: invalid or non-USB device_id '{req.device_id}'",
             )
 
-        mode = _sync_policy_mode(rt)
-        decision, block_event = eng.block_threat(
-            device_id=req.device_id,
-            reason=req.reason,
-            threat_type="user_containment_action",
-            details={"action": "blocked_by_user"},
-        )
-        if mode == PolicyMode.AUDIT_ONLY or decision.action == "audit_violation":
-            block_event.details["action_taken"] = "Logged (Audit Mode — Port Not Disabled)"
-        elif not decision.blocked_successfully:
-            block_event.details["action_taken"] = "Block Failed (Administrator Privileges Required)"
-        else:
-            block_event.details["action_taken"] = "Isolated & Disabled"
+        def _block_sync() -> tuple[PolicyMode, Any]:
+            synced_mode = _sync_policy_mode(rt)
+            blk_decision, block_event = eng.block_threat(
+                device_id=req.device_id,
+                reason=req.reason,
+                threat_type="user_containment_action",
+                details={"action": "blocked_by_user"},
+            )
+            if synced_mode == PolicyMode.AUDIT_ONLY or blk_decision.action == "audit_violation":
+                block_event.details["action_taken"] = "Logged (Audit Mode — Port Not Disabled)"
+            elif not blk_decision.blocked_successfully:
+                block_event.details["action_taken"] = "Block Failed (Administrator Privileges Required)"
+            else:
+                block_event.details["action_taken"] = "Isolated & Disabled"
 
-        store.add(block_event)
-        store.log_audit_action(
-            actor=actor,
-            action="device.block",
-            target_type="device",
-            target_id=req.device_id,
-            status="ok" if decision.blocked_successfully else ("audit_only" if mode == PolicyMode.AUDIT_ONLY else "elevation_required"),
-            details={"reason": req.reason, "blocked": decision.blocked_successfully, "mode": mode.value},
-        )
+            store.add(block_event)
+            store.log_audit_action(
+                actor=actor,
+                action="device.block",
+                target_type="device",
+                target_id=req.device_id,
+                status="ok" if blk_decision.blocked_successfully else ("audit_only" if synced_mode == PolicyMode.AUDIT_ONLY else "elevation_required"),
+                details={"reason": req.reason, "blocked": blk_decision.blocked_successfully, "mode": synced_mode.value},
+            )
+            return synced_mode, blk_decision
+
+        mode, decision = await asyncio.to_thread(_block_sync)
         await rt.broadcast_telemetry(
             "device_blocked",
             {"device_id": req.device_id, "reason": req.reason, "blocked": decision.blocked_successfully},
@@ -792,7 +914,8 @@ def create_app(
         wl_store = _active_whitelist_store(rt)
         eng = _active_policy_engine(rt)
         if not is_enforceable_usb_device_id(req.device_id):
-            store.log_audit_action(
+            await asyncio.to_thread(
+                store.log_audit_action,
                 actor=actor,
                 action="device.allow",
                 target_type="device",
@@ -805,34 +928,38 @@ def create_app(
                 detail=f"Refused: invalid or non-USB device_id '{req.device_id}'",
             )
 
-        wl_store.allow_device_session(req.device_id)
-        port_enabled, enable_msg = eng.unblock_device(req.device_id, reason=req.reason)
-        allow_event = DeviceEvent(
-            device_id=req.device_id,
-            source="user-decision",
-            severity=EventSeverity.INFO,
-            event_type="device.allowed",
-            details={
-                "action": "allowed_by_user",
-                "decision": "let_run",
-                "reason": req.reason,
-                "verdict": "SAFE",
-                "risk": "None (Authorized by User)",
-                "action_taken": "Allowed & Active" if port_enabled else "Allowed in Policy (Admin Required to Re-enable Port)",
-                "port_enabled": port_enabled,
-                "enforcement_message": enable_msg,
-                "summary": f"Device {req.device_id} was permitted to run by user.",
-            },
-        )
-        store.add(allow_event)
-        store.log_audit_action(
-            actor=actor,
-            action="device.allow",
-            target_type="device",
-            target_id=req.device_id,
-            status="ok",
-            details={"reason": req.reason, "port_enabled": port_enabled},
-        )
+        def _allow_sync() -> bool:
+            wl_store.allow_device_session(req.device_id)
+            enabled, enable_msg = eng.unblock_device(req.device_id, reason=req.reason)
+            allow_event = DeviceEvent(
+                device_id=req.device_id,
+                source="user-decision",
+                severity=EventSeverity.INFO,
+                event_type="device.allowed",
+                details={
+                    "action": "allowed_by_user",
+                    "decision": "let_run",
+                    "reason": req.reason,
+                    "verdict": "SAFE",
+                    "risk": "None (Authorized by User)",
+                    "action_taken": "Allowed & Active" if enabled else "Allowed in Policy (Admin Required to Re-enable Port)",
+                    "port_enabled": enabled,
+                    "enforcement_message": enable_msg,
+                    "summary": f"Device {req.device_id} was permitted to run by user.",
+                },
+            )
+            store.add(allow_event)
+            store.log_audit_action(
+                actor=actor,
+                action="device.allow",
+                target_type="device",
+                target_id=req.device_id,
+                status="ok",
+                details={"reason": req.reason, "port_enabled": enabled},
+            )
+            return enabled
+
+        port_enabled = await asyncio.to_thread(_allow_sync)
         await rt.broadcast_telemetry("device_allowed", {"device_id": req.device_id, "reason": req.reason})
         return {
             "status": "allowed",
@@ -842,13 +969,13 @@ def create_app(
         }
 
     @fastapi_app.get(f"{prefix}/devices/connected")
-    def list_connected_devices(rt: RuntimeDep) -> list[dict[str, Any]]:
+    async def list_connected_devices(_actor: AuthDep, rt: RuntimeDep) -> list[dict[str, Any]]:
         """Return live inventory of physically connected USB devices."""
-        devs = get_connected_usb_devices(rt)
+        devs = await asyncio.to_thread(get_connected_usb_devices, rt)
         return [_event_for(d, connected=True).model_dump(mode="json") for d in devs.values()]
 
     @fastapi_app.post(f"{prefix}/devices/scan", dependencies=[_RL_DEVICES_SCAN])
-    def scan_and_sync_connected_devices(
+    async def scan_and_sync_connected_devices(
         actor: AuthDep,
         rt: RuntimeDep,
     ) -> dict[str, Any]:
@@ -856,24 +983,28 @@ def create_app(
         if os.name != "nt" and not sys.platform.startswith("linux"):
             return {"status": "unsupported", "detail": "Hardware device scan only supported on Windows and Linux hosts"}
 
-        store = _active_event_store(rt)
-        devs = get_connected_usb_devices(rt)
-        existing_events = store.list(limit=500)
-        existing_ids = {e.device_id for e in existing_events if e.event_type == "device.connected"}
-        added = 0
-        for d in devs.values():
-            if d.device_id not in existing_ids:
-                ev = _event_for(d, connected=True)
-                store.add(ev)
-                added += 1
+        def _sync_inventory() -> tuple[dict[str, UsbDevice], int]:
+            store = _active_event_store(rt)
+            devs = get_connected_usb_devices(rt)
+            existing_events = store.list(limit=500)
+            existing_ids = {e.device_id for e in existing_events if e.event_type == "device.connected"}
+            added = 0
+            for d in devs.values():
+                if d.device_id not in existing_ids:
+                    ev = _event_for(d, connected=True)
+                    store.add(ev)
+                    added += 1
 
-        store.log_audit_action(
-            actor=actor,
-            action="devices.scan",
-            target_type="device_inventory",
-            status="ok",
-            details={"connected_count": len(devs), "added_count": added},
-        )
+            store.log_audit_action(
+                actor=actor,
+                action="devices.scan",
+                target_type="device_inventory",
+                status="ok",
+                details={"connected_count": len(devs), "added_count": added},
+            )
+            return devs, added
+
+        devs, added = await asyncio.to_thread(_sync_inventory)
         return {
             "status": "ok",
             "connected_count": len(devs),
@@ -891,9 +1022,9 @@ def create_app(
         }
 
     @fastapi_app.get(f"{prefix}/scanner/rules")
-    def list_scanner_rules() -> dict[str, Any]:
+    def list_scanner_rules(_actor: AuthDep, rt: RuntimeDep) -> dict[str, Any]:
         """Return active YARA-X rules and hash IOC database metadata."""
-        engine = SignatureEngine()
+        engine = rt.signature_engine
         return {
             "engine_mode": "yara-x + heuristics" if engine.yara_x_active else "heuristics",
             "yara_x_active": engine.yara_x_active,
@@ -912,73 +1043,71 @@ def create_app(
         """Scan verified mounted removable USB storage volumes with YARA-X, entropy & hashing."""
         store = _active_event_store(rt)
         svc = _active_storage_scan_service(rt)
-        mounted_volumes = _normalize_mounted_volumes(get_mounted_usb_volumes())
+        def _resolve_and_scan() -> tuple[list[dict[str, Any]], list[DeviceEvent], str | None]:
+            resolved_mounted = _resolve_mounted_volumes(rt)
+            targets: list[tuple[str, str]] = []
+            if req and req.volume_path:
+                raw_req_path = Path(req.volume_path)
+                if ".." in raw_req_path.parts:
+                    raise HTTPException(status_code=400, detail="Path traversal sequence '..' is forbidden")
+                if not raw_req_path.exists() or not raw_req_path.is_dir():
+                    raise HTTPException(status_code=400, detail=f"Storage volume path not accessible: {req.volume_path}")
+                if _is_reparse_point(raw_req_path):
+                    raise HTTPException(status_code=403, detail="Symlink or reparse point scan target refused")
 
-        if req and req.device_id and not is_enforceable_usb_device_id(req.device_id):
-            raise HTTPException(
-                status_code=400,
-                detail=f"Refused: invalid or non-USB device_id '{req.device_id}'",
+                resolved_target = raw_req_path.resolve(strict=True)
+                matching = [
+                    (dev_id, root_path)
+                    for dev_id, root_path in resolved_mounted
+                    if resolved_target == root_path or resolved_target.is_relative_to(root_path)
+                ]
+                if not matching:
+                    store.log_audit_action(
+                        actor=actor,
+                        action="storage.scan",
+                        target_type="volume",
+                        target_id=str(resolved_target),
+                        status="forbidden",
+                        details={"reason": "Requested path is not inside a mounted removable USB volume"},
+                    )
+                    raise HTTPException(
+                        status_code=403,
+                        detail=f"Forbidden: '{req.volume_path}' is not inside a verified mounted removable USB volume.",
+                    )
+                matched_dev_id, _ = max(matching, key=lambda item: len(item[1].parts))
+                dev_id = req.device_id or matched_dev_id
+                targets.append((dev_id, str(resolved_target)))
+            else:
+                for dev_id, vol_root in resolved_mounted:
+                    if req and req.device_id and dev_id.casefold() != req.device_id.casefold():
+                        continue
+                    targets.append((dev_id, str(vol_root)))
+
+            scanned: list[dict[str, Any]] = []
+            with rt.scan_mutex:
+                rt.scan_sink.clear_pending()
+                for dev_id, vol_path in targets:
+                    details = svc.scan_volume_now(dev_id, vol_path)
+                    if details:
+                        scanned.append({"device_id": dev_id, "volume_path": vol_path, **details})
+                drained = rt.scan_sink.drain_pending()
+
+            target_audit = targets[0][1] if targets else None
+            store.log_audit_action(
+                actor=actor,
+                action="storage.scan",
+                target_type="volume",
+                target_id=target_audit,
+                status="ok",
+                details={"volumes_scanned": len(scanned)},
             )
+            return scanned, drained, target_audit
 
-        targets: list[tuple[str, str]] = []
-        if req and req.volume_path:
-            raw_req_path = Path(req.volume_path)
-            if ".." in raw_req_path.parts:
-                raise HTTPException(status_code=400, detail="Path traversal sequence '..' is forbidden")
-            if not raw_req_path.exists() or not raw_req_path.is_dir():
-                raise HTTPException(status_code=400, detail=f"Storage volume path not accessible: {req.volume_path}")
-            if _is_reparse_point(raw_req_path):
-                raise HTTPException(status_code=403, detail="Symlink or reparse point scan target refused")
+        results, pending_events, _ = await asyncio.to_thread(_resolve_and_scan)
 
-            resolved_target = raw_req_path.resolve(strict=True)
-            matching = [
-                (dev_id, root_path)
-                for dev_id, root_path in mounted_volumes
-                if resolved_target == root_path or resolved_target.is_relative_to(root_path)
-            ]
-            if not matching:
-                store.log_audit_action(
-                    actor=actor,
-                    action="storage.scan",
-                    target_type="volume",
-                    target_id=str(resolved_target),
-                    status="forbidden",
-                    details={"reason": "Requested path is not inside a mounted removable USB volume"},
-                )
-                raise HTTPException(
-                    status_code=403,
-                    detail=f"Forbidden: '{req.volume_path}' is not inside a verified mounted removable USB volume.",
-                )
-            matched_dev_id, _ = max(matching, key=lambda item: len(item[1].parts))
-            dev_id = req.device_id or matched_dev_id
-            targets.append((dev_id, str(resolved_target)))
-        else:
-            for dev_id, vol_root in mounted_volumes:
-                if req and req.device_id and dev_id.casefold() != req.device_id.casefold():
-                    continue
-                targets.append((dev_id, str(vol_root)))
-
-        results: list[dict[str, Any]] = []
-        rt.scan_sink.pending_broadcasts.clear()
-        for dev_id, vol_path in targets:
-            details = svc.scan_volume_now(dev_id, vol_path)
-            if details:
-                results.append({"device_id": dev_id, "volume_path": vol_path, **details})
-
-        pending_events = list(rt.scan_sink.pending_broadcasts)
-        rt.scan_sink.pending_broadcasts.clear()
         for ev in pending_events:
             await rt.broadcast_telemetry("event_added", ev.model_dump(mode="json"))
         _emit_post_scan_notifications(pending_events)
-
-        store.log_audit_action(
-            actor=actor,
-            action="storage.scan",
-            target_type="volume",
-            target_id=targets[0][1] if targets else None,
-            status="ok",
-            details={"volumes_scanned": len(results)},
-        )
 
         return {
             "status": "ok",
@@ -991,7 +1120,8 @@ def create_app(
         }
 
     @fastapi_app.get(f"{prefix}/storage/results", response_model=StorageResultsResponse)
-    def get_storage_results(
+    async def get_storage_results(
+        _actor: AuthDep,
         rt: RuntimeDep,
         scan_id: Annotated[str | None, Query()] = None,
         device_id: Annotated[str | None, Query()] = None,
@@ -1000,27 +1130,31 @@ def create_app(
         files_limit: Annotated[int, Query(ge=1, le=2000)] = 200,
         offset: Annotated[int, Query(ge=0)] = 0,
     ) -> StorageResultsResponse:
-        store = _active_event_store(rt)
-        return StorageResultsResponse(
-            scans=store.list_file_scans(device_id=device_id, limit=scans_limit, offset=offset),
-            file_analyses=store.list_file_analyses(
-                scan_id=scan_id,
-                device_id=device_id,
-                min_risk_score=min_risk_score,
-                limit=files_limit,
-                offset=offset,
-            ),
-        )
+        def _query() -> StorageResultsResponse:
+            store = _active_event_store(rt)
+            return StorageResultsResponse(
+                scans=store.list_file_scans(device_id=device_id, limit=scans_limit, offset=offset),
+                file_analyses=store.list_file_analyses(
+                    scan_id=scan_id,
+                    device_id=device_id,
+                    min_risk_score=min_risk_score,
+                    limit=files_limit,
+                    offset=offset,
+                ),
+            )
+
+        return await asyncio.to_thread(_query)
 
     @fastapi_app.get(f"{prefix}/quarantine")
-    def list_quarantine_records(
+    async def list_quarantine_records(
         _actor: AuthDep,
         rt: RuntimeDep,
         status: Annotated[str | None, Query()] = None,
         limit: Annotated[int, Query(ge=1, le=1000)] = 200,
     ) -> list[dict[str, Any]]:
         vault = _active_quarantine_vault(rt)
-        return [rec.model_dump(mode="json") for rec in vault.list_records(status=status, limit=limit)]
+        records = await asyncio.to_thread(vault.list_records, status=status, limit=limit)
+        return [rec.model_dump(mode="json") for rec in records]
 
     @fastapi_app.post(f"{prefix}/quarantine", status_code=201, dependencies=[_RL_QUARANTINE_CREATE])
     async def isolate_file_to_quarantine(
@@ -1034,7 +1168,7 @@ def create_app(
         if not is_enforceable_usb_device_id(req.device_id):
             raise HTTPException(status_code=400, detail=f"Invalid or non-USB device_id: '{req.device_id}'")
 
-        mounted = _normalize_mounted_volumes(get_mounted_usb_volumes())
+        mounted = await asyncio.to_thread(_resolve_mounted_volumes, rt)
         allowed_roots = [root for _, root in mounted]
         if not allowed_roots:
             raise HTTPException(status_code=403, detail="No mounted removable USB volumes detected to authorize quarantine")
@@ -1042,7 +1176,8 @@ def create_app(
         vault = _active_quarantine_vault(rt)
         store = _active_event_store(rt)
         try:
-            record = vault.quarantine_file(
+            record = await asyncio.to_thread(
+                vault.quarantine_file,
                 source_path=req.source_path,
                 allowed_roots=allowed_roots,
                 device_id=req.device_id,
@@ -1079,7 +1214,7 @@ def create_app(
                 "suppress_toast": True,
             },
         )
-        store.add(ev)
+        await asyncio.to_thread(store.add, ev)
         await rt.broadcast_telemetry("quarantine_updated", record.model_dump(mode="json"))
         return record.model_dump(mode="json")
 
@@ -1088,16 +1223,24 @@ def create_app(
         record_id: str,
         actor: AuthDep,
         rt: RuntimeDep,
+        req: QuarantineRestoreRequest | None = None,
     ) -> dict[str, Any]:
-        mounted = _normalize_mounted_volumes(get_mounted_usb_volumes())
+        mounted = await asyncio.to_thread(_resolve_mounted_volumes, rt)
         allowed_roots = [root for _, root in mounted]
         if not allowed_roots:
             raise HTTPException(status_code=403, detail="No mounted removable USB volumes detected to authorize restore")
 
         vault = _active_quarantine_vault(rt)
         store = _active_event_store(rt)
+        target_dir = req.target_dir if req and req.target_dir else None
         try:
-            record = vault.restore_file(record_id, allowed_roots=allowed_roots, actor=actor)
+            record = await asyncio.to_thread(
+                vault.restore_file,
+                record_id,
+                allowed_roots=allowed_roots,
+                target_dir=target_dir,
+                actor=actor,
+            )
         except FileNotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except FileExistsError as exc:
@@ -1109,7 +1252,7 @@ def create_app(
             low = detail.lower()
             if "not found" in low:
                 raise HTTPException(status_code=404, detail=detail) from exc
-            if "outside allowed" in low or "outside the configured" in low or "reparse" in low:
+            if "outside allowed" in low or "outside the configured" in low or "reparse" in low or "unsafe alternate" in low:
                 raise HTTPException(status_code=403, detail=detail) from exc
             raise HTTPException(status_code=409 if "cannot be restored" in low else 400, detail=detail) from exc
 
@@ -1126,7 +1269,7 @@ def create_app(
                 "suppress_toast": True,
             },
         )
-        store.add(ev)
+        await asyncio.to_thread(store.add, ev)
         await rt.broadcast_telemetry("quarantine_updated", record.model_dump(mode="json"))
         return record.model_dump(mode="json")
 
@@ -1139,7 +1282,7 @@ def create_app(
         vault = _active_quarantine_vault(rt)
         store = _active_event_store(rt)
         try:
-            record = vault.delete_record(record_id, actor=actor)
+            record = await asyncio.to_thread(vault.delete_record, record_id, actor=actor)
         except ValueError as exc:
             detail = str(exc)
             low = detail.lower()
@@ -1162,26 +1305,54 @@ def create_app(
                 "suppress_toast": True,
             },
         )
-        store.add(ev)
+        await asyncio.to_thread(store.add, ev)
         await rt.broadcast_telemetry("quarantine_updated", record.model_dump(mode="json"))
         return record.model_dump(mode="json")
 
     @fastapi_app.get(f"{prefix}/audit")
-    def list_audit_records(
+    async def list_audit_records(
         _actor: AuthDep,
         rt: RuntimeDep,
         limit: Annotated[int, Query(ge=1, le=1000)] = 100,
         offset: Annotated[int, Query(ge=0)] = 0,
     ) -> list[dict[str, Any]]:
         store = _active_event_store(rt)
-        return store.list_audit_log(limit=limit, offset=offset)
+        return await asyncio.to_thread(store.list_audit_log, limit=limit, offset=offset)
+
+    @fastapi_app.get(f"{prefix}/database/backups", response_model=list[DatabaseBackupItem])
+    async def list_database_backups(_actor: AuthDep, rt: RuntimeDep) -> list[DatabaseBackupItem]:
+        def _collect() -> list[DatabaseBackupItem]:
+            backups_dir = (rt.settings.data_dir / "backups").resolve()
+            if not backups_dir.is_dir():
+                return []
+            store = _active_event_store(rt)
+            mgr = DatabaseBackupManager(store.database_path)
+            items: list[DatabaseBackupItem] = []
+            for path in sorted(backups_dir.glob("*.db"), key=lambda p: p.stat().st_mtime, reverse=True):
+                if path.is_symlink() or not path.is_file():
+                    continue
+                verify = mgr.verify_database(path, read_only=True)
+                stat_res = path.stat()
+                items.append(
+                    DatabaseBackupItem(
+                        filename=path.name,
+                        path=str(path),
+                        size_bytes=stat_res.st_size,
+                        modified_at=datetime.fromtimestamp(stat_res.st_mtime, tz=UTC),
+                        schema_version=int(verify["schema_version"]),
+                        integrity=str(verify["integrity"]),
+                    )
+                )
+            return items
+
+        return await asyncio.to_thread(_collect)
 
     @fastapi_app.post(
         f"{prefix}/database/backup",
         response_model=DatabaseBackupResponse,
         dependencies=[_RL_DATABASE_BACKUP],
     )
-    def create_database_backup(
+    async def create_database_backup(
         actor: AuthDep,
         rt: RuntimeDep,
         req: DatabaseBackupRequest | None = None,
@@ -1189,31 +1360,17 @@ def create_app(
         store = _active_event_store(rt)
         backups_dir = (rt.settings.data_dir / "backups").resolve()
         backups_dir.mkdir(parents=True, exist_ok=True)
+        dest = _resolve_safe_backup_path(backups_dir, req.filename if req else None)
 
-        if req and req.filename:
-            candidate_name = req.filename.strip()
-            if (
-                not candidate_name
-                or "/" in candidate_name
-                or "\\" in candidate_name
-                or ".." in candidate_name
-                or Path(candidate_name).name != candidate_name
-            ):
-                raise HTTPException(status_code=400, detail="Invalid backup filename")
-            if not candidate_name.endswith(".db"):
-                candidate_name = f"{candidate_name}.db"
-        else:
-            stamp = datetime.now(UTC).strftime("%Y%m%d_%H%M%S")
-            candidate_name = f"usb_analyzer_backup_{stamp}.db"
+        def _backup() -> tuple[Path, dict[str, Any]]:
+            mgr = DatabaseBackupManager(store.database_path)
+            backup_path = mgr.create_backup(dest)
+            verify = mgr.verify_database(backup_path, read_only=True)
+            return backup_path, verify
 
-        dest = (backups_dir / candidate_name).resolve()
-        if dest.parent != backups_dir:
-            raise HTTPException(status_code=400, detail="Backup destination escapes backups directory")
-
-        mgr = DatabaseBackupManager(store.database_path)
-        backup_path = mgr.create_backup(dest)
-        verify = mgr.verify_database(backup_path)
-        store.log_audit_action(
+        backup_path, verify = await asyncio.to_thread(_backup)
+        await asyncio.to_thread(
+            store.log_audit_action,
             actor=actor,
             action="database.backup",
             target_type="database",
@@ -1230,12 +1387,84 @@ def create_app(
             size_bytes=backup_path.stat().st_size,
         )
 
+    @fastapi_app.post(
+        f"{prefix}/database/restore",
+        response_model=DatabaseRestoreResponse,
+        dependencies=[_RL_DATABASE_BACKUP],
+    )
+    async def restore_database_backup(
+        req: DatabaseRestoreRequest,
+        actor: AuthDep,
+        rt: RuntimeDep,
+    ) -> DatabaseRestoreResponse:
+        store = _active_event_store(rt)
+        backups_dir = (rt.settings.data_dir / "backups").resolve()
+        source_path = _resolve_safe_backup_path(backups_dir, req.filename, require_explicit=True)
+        if not source_path.is_file():
+            raise HTTPException(status_code=404, detail=f"Backup file not found: {source_path.name}")
+
+        def _restore() -> tuple[dict[str, Any], int]:
+            mgr = DatabaseBackupManager(store.database_path)
+            mgr.restore_backup(source_path)
+            verify_res = mgr.verify_database(store.database_path)
+            _sync_policy_mode(rt)
+            store.log_audit_action(
+                actor=actor,
+                action="database.restore",
+                target_type="database",
+                target_id=source_path.name,
+                status="ok",
+                details=verify_res,
+            )
+            return verify_res, store.count()
+
+        try:
+            verify, total_after_restore = await asyncio.to_thread(_restore)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+        await rt.broadcast_telemetry("telemetry_update", {"restored_from": source_path.name})
+        return DatabaseRestoreResponse(
+            status="ok",
+            restored_from=source_path.name,
+            schema_version=int(verify["schema_version"]),
+            integrity=str(verify["integrity"]),
+            event_count=total_after_restore,
+        )
+
+    @fastapi_app.post(
+        f"{prefix}/system/retention/purge",
+        response_model=RetentionPurgeResponse,
+        dependencies=[_RL_EVENTS_CLEAR],
+    )
+    async def purge_events_by_retention(
+        req: RetentionPurgeRequest,
+        actor: AuthDep,
+        rt: RuntimeDep,
+    ) -> RetentionPurgeResponse:
+        store = _active_event_store(rt)
+
+        def _purge_sync() -> int:
+            deleted_rows = store.purge_older_than(req.days)
+            store.log_audit_action(
+                actor=actor,
+                action="events.retention_purge",
+                target_type="events",
+                status="ok",
+                details={"deleted": deleted_rows, "retention_days": req.days},
+            )
+            return deleted_rows
+
+        deleted = await asyncio.to_thread(_purge_sync)
+        await rt.broadcast_telemetry("telemetry_update", {"retention_purged": deleted, "days": req.days})
+        return RetentionPurgeResponse(status="ok", deleted_events=deleted, retention_days=req.days)
+
     @fastapi_app.get(
         f"{prefix}/policy/whitelist",
         response_model=list[WhitelistEntry],
     )
-    def list_whitelist(rt: RuntimeDep) -> list[WhitelistEntry]:
-        return _active_whitelist_store(rt).list()
+    async def list_whitelist(_actor: AuthDep, rt: RuntimeDep) -> list[WhitelistEntry]:
+        return await asyncio.to_thread(_active_whitelist_store(rt).list)
 
     @fastapi_app.post(
         f"{prefix}/policy/whitelist",
@@ -1248,7 +1477,7 @@ def create_app(
         _actor: AuthDep,
         rt: RuntimeDep,
     ) -> WhitelistEntry:
-        added = _active_whitelist_store(rt).add(entry)
+        added = await asyncio.to_thread(_active_whitelist_store(rt).add, entry)
         await rt.broadcast_telemetry("whitelist_updated")
         return added
 
@@ -1262,18 +1491,22 @@ def create_app(
         _actor: AuthDep,
         rt: RuntimeDep,
     ) -> None:
-        if not _active_whitelist_store(rt).remove(entry_id):
+        removed = await asyncio.to_thread(_active_whitelist_store(rt).remove, entry_id)
+        if not removed:
             raise HTTPException(status_code=404, detail="Whitelist entry not found")
         await rt.broadcast_telemetry("whitelist_updated")
 
     @fastapi_app.get(f"{prefix}/policy/status")
-    def get_policy_status(rt: RuntimeDep) -> dict[str, object]:
-        mode = _sync_policy_mode(rt)
-        entries = _active_whitelist_store(rt).list()
-        return {
-            "mode": mode.value,
-            "whitelist_count": len(entries),
-        }
+    async def get_policy_status(_actor: AuthDep, rt: RuntimeDep) -> dict[str, object]:
+        def _status() -> dict[str, object]:
+            mode = _sync_policy_mode(rt)
+            entries = _active_whitelist_store(rt).list()
+            return {
+                "mode": mode.value,
+                "whitelist_count": len(entries),
+            }
+
+        return await asyncio.to_thread(_status)
 
     @fastapi_app.post(f"{prefix}/policy/mode", dependencies=[_RL_POLICY_MODE])
     async def update_policy_mode(
@@ -1284,7 +1517,7 @@ def create_app(
         global current_policy_mode
         wl_store = _active_whitelist_store(rt)
         eng = _active_policy_engine(rt)
-        updated_mode = wl_store.set_policy_mode(req.mode)
+        updated_mode = await asyncio.to_thread(wl_store.set_policy_mode, req.mode)
         rt.current_policy_mode = updated_mode
         eng.mode = updated_mode
         if rt.is_default_runtime:
@@ -1293,19 +1526,22 @@ def create_app(
         return {"mode": updated_mode.value}
 
     @fastapi_app.get(f"{prefix}/reports/incident/pdf")
-    def export_incident_report_pdf(rt: RuntimeDep) -> Response:
-        store = _active_event_store(rt)
-        wl_store = _active_whitelist_store(rt)
-        live_mode = _sync_policy_mode(rt)
-        total_events = store.count()
-        events = store.list(limit=500)
-        whitelist = wl_store.list()
-        pdf_bytes = generate_incident_pdf(
-            events=events,
-            whitelist=whitelist,
-            policy_mode=live_mode.value,
-            total_event_count=total_events,
-        )
+    async def export_incident_report_pdf(_actor: AuthDep, rt: RuntimeDep) -> Response:
+        def _render_pdf() -> bytes:
+            store = _active_event_store(rt)
+            wl_store = _active_whitelist_store(rt)
+            live_mode = _sync_policy_mode(rt)
+            total_events = store.count()
+            events = store.list(limit=500)
+            whitelist = wl_store.list()
+            return generate_incident_pdf(
+                events=events,
+                whitelist=whitelist,
+                policy_mode=live_mode.value,
+                total_event_count=total_events,
+            )
+
+        pdf_bytes = await asyncio.to_thread(_render_pdf)
         return Response(
             content=pdf_bytes,
             media_type="application/pdf",
@@ -1313,222 +1549,207 @@ def create_app(
         )
 
     @fastapi_app.get(f"{prefix}/reports/events.csv")
-    def export_events_csv(rt: RuntimeDep) -> Response:
-        store = _active_event_store(rt)
-        events = store.list(limit=2000)
-        output = io.StringIO()
-        output.write("\ufeff")
-        writer = csv.writer(output)
-        writer.writerow([
-            "Event ID",
-            "Record Type",
-            "Timestamp (UTC)",
-            "Severity",
-            "Verdict",
-            "Event Type",
-            "Subsystem Source",
-            "Device Name",
-            "Device ID",
-            "Vendor ID",
-            "Product ID",
-            "Serial Number",
-            "Volume / File Path",
-            "File Type",
-            "Entropy (b/B)",
-            "Risk Score",
-            "SHA-256",
-            "MD5",
-            "Indicators / YARA Rules",
-            "Reason / Risk",
-            "Action Taken",
-            "Details JSON",
-        ])
-        identity_lookup = build_device_identity_lookup(events)
-        for ev in events:
-            details = ev.details or {}
-            verdict, reason, action = classify_event_verdict(ev)
-            vid, pid, serial = extract_usb_ids(ev.device_id, details)
-            dev_name = extract_device_name(ev.device_id, details)
-            if vid == "N/A" or pid == "N/A":
-                base_sn = serial.split("&")[0].lower() if serial != "N/A" else ""
-                fallback = identity_lookup.get(ev.device_id.lower()) or (
-                    identity_lookup.get(f"sn:{base_sn}") if base_sn else None
-                )
-                if fallback:
-                    fb_name, fb_vid, fb_pid, fb_serial = fallback
-                    if dev_name in ("USB Mass Storage Drive", "USB Peripheral", "USB HID Peripheral"):
-                        dev_name = fb_name
-                    if vid == "N/A":
-                        vid = fb_vid
-                    if pid == "N/A":
-                        pid = fb_pid
-                    if fb_serial != "N/A" and "&" in serial:
-                        serial = fb_serial
-            vol_or_path = str(details.get("volume_path") or details.get("mount_point") or details.get("path") or "")
-
-            ev_file_type = str(details.get("file_type") or "")
-            ev_entropy = f"{float(details['entropy']):.2f}" if "entropy" in details else ""
-            ev_risk = ""
-            if "risk_score" in details:
-                ev_risk = f"{int(details['risk_score'])}/100"
-            elif ev.event_type == "scan.completed" and "max_risk_score" in details:
-                ev_risk = f"{int(details['max_risk_score'])}/100"
-
-            ev_sha256 = str(details.get("sha256") or "")
-            ev_md5 = str(details.get("md5") or "")
-            if ev.event_type == "scan.completed":
-                ev_indicators = (
-                    f"Scanned {int(details.get('files_scanned', 0))}, "
-                    f"Flagged {int(details.get('flagged_count', 0))}"
-                )
-            elif isinstance(details.get("flags"), list):
-                ev_indicators = ", ".join(str(x) for x in details["flags"])
-            elif isinstance(details.get("flagged_files"), list):
-                ev_indicators = "; ".join(str(x) for x in details["flagged_files"])
-            else:
-                ev_indicators = ""
-
+    async def export_events_csv(_actor: AuthDep, rt: RuntimeDep) -> Response:
+        def _render_csv() -> str:
+            store = _active_event_store(rt)
+            events = store.list(limit=2000)
+            output = io.StringIO()
+            output.write("\ufeff")
+            writer = csv.writer(output)
             writer.writerow([
-                csv_safe_cell(ev.id),
-                "EVENT",
-                csv_safe_cell(ev.time.isoformat()),
-                csv_safe_cell(ev.severity.value.upper()),
-                csv_safe_cell(verdict),
-                csv_safe_cell(ev.event_type),
-                csv_safe_cell(ev.source),
-                csv_safe_cell(dev_name),
-                csv_safe_cell(ev.device_id),
-                csv_safe_cell(vid),
-                csv_safe_cell(pid),
-                csv_safe_cell(serial),
-                csv_safe_cell(vol_or_path),
-                csv_safe_cell(ev_file_type),
-                csv_safe_cell(ev_entropy),
-                csv_safe_cell(ev_risk),
-                csv_safe_cell(ev_sha256),
-                csv_safe_cell(ev_md5),
-                csv_safe_cell(ev_indicators),
-                csv_safe_cell(reason),
-                csv_safe_cell(action),
-                csv_safe_cell(json.dumps(details, sort_keys=True)),
+                "Event ID",
+                "Record Type",
+                "Timestamp (UTC)",
+                "Severity",
+                "Verdict",
+                "Event Type",
+                "Subsystem Source",
+                "Device Name",
+                "Device ID",
+                "Vendor ID",
+                "Product ID",
+                "Serial Number",
+                "Volume / File Path",
+                "File Type",
+                "Entropy (b/B)",
+                "Risk Score",
+                "SHA-256",
+                "MD5",
+                "Indicators / YARA Rules",
+                "Reason / Risk",
+                "Action Taken",
+                "Details JSON",
             ])
-
-            if ev.event_type == "scan.completed":
-                analyses = details.get("file_analyses") or details.get("flagged") or []
-                if isinstance(analyses, list):
-                    sorted_files = sorted(
-                        (f for f in analyses if isinstance(f, dict)),
-                        key=lambda item: (-int(item.get("risk_score", 0)), str(item.get("path", ""))),
+            identity_lookup = build_device_identity_lookup(events)
+            for ev in events:
+                details = ev.details or {}
+                verdict, reason, action = classify_event_verdict(ev)
+                vid, pid, serial = extract_usb_ids(ev.device_id, details)
+                dev_name = extract_device_name(ev.device_id, details)
+                if vid == "N/A" or pid == "N/A":
+                    base_sn = serial.split("&")[0].lower() if serial != "N/A" else ""
+                    fallback = identity_lookup.get(ev.device_id.lower()) or (
+                        identity_lookup.get(f"sn:{base_sn}") if base_sn else None
                     )
-                    clean_vol = vol_or_path.rstrip("\\/")
-                    for item in sorted_files:
-                        score = int(item.get("risk_score", 0))
-                        fverdict = (
-                            "CRITICAL" if score >= 80
-                            else ("HIGH" if score >= 50 else ("SUSPICIOUS" if score >= 20 else "CLEAN"))
-                        )
-                        fsev = "CRITICAL" if score >= 50 else ("WARNING" if score >= 20 else "INFO")
-                        meta = item.get("metadata") or {}
-                        ftype = str(item.get("file_type") or "Unknown")
-                        if meta.get("extension_mismatch"):
-                            ftype = f"{ftype} [Mismatch: {meta.get('extension', '')}]"
-                        fpath = str(item.get("path") or "")
-                        full_loc = f"{clean_vol}\\{fpath}" if clean_vol and fpath else (fpath or vol_or_path)
-                        flags = [str(x) for x in (item.get("flags") or [])]
-                        freason = "; ".join(flags) if flags else "Clean storage file"
-                        writer.writerow([
-                            csv_safe_cell(ev.id),
-                            "FILE",
-                            csv_safe_cell(ev.time.isoformat()),
-                            csv_safe_cell(fsev),
-                            csv_safe_cell(fverdict),
-                            "storage.file_analysis",
-                            "storage-scanner",
-                            csv_safe_cell(dev_name),
-                            csv_safe_cell(ev.device_id),
-                            csv_safe_cell(vid),
-                            csv_safe_cell(pid),
-                            csv_safe_cell(serial),
-                            csv_safe_cell(full_loc),
-                            csv_safe_cell(ftype),
-                            csv_safe_cell(f"{float(item.get('entropy', 0.0)):.2f}"),
-                            csv_safe_cell(f"{score}/100"),
-                            csv_safe_cell(item.get("sha256") or ""),
-                            csv_safe_cell(item.get("md5") or ""),
-                            csv_safe_cell(", ".join(flags)),
-                            csv_safe_cell(freason),
-                            "FLAGGED" if score >= 20 else "CLEAN",
-                            csv_safe_cell(json.dumps(meta, sort_keys=True)),
-                        ])
+                    if fallback:
+                        fb_name, fb_vid, fb_pid, fb_serial = fallback
+                        if dev_name in ("USB Mass Storage Drive", "USB Peripheral", "USB HID Peripheral"):
+                            dev_name = fb_name
+                        if vid == "N/A":
+                            vid = fb_vid
+                        if pid == "N/A":
+                            pid = fb_pid
+                        if fb_serial != "N/A" and "&" in serial:
+                            serial = fb_serial
+                vol_or_path = str(details.get("volume_path") or details.get("mount_point") or details.get("path") or "")
 
+                ev_file_type = str(details.get("file_type") or "")
+                ev_entropy = f"{float(details['entropy']):.2f}" if "entropy" in details else ""
+                ev_risk = ""
+                if "risk_score" in details:
+                    ev_risk = f"{int(details['risk_score'])}/100"
+                elif ev.event_type == "scan.completed" and "max_risk_score" in details:
+                    ev_risk = f"{int(details['max_risk_score'])}/100"
+
+                ev_sha256 = str(details.get("sha256") or "")
+                ev_md5 = str(details.get("md5") or "")
+                if ev.event_type == "scan.completed":
+                    ev_indicators = (
+                        f"Scanned {int(details.get('files_scanned', 0))}, "
+                        f"Flagged {int(details.get('flagged_count', 0))}"
+                    )
+                elif isinstance(details.get("flags"), list):
+                    ev_indicators = ", ".join(str(x) for x in details["flags"])
+                elif isinstance(details.get("flagged_files"), list):
+                    ev_indicators = "; ".join(str(x) for x in details["flagged_files"])
+                else:
+                    ev_indicators = ""
+
+                writer.writerow([
+                    csv_safe_cell(ev.id),
+                    "EVENT",
+                    csv_safe_cell(ev.time.isoformat()),
+                    csv_safe_cell(ev.severity.value.upper()),
+                    csv_safe_cell(verdict),
+                    csv_safe_cell(ev.event_type),
+                    csv_safe_cell(ev.source),
+                    csv_safe_cell(dev_name),
+                    csv_safe_cell(ev.device_id),
+                    csv_safe_cell(vid),
+                    csv_safe_cell(pid),
+                    csv_safe_cell(serial),
+                    csv_safe_cell(vol_or_path),
+                    csv_safe_cell(ev_file_type),
+                    csv_safe_cell(ev_entropy),
+                    csv_safe_cell(ev_risk),
+                    csv_safe_cell(ev_sha256),
+                    csv_safe_cell(ev_md5),
+                    csv_safe_cell(ev_indicators),
+                    csv_safe_cell(reason),
+                    csv_safe_cell(action),
+                    csv_safe_cell(json.dumps(details, sort_keys=True)),
+                ])
+
+                if ev.event_type == "scan.completed":
+                    analyses = details.get("file_analyses") or details.get("flagged") or []
+                    if isinstance(analyses, list):
+                        sorted_files = sorted(
+                            (f for f in analyses if isinstance(f, dict)),
+                            key=lambda item: (-int(item.get("risk_score", 0)), str(item.get("path", ""))),
+                        )
+                        for item in sorted_files:
+                            writer.writerow(
+                                format_scan_file_csv_row(
+                                    event_id=ev.id,
+                                    timestamp_iso=ev.time.isoformat(),
+                                    dev_name=dev_name,
+                                    device_id=ev.device_id,
+                                    vid=vid,
+                                    pid=pid,
+                                    serial=serial,
+                                    vol_or_path=vol_or_path,
+                                    item=item,
+                                )
+                            )
+            return output.getvalue()
+
+        csv_text = await asyncio.to_thread(_render_csv)
         return Response(
-            content=output.getvalue(),
+            content=csv_text,
             media_type="text/csv; charset=utf-8",
             headers={"Content-Disposition": 'attachment; filename="usb_forensic_audit_events.csv"'},
         )
 
     @fastapi_app.get(f"{prefix}/reports/events.json")
-    def export_events_json(rt: RuntimeDep) -> Response:
-        events = _active_event_store(rt).list(limit=2000)
-        data = [ev.model_dump(mode="json") for ev in events]
+    async def export_events_json(_actor: AuthDep, rt: RuntimeDep) -> Response:
+        def _dump() -> str:
+            events = _active_event_store(rt).list(limit=2000)
+            data = [ev.model_dump(mode="json") for ev in events]
+            return json.dumps(data, indent=2)
+
+        json_text = await asyncio.to_thread(_dump)
         return Response(
-            content=json.dumps(data, indent=2),
+            content=json_text,
             media_type="application/json",
             headers={"Content-Disposition": 'attachment; filename="usb_forensic_audit_events.json"'},
         )
 
     @fastapi_app.get(f"{prefix}/analytics/activity")
-    def get_activity_analytics(
+    async def get_activity_analytics(
+        _actor: AuthDep,
         rt: RuntimeDep,
         time_range: Annotated[str, Query(alias="range", pattern="^(1h|24h|7d|30d)$")] = "1h",
     ) -> dict[str, Any]:
-        events = _active_event_store(rt).list(limit=1000)
-        now = datetime.now(UTC)
+        def _compute() -> dict[str, Any]:
+            events = _active_event_store(rt).list(limit=1000)
+            now = datetime.now(UTC)
 
-        if time_range == "1h":
-            bucket_count = 6
-            step = timedelta(minutes=10)
-            window_start = now - timedelta(hours=1)
-            labels = [(window_start + step * (i + 1)).astimezone().strftime("%H:%M") for i in range(bucket_count)]
-        elif time_range == "24h":
-            bucket_count = 8
-            step = timedelta(hours=3)
-            window_start = now - timedelta(hours=24)
-            labels = [(window_start + step * (i + 1)).astimezone().strftime("%H:%M") for i in range(bucket_count)]
-        elif time_range == "7d":
-            bucket_count = 7
-            step = timedelta(days=1)
-            window_start = now - timedelta(days=7)
-            labels = [(window_start + step * (i + 1)).astimezone().strftime("%a") for i in range(bucket_count)]
-        else:
-            bucket_count = 4
-            step = timedelta(days=7.5)
-            window_start = now - timedelta(days=30)
-            labels = [f"Week {i + 1}" for i in range(bucket_count)]
+            if time_range == "1h":
+                bucket_count = 6
+                step = timedelta(minutes=10)
+                window_start = now - timedelta(hours=1)
+                labels = [(window_start + step * (i + 1)).astimezone().strftime("%H:%M") for i in range(bucket_count)]
+            elif time_range == "24h":
+                bucket_count = 8
+                step = timedelta(hours=3)
+                window_start = now - timedelta(hours=24)
+                labels = [(window_start + step * (i + 1)).astimezone().strftime("%H:%M") for i in range(bucket_count)]
+            elif time_range == "7d":
+                bucket_count = 7
+                step = timedelta(days=1)
+                window_start = now - timedelta(days=7)
+                labels = [(window_start + step * (i + 1)).astimezone().strftime("%a") for i in range(bucket_count)]
+            else:
+                bucket_count = 4
+                step = timedelta(days=7.5)
+                window_start = now - timedelta(days=30)
+                labels = [f"Week {i + 1}" for i in range(bucket_count)]
 
-        buckets = [0] * bucket_count
-        total_events = 0
-        suspicious_events = 0
-        step_seconds = step.total_seconds()
+            buckets = [0] * bucket_count
+            total_events = 0
+            suspicious_events = 0
+            step_seconds = step.total_seconds()
 
-        for ev in events:
-            ev_time = ev.time if ev.time.tzinfo else ev.time.replace(tzinfo=UTC)
-            if ev_time < window_start:
-                continue
-            total_events += 1
-            if ev.severity in (EventSeverity.WARNING, EventSeverity.CRITICAL):
-                suspicious_events += 1
-            elapsed = max(0.0, (ev_time - window_start).total_seconds())
-            idx = min(bucket_count - 1, int(elapsed // step_seconds))
-            buckets[idx] += 1
+            for ev in events:
+                ev_time = ev.time if ev.time.tzinfo else ev.time.replace(tzinfo=UTC)
+                if ev_time < window_start:
+                    continue
+                total_events += 1
+                if ev.severity in (EventSeverity.WARNING, EventSeverity.CRITICAL):
+                    suspicious_events += 1
+                elapsed = max(0.0, (ev_time - window_start).total_seconds())
+                idx = min(bucket_count - 1, int(elapsed // step_seconds))
+                buckets[idx] += 1
 
-        return {
-            "range": time_range,
-            "labels": labels,
-            "data": buckets,
-            "total_events": total_events,
-            "suspicious_events": suspicious_events,
-        }
+            return {
+                "range": time_range,
+                "labels": labels,
+                "data": buckets,
+                "total_events": total_events,
+                "suspicious_events": suspicious_events,
+            }
+
+        return await asyncio.to_thread(_compute)
 
     return fastapi_app
 

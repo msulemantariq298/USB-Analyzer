@@ -93,6 +93,20 @@ def test_authentication_enforced_across_mutating_and_sensitive_routes() -> None:
     client = TestClient(api_main.app)
 
     unauth_calls = [
+        client.get("/api/v1/summary"),
+        client.get("/api/v1/capabilities"),
+        client.get("/api/v1/events"),
+        client.get("/api/v1/events/integrity"),
+        client.get("/api/v1/devices/connected"),
+        client.get("/api/v1/scanner/rules"),
+        client.get("/api/v1/storage/results"),
+        client.get("/api/v1/policy/whitelist"),
+        client.get("/api/v1/policy/status"),
+        client.get("/api/v1/reports/incident/pdf"),
+        client.get("/api/v1/reports/events.csv"),
+        client.get("/api/v1/reports/events.json"),
+        client.get("/api/v1/analytics/activity"),
+        client.get("/api/v1/database/backups"),
         client.post(
             "/api/v1/events",
             json={"device_id": "USB\\VID_1111&PID_2222\\A", "source": "test", "event_type": "device.connected"},
@@ -104,6 +118,7 @@ def test_authentication_enforced_across_mutating_and_sensitive_routes() -> None:
         client.post("/api/v1/storage/scan"),
         client.post("/api/v1/policy/mode", json={"mode": "enforce"}),
         client.post("/api/v1/policy/whitelist", json={"name": "Test", "serial_number": "123"}),
+        client.delete("/api/v1/policy/whitelist/00000000-0000-0000-0000-000000000000"),
         client.get("/api/v1/quarantine"),
         client.post(
             "/api/v1/quarantine",
@@ -113,6 +128,8 @@ def test_authentication_enforced_across_mutating_and_sensitive_routes() -> None:
         client.delete("/api/v1/quarantine/rec-1"),
         client.get("/api/v1/audit"),
         client.post("/api/v1/database/backup"),
+        client.post("/api/v1/database/restore", json={"filename": "b.db"}),
+        client.post("/api/v1/system/retention/purge", json={"days": 30}),
     ]
     for resp in unauth_calls:
         assert resp.status_code == 401
@@ -128,6 +145,7 @@ def test_authentication_enforced_across_mutating_and_sensitive_routes() -> None:
     set_cookie_header = sess_resp.headers["set-cookie"].lower()
     assert "httponly" in set_cookie_header
     assert "samesite=lax" in set_cookie_header
+    assert "max-age=" in set_cookie_header
 
     # Cookie alone without X-CSRF-Token is rejected
     assert client.get("/api/v1/audit").status_code == 401
@@ -195,7 +213,8 @@ def test_export_events_csv_and_json_endpoints() -> None:
     )
 
     client = TestClient(api_main.app)
-    response = client.get("/api/v1/reports/events.csv")
+    headers = _auth_headers()
+    response = client.get("/api/v1/reports/events.csv", headers=headers)
     assert response.status_code == 200
     assert "text/csv" in response.headers["content-type"]
     text = response.content.decode("utf-8-sig")
@@ -216,7 +235,7 @@ def test_export_events_csv_and_json_endpoints() -> None:
     assert inj_rows[0]["Device ID"].startswith("'=")
     assert inj_rows[0]["Reason / Risk"].startswith("'+")
 
-    json_resp = client.get("/api/v1/reports/events.json")
+    json_resp = client.get("/api/v1/reports/events.json", headers=headers)
     assert json_resp.status_code == 200
     assert "application/json" in json_resp.headers["content-type"]
     assert isinstance(json_resp.json(), list)
@@ -258,7 +277,7 @@ def test_manual_block_and_allow_validation_and_audit() -> None:
     assert adata["device_id"] == allow_id
     assert "permitted" in adata["summary"].lower()
 
-    events_resp = client.get("/api/v1/events")
+    events_resp = client.get("/api/v1/events", headers=headers)
     assert events_resp.status_code == 200
     matching = [
         ev for ev in events_resp.json()
@@ -328,7 +347,7 @@ def test_capabilities_endpoint_truthfulness() -> None:
     client = TestClient(api_main.app)
     headers = _auth_headers()
 
-    res = client.get("/api/v1/capabilities")
+    res = client.get("/api/v1/capabilities", headers=headers)
     assert res.status_code == 200
     caps = res.json()
     assert caps["os_platform"] in ("windows", "linux", "darwin")
@@ -348,7 +367,7 @@ def test_capabilities_endpoint_truthfulness() -> None:
 
     # Switching to audit_only sets quarantine & enforcement to INACTIVE
     assert client.post("/api/v1/policy/mode", json={"mode": "audit_only"}, headers=headers).status_code == 200
-    audit_caps = client.get("/api/v1/capabilities").json()
+    audit_caps = client.get("/api/v1/capabilities", headers=headers).json()
     assert audit_caps["policy_mode"] == "audit_only"
     assert audit_caps["quarantine"]["status"] == "INACTIVE"
     assert audit_caps["enforcement"]["status"] == "INACTIVE"
@@ -440,9 +459,10 @@ def test_summary_and_events_pagination_and_integrity() -> None:
         )
 
     client = TestClient(api_main.app)
+    headers = _auth_headers()
 
     # /summary aggregates ALL events beyond 200-event cap
-    sum_resp = client.get("/api/v1/summary")
+    sum_resp = client.get("/api/v1/summary", headers=headers)
     assert sum_resp.status_code == 200
     sdata = sum_resp.json()
     assert sdata["total_events"] == 230
@@ -451,14 +471,14 @@ def test_summary_and_events_pagination_and_integrity() -> None:
     assert sdata["warning_alerts"] == 18
 
     # /events pagination + filtering + X-Total-Count header
-    ev_resp = client.get("/api/v1/events?limit=10&offset=5&severity=warning")
+    ev_resp = client.get("/api/v1/events?limit=10&offset=5&severity=warning", headers=headers)
     assert ev_resp.status_code == 200
     assert ev_resp.headers["X-Total-Count"] == "18"
     assert len(ev_resp.json()) == 10
     assert all(e["severity"] == "warning" for e in ev_resp.json())
 
     # /events/integrity verifies SHA-256 hash chain
-    int_resp = client.get("/api/v1/events/integrity")
+    int_resp = client.get("/api/v1/events/integrity", headers=headers)
     assert int_resp.status_code == 200
     idata = int_resp.json()
     assert idata["valid"] is True
@@ -468,8 +488,9 @@ def test_summary_and_events_pagination_and_integrity() -> None:
 
 def test_activity_analytics_endpoint() -> None:
     client = TestClient(api_main.app)
-    client.delete("/api/v1/events?confirm=true", headers=_auth_headers())
-    res = client.get("/api/v1/analytics/activity?range=1h")
+    headers = _auth_headers()
+    client.delete("/api/v1/events?confirm=true", headers=headers)
+    res = client.get("/api/v1/analytics/activity?range=1h", headers=headers)
     assert res.status_code == 200
     data = res.json()
     assert data["range"] == "1h"
@@ -521,11 +542,12 @@ def test_create_event_notification_honesty_and_suppression(monkeypatch: pytest.M
 
 def test_connected_devices_and_scan_endpoints() -> None:
     client = TestClient(api_main.app)
-    res = client.get("/api/v1/devices/connected")
+    headers = _auth_headers()
+    res = client.get("/api/v1/devices/connected", headers=headers)
     assert res.status_code == 200
     assert isinstance(res.json(), list)
 
-    scan_res = client.post("/api/v1/devices/scan", headers=_auth_headers())
+    scan_res = client.post("/api/v1/devices/scan", headers=headers)
     assert scan_res.status_code == 200
     assert "status" in scan_res.json()
 
@@ -537,7 +559,7 @@ def test_storage_scan_rejects_host_paths_and_persists_usb_results(
     client = TestClient(api_main.app)
     headers = _auth_headers()
 
-    rules_resp = client.get("/api/v1/scanner/rules")
+    rules_resp = client.get("/api/v1/scanner/rules", headers=headers)
     assert rules_resp.status_code == 200
     rules_data = rules_resp.json()
     assert rules_data["yara_x_active"] is True
@@ -576,7 +598,7 @@ def test_storage_scan_rejects_host_paths_and_persists_usb_results(
     assert by_name["notes.txt"]["change_status"] == "existing"
 
     # Relational storage results endpoint reflects persisted scans and file_analyses
-    res_resp = client.get("/api/v1/storage/results")
+    res_resp = client.get("/api/v1/storage/results", headers=headers)
     assert res_resp.status_code == 200
     rdata = res_resp.json()
     assert len(rdata["scans"]) >= 2
@@ -588,11 +610,17 @@ def test_quarantine_endpoints_lifecycle(tmp_path: Path, monkeypatch: pytest.Monk
     headers = _auth_headers()
     usb_vol = tmp_path / "usb_q"
     usb_vol.mkdir()
+    alt_vol = tmp_path / "usb_q_alt"
+    alt_vol.mkdir()
     outside = tmp_path / "outside.txt"
     outside.write_text("host file", encoding="utf-8")
 
     dev_id = "USBSTOR\\DISK&VEN_TEST\\QVOL_01"
-    monkeypatch.setattr(api_main, "get_mounted_usb_volumes", lambda: [(dev_id, usb_vol)])
+    monkeypatch.setattr(
+        api_main,
+        "get_mounted_usb_volumes",
+        lambda: [(dev_id, usb_vol), ("USBSTOR\\DISK&VEN_TEST\\QVOL_ALT", alt_vol)],
+    )
 
     suspect = usb_vol / "payload.ps1"
     suspect.write_text("Invoke-Expression test", encoding="utf-8")
@@ -623,16 +651,20 @@ def test_quarantine_endpoints_lifecycle(tmp_path: Path, monkeypatch: pytest.Monk
     assert list_resp.status_code == 200
     assert any(item["id"] == rec["id"] for item in list_resp.json())
 
-    # Restore back to USB drive
-    rest_resp = client.post(f"/api/v1/quarantine/{rec['id']}/restore", headers=headers)
-    assert rest_resp.status_code == 200
-    assert rest_resp.json()["status"] == "restored"
-    assert suspect.is_file()
+    # Restore to alternate USB removable root (cross-drive restore)
+    alt_resp = client.post(
+        f"/api/v1/quarantine/{rec['id']}/restore",
+        json={"target_dir": str(alt_vol)},
+        headers=headers,
+    )
+    assert alt_resp.status_code == 200
+    assert alt_resp.json()["status"] == "restored"
+    assert (alt_vol / "payload.ps1").is_file()
 
-    # Isolate again and permanently delete from vault
+    # Re-isolate & delete
     q_resp2 = client.post(
         "/api/v1/quarantine",
-        json={"source_path": str(suspect), "device_id": dev_id, "reason": "Confirmed threat"},
+        json={"source_path": str(alt_vol / "payload.ps1"), "device_id": dev_id, "reason": "Confirmed threat"},
         headers=headers,
     )
     assert q_resp2.status_code == 201
@@ -684,3 +716,77 @@ def test_lifespan_and_create_app_clean_shutdown(tmp_path: Path) -> None:
         assert (tmp_path / "isolated_app" / "logs" / "usb-analyzer-api.log").is_file()
     assert isolated_app.state.runtime.storage_scan_service._closed is True
     assert isolated_app.state.runtime.inventory_service is None
+
+
+def test_origin_port_gating_testserver_production_flag_and_session_expiry(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from usb_analyzer.api.security import create_session_tokens, is_allowed_origin, verify_session_cookie_and_csrf
+
+    monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
+    monkeypatch.delenv("USB_ANALYZER_ALLOW_TESTSERVER", raising=False)
+    assert is_allowed_origin("http://testserver", allow_testserver=False) is False
+    assert is_allowed_origin("http://testserver", allow_testserver=True) is True
+    assert is_allowed_origin("http://127.0.0.1:8000", server_port=8000) is True
+    assert is_allowed_origin("http://127.0.0.1", server_port=8000) is False
+    assert is_allowed_origin("https://localhost", server_port=8000) is False
+    assert is_allowed_origin("http://127.0.0.1:31337", server_port=8000) is False
+    assert is_allowed_origin("http://localhost:5173", server_port=8000) is True
+
+    short_settings = Settings(
+        data_dir=api_main.settings.data_dir,
+        database_path=api_main.settings.database_path,
+        quarantine_dir=api_main.settings.quarantine_dir,
+        log_dir=api_main.settings.log_dir,
+        spool_dir=api_main.settings.spool_dir,
+        auth_token_path=api_main.settings.auth_token_path,
+        session_token_ttl_seconds=60,
+    )
+    cookie_val, csrf_token = create_session_tokens(short_settings)
+    assert verify_session_cookie_and_csrf(cookie_val, csrf_token, short_settings) is True
+
+    # Simulate expiry beyond TTL
+    import usb_analyzer.api.security as sec_mod
+
+    now_val = sec_mod.time.time()
+    monkeypatch.setattr(sec_mod.time, "time", lambda: now_val + 120.0)
+    assert verify_session_cookie_and_csrf(cookie_val, csrf_token, short_settings) is False
+
+
+def test_database_backup_list_restore_and_retention_purge() -> None:
+    from datetime import UTC, datetime, timedelta
+
+    client = TestClient(api_main.app)
+    headers = _auth_headers()
+    api_main.event_store.clear()
+
+    ev_keep = DeviceEvent(device_id=r"USB\VID_1234&PID_5678\KEEP", source="test", event_type="device.connected")
+    ev_old = DeviceEvent(
+        device_id=r"USB\VID_1234&PID_5678\OLD",
+        source="test",
+        event_type="device.connected",
+        time=datetime.now(UTC) - timedelta(days=120),
+    )
+    api_main.event_store.add(ev_keep)
+    api_main.event_store.add(ev_old)
+
+    b_resp = client.post("/api/v1/database/backup", json={"filename": "pre_purge.db"}, headers=headers)
+    assert b_resp.status_code == 200
+
+    list_resp = client.get("/api/v1/database/backups", headers=headers)
+    assert list_resp.status_code == 200
+    backups = list_resp.json()
+    assert any(b["filename"] == "pre_purge.db" and b["integrity"] == "ok" for b in backups)
+
+    purge_resp = client.post("/api/v1/system/retention/purge", json={"days": 30}, headers=headers)
+    assert purge_resp.status_code == 200
+    assert purge_resp.json()["deleted_events"] == 1
+    assert api_main.event_store.count() == 1
+    assert api_main.event_store.verify_chain()["valid"] is True
+
+    restore_resp = client.post("/api/v1/database/restore", json={"filename": "pre_purge.db"}, headers=headers)
+    assert restore_resp.status_code == 200
+    rdata = restore_resp.json()
+    assert rdata["status"] == "ok"
+    assert rdata["integrity"] == "ok"
+    assert rdata["event_count"] == 2

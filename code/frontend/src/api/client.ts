@@ -2,7 +2,9 @@ import type {
   ActivityAnalyticsResponse,
   ActivityTimeRange,
   AuditLogRecord,
+  DatabaseBackupItem,
   DatabaseBackupResponse,
+  DatabaseRestoreResponse,
   DeviceActionResponse,
   DeviceEvent,
   DeviceScanResponse,
@@ -13,6 +15,7 @@ import type {
   PolicyStatusResponse,
   QuarantineCreateRequest,
   QuarantineRecord,
+  RetentionPurgeResponse,
   ScannerRulesResponse,
   SessionBootstrapResponse,
   StorageResultsResponse,
@@ -167,6 +170,7 @@ class ApiClient {
     severity?: string;
     search?: string;
     eventType?: string;
+    signal?: AbortSignal;
   }): Promise<PaginatedEventsResult> {
     const query = new URLSearchParams({
       limit: String(params.limit),
@@ -184,6 +188,7 @@ class ApiClient {
 
     const { data, headers } = await this.requestWithResponse<DeviceEvent[]>(
       `/events?${query.toString()}`,
+      { signal: params.signal },
     );
     const totalHeader = headers.get("X-Total-Count");
     const parsedTotal = totalHeader ? Number.parseInt(totalHeader, 10) : data.length;
@@ -193,18 +198,27 @@ class ApiClient {
     };
   }
 
-  getDeviceEvents(deviceId: string, limit = 50): Promise<DeviceEvent[]> {
+  async getDeviceEvents(deviceId: string, limit = 50): Promise<DeviceEvent[]> {
     const query = new URLSearchParams({
-      limit: String(limit),
+      limit: String(Math.min(2000, Math.max(limit * 4, 200))),
       offset: "0",
       search: deviceId,
     });
-    return this.request<DeviceEvent[]>(`/events?${query.toString()}`);
+    const list = await this.request<DeviceEvent[]>(`/events?${query.toString()}`);
+    const targetLower = deviceId.toLowerCase();
+    return list.filter((ev) => ev.device_id.toLowerCase() === targetLower).slice(0, limit);
   }
 
   clearEventsConfirmed(): Promise<{ deleted: number }> {
     return this.request<{ deleted: number }>("/events?confirm=true", {
       method: "DELETE",
+    });
+  }
+
+  purgeRetention(days: number): Promise<RetentionPurgeResponse> {
+    return this.request<RetentionPurgeResponse>("/system/retention/purge", {
+      method: "POST",
+      body: JSON.stringify({ days }),
     });
   }
 
@@ -220,11 +234,22 @@ class ApiClient {
     return this.request<AuditLogRecord[]>(`/audit?${query.toString()}`);
   }
 
+  listDatabaseBackups(): Promise<DatabaseBackupItem[]> {
+    return this.request<DatabaseBackupItem[]>("/database/backups");
+  }
+
   createDatabaseBackup(filename?: string): Promise<DatabaseBackupResponse> {
     const payload = filename?.trim() ? { filename: filename.trim() } : {};
     return this.request<DatabaseBackupResponse>("/database/backup", {
       method: "POST",
       body: JSON.stringify(payload),
+    });
+  }
+
+  restoreDatabaseBackup(filename: string): Promise<DatabaseRestoreResponse> {
+    return this.request<DatabaseRestoreResponse>("/database/restore", {
+      method: "POST",
+      body: JSON.stringify({ filename }),
     });
   }
 
@@ -303,10 +328,15 @@ class ApiClient {
     });
   }
 
-  restoreQuarantine(recordId: string): Promise<QuarantineRecord> {
-    return this.request<QuarantineRecord>(`/quarantine/${encodeURIComponent(recordId)}/restore`, {
-      method: "POST",
-    });
+  restoreQuarantine(recordId: string, targetDir?: string): Promise<QuarantineRecord> {
+    const init: RequestInit = { method: "POST" };
+    if (targetDir?.trim()) {
+      init.body = JSON.stringify({ target_dir: targetDir.trim() });
+    }
+    return this.request<QuarantineRecord>(
+      `/quarantine/${encodeURIComponent(recordId)}/restore`,
+      init,
+    );
   }
 
   deleteQuarantine(recordId: string): Promise<QuarantineRecord> {
@@ -341,6 +371,53 @@ class ApiClient {
     return this.request<void>(`/policy/whitelist/${encodeURIComponent(entryId)}`, {
       method: "DELETE",
     });
+  }
+
+  async downloadReport(endpointOrUrl: string, fallbackFilename: string): Promise<string> {
+    const url = endpointOrUrl.startsWith("/api/")
+      ? endpointOrUrl
+      : `${API_BASE}${endpointOrUrl.startsWith("/") ? endpointOrUrl : `/${endpointOrUrl}`}`;
+
+    const fetchWithAuth = async (retried = false): Promise<Response> => {
+      await this.ensureSession();
+      const headers = new Headers();
+      if (this.csrfToken) {
+        headers.set("X-CSRF-Token", this.csrfToken);
+      }
+      const response = await fetch(url, {
+        method: "GET",
+        credentials: "same-origin",
+        cache: "no-store",
+        headers,
+      });
+      if (response.status === 401 && !retried) {
+        await this.bootstrapSession(true);
+        return fetchWithAuth(true);
+      }
+      return response;
+    };
+
+    const response = await fetchWithAuth(false);
+    if (!response.ok) {
+      const detail = await this.readErrorMessage(response);
+      throw new ApiError(response.status, detail);
+    }
+
+    const disposition = response.headers.get("content-disposition") || "";
+    const match = /filename="?([^";\r\n]+)"?/i.exec(disposition);
+    const filename = (match?.[1]?.trim() || fallbackFilename).replace(/[/\\]/g, "_");
+
+    const blob = await response.blob();
+    const objectUrl = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.href = objectUrl;
+    link.download = filename;
+    link.style.display = "none";
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    window.setTimeout(() => URL.revokeObjectURL(objectUrl), 1500);
+    return filename;
   }
 }
 
