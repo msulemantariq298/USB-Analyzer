@@ -16,6 +16,7 @@ from dataclasses import dataclass
 from typing import Any, Protocol
 
 from usb_analyzer.core.events import DeviceEvent, EventSeverity
+from usb_analyzer.core.win32_ctypes import get_last_win32_error, load_windll
 from usb_analyzer.hid_detector.tracker import InjectionAlert, KeystrokeDynamicsTracker
 from usb_analyzer.policy.engine import PolicyEngine
 from usb_analyzer.policy.models import PolicyMode
@@ -144,7 +145,7 @@ def _current_windows_session_id() -> int | None:
     if os.name != "nt":
         return None
     try:
-        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32 = load_windll("kernel32")
         kernel32.ProcessIdToSessionId.argtypes = [wintypes.DWORD, ctypes.POINTER(wintypes.DWORD)]
         kernel32.ProcessIdToSessionId.restype = wintypes.BOOL
         sid = wintypes.DWORD(0)
@@ -214,7 +215,7 @@ class WindowsRawInputBackend:
             thread = self._thread
             if hwnd and os.name == "nt":
                 try:
-                    user32 = ctypes.WinDLL("user32", use_last_error=True)
+                    user32 = load_windll("user32")
                     _configure_basic_user32_signatures(user32)
                     user32.PostMessageW(hwnd, 0x0010, 0, 0)  # WM_CLOSE
                 except OSError as exc:
@@ -474,7 +475,7 @@ class WindowsRawInputBackend:
         )
         atom = user32.RegisterClassExW(ctypes.byref(wc))
         if not atom:
-            err = ctypes.get_last_error()
+            err = get_last_win32_error()
             self._status = "UNAVAILABLE"
             self._detail = f"RegisterClassExW failed (WinError {err})"
             self._ready.set()
@@ -495,7 +496,7 @@ class WindowsRawInputBackend:
             None,
         )
         if not hwnd:
-            err = ctypes.get_last_error()
+            err = get_last_win32_error()
             user32.UnregisterClassW(cls_name, hinst)
             self._status = "UNAVAILABLE"
             self._detail = f"CreateWindowExW failed (WinError {err})"
@@ -509,7 +510,7 @@ class WindowsRawInputBackend:
             hwndTarget=hwnd,
         )
         if not user32.RegisterRawInputDevices(ctypes.byref(rid), 1, ctypes.sizeof(RAWINPUTDEVICE)):
-            err = ctypes.get_last_error()
+            err = get_last_win32_error()
             user32.DestroyWindow(hwnd)
             user32.UnregisterClassW(cls_name, hinst)
             self._status = "UNAVAILABLE"

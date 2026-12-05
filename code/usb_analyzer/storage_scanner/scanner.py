@@ -230,7 +230,9 @@ def _enumerate_ntfs_alternate_streams(path: Path) -> list[str]:
     import ctypes
     from ctypes import wintypes
 
-    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    from usb_analyzer.core.win32_ctypes import load_windll
+
+    kernel32 = load_windll("kernel32")
 
     class _WIN32_FIND_STREAM_DATA(ctypes.Structure):
         _fields_ = [

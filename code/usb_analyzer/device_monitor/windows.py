@@ -21,6 +21,7 @@ from usb_analyzer.core.api_client import ApiEventClient, ResilientEventSink
 from usb_analyzer.core.config import get_settings
 from usb_analyzer.core.logging_config import close_managed_handlers, configure_logging
 from usb_analyzer.core.spool import OfflineEventSpool
+from usb_analyzer.core.win32_ctypes import load_windll
 from usb_analyzer.device_monitor.fingerprint import (
     extract_fingerprint,
     extract_serial_number,
@@ -112,8 +113,8 @@ def _setupapi_volume_paths_by_device(target_disk_ids: set[str]) -> dict[str, tup
     if os.name != "nt" or not target_disk_ids:
         return {}
 
-    setupapi = ctypes.WinDLL("setupapi", use_last_error=True)
-    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    setupapi = load_windll("setupapi")
+    kernel32 = load_windll("kernel32")
 
     class _GUID(ctypes.Structure):
         _fields_ = [
@@ -330,8 +331,8 @@ def _setupapi_volume_paths_by_device(target_disk_ids: set[str]) -> dict[str, tup
 
 def _collect_devices_setupapi() -> dict[str, UsbDevice]:
     """Enumerate Windows USB, USBSTOR, USB-HID, and UASP SCSI devices via native SetupAPI."""
-    setupapi = ctypes.WinDLL("setupapi", use_last_error=True)
-    cfgmgr32 = ctypes.WinDLL("cfgmgr32", use_last_error=True)
+    setupapi = load_windll("setupapi")
+    cfgmgr32 = load_windll("cfgmgr32")
 
     class _GUID(ctypes.Structure):
         _fields_ = [
