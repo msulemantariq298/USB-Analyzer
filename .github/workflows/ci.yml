@@ -155,14 +155,4 @@ jobs:
         working-directory: code
         run: |
           uv build --wheel --out-dir ../dist/ci-wheel
-          uv run --frozen python - <<'PY'
-          import zipfile
-          from pathlib import Path
-          wheels = list(Path("../dist/ci-wheel").glob("usb_analyzer-*.whl"))
-          assert len(wheels) == 1, f"Expected 1 wheel, got {wheels}"
-          with zipfile.ZipFile(wheels[0]) as zf:
-              names = set(zf.namelist())
-          assert "usb_analyzer/api/static/dist/index.html" in names
-          assert "usb_analyzer/storage_scanner/rules/usb_malware.yar" in names
-          print(f"Verified wheel contents ({len(names)} files): {wheels[0].name}")
-          PY
+          uv run --frozen python -c "import zipfile; from pathlib import Path; wheels = list(Path('../dist/ci-wheel').glob('usb_analyzer-*.whl')); assert len(wheels) == 1, f'Expected 1 wheel, got {wheels}'; zf = zipfile.ZipFile(wheels[0]); names = set(zf.namelist()); zf.close(); assert 'usb_analyzer/api/static/dist/index.html' in names; assert 'usb_analyzer/storage_scanner/rules/usb_malware.yar' in names; print(f'Verified wheel contents ({len(names)} files): {wheels[0].name}')"
