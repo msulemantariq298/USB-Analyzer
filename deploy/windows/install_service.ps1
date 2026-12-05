@@ -24,7 +24,7 @@ param(
     [string]$ApiHost = "127.0.0.1",
     [int]$ApiPort = 8000,
     [ValidateSet("enforce", "balanced", "audit_only")]
-    [string]$PolicyMode = "enforce",
+    [string]$PolicyMode = "balanced",
     [switch]$RunAsSystem,
     [switch]$NoStart
 )
@@ -135,6 +135,10 @@ $env:USB_ANALYZER_LOG_DIR = $logDir
 $env:USB_ANALYZER_SPOOL_DIR = $spoolDir
 $env:USB_ANALYZER_AUTH_TOKEN_PATH = $tokenPath
 $env:USB_ANALYZER_POLICY_MODE = $PolicyMode
+$env:USB_ANALYZER_AUTH_ENABLED = "true"
+$env:USB_ANALYZER_ALLOW_TESTSERVER_ORIGIN = "false"
+$env:USB_ANALYZER_CONSOLE_HID_SELF_PROTECT = "true"
+$env:USB_ANALYZER_HOST_AV_SCAN_ENABLED = "false"
 $env:USB_ANALYZER_API_HOST = $ApiHost
 $env:USB_ANALYZER_API_PORT = [string]$ApiPort
 $env:USB_ANALYZER_API_BASE_URL = $apiBaseUrl
@@ -152,7 +156,7 @@ store = EventStore(cfg.database_path)
 ok, integrity = store.integrity_check()
 version = store.get_schema_version()
 print(f"[PREFLIGHT] database={cfg.database_path} schema_version={version} integrity={integrity}")
-if not ok:
+if not ok or version < 3:
     sys.exit(2)
 '@
 
@@ -175,6 +179,10 @@ function Build-TaskCommand {
         "`$env:USB_ANALYZER_SPOOL_DIR = $(ConvertTo-PsSingleQuoted $spoolDir)",
         "`$env:USB_ANALYZER_AUTH_TOKEN_PATH = $(ConvertTo-PsSingleQuoted $tokenPath)",
         "`$env:USB_ANALYZER_POLICY_MODE = $(ConvertTo-PsSingleQuoted $PolicyMode)",
+        "`$env:USB_ANALYZER_AUTH_ENABLED = 'true'",
+        "`$env:USB_ANALYZER_ALLOW_TESTSERVER_ORIGIN = 'false'",
+        "`$env:USB_ANALYZER_CONSOLE_HID_SELF_PROTECT = 'true'",
+        "`$env:USB_ANALYZER_HOST_AV_SCAN_ENABLED = 'false'",
         "`$env:USB_ANALYZER_API_HOST = $(ConvertTo-PsSingleQuoted $ApiHost)",
         "`$env:USB_ANALYZER_API_PORT = $(ConvertTo-PsSingleQuoted ([string]$ApiPort))",
         "`$env:USB_ANALYZER_API_BASE_URL = $(ConvertTo-PsSingleQuoted $apiBaseUrl)",
