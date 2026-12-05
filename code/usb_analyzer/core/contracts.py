@@ -13,6 +13,7 @@ the ``normalize_*`` helpers rather than rewritten in place.
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from enum import StrEnum
 
 
@@ -34,6 +35,57 @@ class EnforcementStatus(StrEnum):
     UNVERIFIED = "unverified"  # command returned success but post-state could not be confirmed
     UNBLOCKED_ACTIVE_PORT = "unblocked_active_port"  # re-enable confirmed
     UNBLOCK_FAILED = "unblock_failed"  # re-enable failed (see enforcement_message)
+
+
+_SUCCESS_STATES = frozenset({EnforcementStatus.BLOCKED_ACTIVE_PORT, EnforcementStatus.UNBLOCKED_ACTIVE_PORT})
+_ELEVATION_MARKERS = ("access is denied", "access denied", "administrator", "elevat", "permission denied", "errno 13")
+_REBOOT_MARKERS = ("reboot", "restart required", "3010")
+
+
+@dataclass(frozen=True)
+class EnforcementResult:
+    """Structured result returned by device blockers and consumed by the policy engine.
+
+    Blockers expose ``disable_device_result`` / ``enable_device_result`` returning this
+    type; the legacy ``disable_device`` / ``enable_device`` ``(bool, str)`` methods remain
+    as compatibility wrappers.
+    """
+
+    status: EnforcementStatus
+    message: str
+    device_id: str = ""
+
+    @property
+    def succeeded(self) -> bool:
+        return self.status in _SUCCESS_STATES
+
+    def as_legacy_tuple(self) -> tuple[bool, str]:
+        return self.succeeded, self.message
+
+
+def enforcement_result_from_legacy(
+    ok: bool,
+    message: str,
+    *,
+    device_id: str = "",
+    unblock: bool = False,
+) -> EnforcementResult:
+    """Classify a legacy ``(bool, message)`` blocker result into the contract enum."""
+    text = (message or "").lower()
+    if ok:
+        status = EnforcementStatus.UNBLOCKED_ACTIVE_PORT if unblock else EnforcementStatus.BLOCKED_ACTIVE_PORT
+        if "dry-run" in text or "dry run" in text:
+            status = EnforcementStatus.UNVERIFIED
+        elif any(marker in text for marker in _REBOOT_MARKERS) and not unblock:
+            status = EnforcementStatus.BLOCK_REQUIRES_REBOOT
+        return EnforcementResult(status=status, message=message, device_id=device_id)
+    if any(marker in text for marker in _ELEVATION_MARKERS):
+        status = EnforcementStatus.UNBLOCK_FAILED if unblock else EnforcementStatus.BLOCK_REQUIRES_ELEVATION
+    elif "invalid" in text or "not enforceable" in text or "unsupported" in text:
+        status = EnforcementStatus.UNAVAILABLE
+    else:
+        status = EnforcementStatus.UNBLOCK_FAILED if unblock else EnforcementStatus.BLOCK_FAILED
+    return EnforcementResult(status=status, message=message, device_id=device_id)
 
 
 class ScanClassification(StrEnum):
@@ -126,7 +178,9 @@ class VolumePresence(StrEnum):
 
 __all__ = [
     "SCAN_CLASSIFICATION_PRECEDENCE",
+    "EnforcementResult",
     "EnforcementStatus",
+    "enforcement_result_from_legacy",
     "QuarantineState",
     "ScanClassification",
     "VolumePresence",

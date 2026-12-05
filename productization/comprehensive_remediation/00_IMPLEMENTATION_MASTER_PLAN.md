@@ -119,3 +119,7 @@ Per scan: `files_total_seen`, `files_scanned`, `files_analysis_truncated` (bool)
 * **Wave 2** — A12 (process lifecycle/shared state/capabilities truth), A9 (QA/CI, conftest, E2E isolation, skips), follow-up fixes from review.
 * **Wave 3** — A10 independent security review, A11 acceptance review; owners fix confirmed findings.
 * **Checkpoint H** — full regression: pytest (all), ruff, mypy, bandit, frontend tsc/biome/vitest/build, Playwright E2E, PowerShell/bash syntax checks; reports 01–10.
+
+### C7. Blocker result type
+
+`core.contracts.EnforcementResult(status, message, device_id)` with `.succeeded` and `.as_legacy_tuple()`. Blockers (A3 Windows, A4/A3 Linux in `policy/enforcement.py`) add `disable_device_result()` / `enable_device_result()`; legacy `(bool, str)` methods stay as wrappers. The policy engine (A5) prefers the `*_result` methods and falls back to `enforcement_result_from_legacy()`.
