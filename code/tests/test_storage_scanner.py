@@ -329,7 +329,7 @@ def test_probe_antivirus_capabilities_honest_states(monkeypatch, tmp_path: Path)
     # 1. Windows with MpCmdRun.exe present and WinDefend RUNNING -> AVAILABLE
     fake_mp = tmp_path / "MpCmdRun.exe"
     fake_mp.write_bytes(b"")
-    monkeypatch.setattr(analyzer_mod.os, "name", "nt")
+    monkeypatch.setattr(analyzer_mod, "_is_windows_host", lambda: True)
     monkeypatch.setattr(analyzer_mod, "_find_windows_defender_cli", lambda: fake_mp)
     monkeypatch.setattr(
         analyzer_mod.subprocess,
@@ -353,7 +353,7 @@ def test_probe_antivirus_capabilities_honest_states(monkeypatch, tmp_path: Path)
     assert analyzer_mod.probe_antivirus_capabilities()["status"] == "UNAVAILABLE"
 
     # 4. Linux clamscan present vs missing
-    monkeypatch.setattr(analyzer_mod.os, "name", "posix")
+    monkeypatch.setattr(analyzer_mod, "_is_windows_host", lambda: False)
     monkeypatch.setattr(
         analyzer_mod.shutil,
         "which",

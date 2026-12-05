@@ -606,9 +606,14 @@ def _find_windows_defender_cli() -> Path | None:
     return None
 
 
+def _is_windows_host() -> bool:
+    """Return True when running on Windows."""
+    return os.name == "nt"
+
+
 def probe_antivirus_capabilities() -> dict[str, Any]:
     """Honestly probe host antivirus CLI/daemon availability without running slow full scans."""
-    if os.name == "nt":
+    if _is_windows_host():
         cli_path = _find_windows_defender_cli()
         if cli_path is None:
             return {

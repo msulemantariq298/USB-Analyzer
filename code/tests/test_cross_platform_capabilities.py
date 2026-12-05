@@ -701,6 +701,7 @@ def test_monitor_heartbeat_and_capabilities_sync(tmp_path: Path, monkeypatch: py
         ),
     )
     monkeypatch.setattr(cap_mod, "detect_os_platform", lambda: "windows")
+    monkeypatch.setattr(cap_mod, "ctypes", SimpleNamespace(WinDLL=object(), WINFUNCTYPE=object()))
     caps = cap_mod.collect_system_capabilities(settings=cfg, event_store=store, policy_mode="enforce")
     assert caps.device_monitoring.metadata["monitor_process_running"] is True
     assert caps.hid_monitoring.status == cap_mod.CapabilityState.UNAVAILABLE
