@@ -1,6 +1,6 @@
 # USB Analyzer v0.2.0 — Endpoint Hardware Defense & Malware Inspection Console
 
-**USB Analyzer** is a local-first endpoint USB security monitor, read-only removable storage malware analyzer, non-logging BadUSB keystroke-injection detector, and policy enforcement console with a FastAPI backend, WAL-mode SQLite v2 event store, authenticated WebSocket telemetry stream, and a prebuilt React + TypeScript dashboard.
+**USB Analyzer** is a local-first endpoint USB security monitor, read-only removable storage malware analyzer, non-logging BadUSB keystroke-injection detector, and policy enforcement console with a FastAPI backend, WAL-mode SQLite v3 event store, authenticated WebSocket telemetry stream, and a prebuilt React + TypeScript dashboard.
 
 ---
 
@@ -8,25 +8,26 @@
 
 > [!IMPORTANT]
 > Be explicit about what has been verified on real hardware versus simulated test harnesses:
-> - **Verified on Windows**: FastAPI/Uvicorn API (`127.0.0.1:8000`), SQLite v2 WAL persistence + SHA-256 event hash chain + online backup/restore, VirusTotal `yara-x` storage scanner, reversible Quarantine Vault, Windows WMI COM-STA hardware inventory & `pnputil` port enforcement, Windows Raw Input (`WM_INPUT`) HID backend, prebuilt offline Vite dashboard (`code/usb_analyzer/api/static/dist/`), Windows batch launchers (`start_usb_analyzer.bat` / `stop_usb_analyzer.bat`), PowerShell AST syntax checks + `upgrade_backup.ps1` verification, and automated backend unit/integration/benchmark tests (`code/tests/`). On unprivileged Windows accounts, 2 directory-symlink tests in `test_storage_scanner.py` require `SeCreateSymbolicLinkPrivilege` / Developer Mode and skip otherwise.
-> - **Verified in Simulated Linux Harness Only (Physical Kernel Unverified)**: Linux `udev`/`sysfs` enumeration (`LinuxUdevProvider`, `enumerate_sysfs_devices`), `sysfs` port authorization (`LinuxSysfsBlocker`), Linux `evdev` HID timing (`LinuxEvdevBackend`), and `deploy/linux/*` (`systemd` units, `99-usb-analyzer.rules`, `install.sh`, `uninstall.sh`) have been tested only via mocked/temporary filesystem fixtures (`test_linux_monitor.py`, `test_cross_platform_capabilities.py`, `test_hid_detector.py`) and `bash -n` syntax checks—**not** on a physical Linux kernel with live USB hardware.
+> - **Verified on Windows 11 Home (Python `3.14.7`)**: FastAPI/Uvicorn API (`127.0.0.1:8000`), SQLite v3 WAL persistence + SHA-256 event hash chain + online backup/restore, VirusTotal `yara-x` storage scanner (`21` rules = `18` `.yar` + `3` built-in, `7` hash IOCs), reversible Quarantine Vault with cross-drive restore, Windows SetupAPI + `cfgmgr32` fast USB discovery (`30.86 ms` live vs `4391.0 ms` WMI fallback = `142.3x` faster on connected host USB hardware), UASP `USBSTOR`/`SCSI\DISK` ancestor normalization, `pnputil` port enforcement probe (`cfgmgr32` `CM_Get_DevNode_Status`), Windows Raw Input (`WM_INPUT`) HID backend, prebuilt offline Vite dashboard (`code/usb_analyzer/api/static/dist/`), Windows batch launchers (`start_usb_analyzer.bat` / `stop_usb_analyzer.bat`), Windows bundle staging (`deploy/windows/build_bundle.ps1` -> `131` hashed files), PowerShell AST syntax checks, Git Bash `bash -n` on Linux scripts, `uv build --wheel` (`119` files), Playwright Chromium E2E, and automated backend tests (`code/tests/`, with `2` symlink tests skipped in `test_storage_scanner.py` due to unprivileged Windows `WinError 1314`). Static checks (`ruff`, `mypy`, `bandit -ll`, `pip-audit`) all exited **`0`**.
+> - **Verified in Simulated Linux Harness Only (Physical Kernel Unverified)**: Linux `pyudev` netlink / `sysfs` enumeration (`LinuxUdevProvider`, `enumerate_sysfs_devices`) + LUKS `/dev/mapper` correlation, `sysfs` port authorization (`LinuxSysfsBlocker`), Linux hot-plug `evdev` HID timing (`LinuxEvdevBackend`), and `deploy/linux/*` (`systemd` units, `99-usb-analyzer.rules`, `install.sh`, `uninstall.sh`, `build_wheelhouse.sh`) have been tested only via mocked/temporary filesystem fixtures (`test_linux_monitor.py`, `test_cross_platform_capabilities.py`, `test_hid_detector.py`) and `bash -n` syntax checks—**not** on a physical Linux kernel with live USB hardware.
+> - **Unsigned Developer Distribution**: No Authenticode code-signing certificate or kernel minifilter/WDM driver (`WDK`/`WHQL`) is included in this repository (`deploy/windows/usb_analyzer.iss` builds an unsigned installer when Inno Setup 6 `ISCC.exe` is installed).
 
 ---
 
 ## Key Capabilities & Security Guarantees
 
-- **Hardware Fingerprinting & Spoof Detection**: Extracts `VID`, `PID`, factory serial numbers (distinguishing real hardware serials from Windows port-synthesized instance IDs like `6&1234567&0`), USB classes, and composite interfaces; detects `VID:PID` serial spoofing against the whitelist and flags 5 known BadUSB hardware signatures (Hak5 Rubber Ducky, Teensy/MalDuino, Digispark, Bash Bunny, GreatFET/FaceDancer).
+- **Hardware Fingerprinting, UASP Linking & Spoof Detection**: Extracts `VID`, `PID`, revision, interfaces, real vs port-synthesized serial numbers, and traverses PnP/`sysfs` ancestors (`USB\...`, `USBSTOR\...`, UASP `SCSI\DISK...`, Linux `/dev/mapper/*`); checks `KNOWN_ATTACKER_SIGNATURES` (`5` BadUSB hardware profiles) and `expected_serials` spoofing + `serial_omitted_or_placeholder` anomalies without false positives on twin devices.
 - **Read-Only Storage Malware Analyzer (`0–100` Risk Score)**:
-  - **VirusTotal YARA-X Engine (`yara-x`)**: Evaluates **19** compiled YARA-X rules (16 rules in `usb_malware.yar` + 3 built-in filename/PE masquerade rules; zero `eval()`) and **7** SHA-256/MD5 malware IOCs.
-  - **Static & Archive Analysis**: Single-pass SHA-256/MD5 hashing, Shannon entropy (`0.00–8.00` b/B), magic-byte + COFF/PE header checks, double-extension & RTLO (`U+202E`) detection, and bounded ZIP inspection resistant to ZIP bombs and ZipSlip traversal.
-  - **Never Mutates During Scan**: Scanning opens files read-only and skips symlinks/reparse points and OS metadata folders (`System Volume Information`, `$Recycle.Bin`).
-- **Operator-Controlled Reversible Quarantine Vault**: Moves suspicious files off verified mounted removable USB drives into `data/quarantine/<uuid>.quar` using atomic `O_EXCL` + `fsync`, strict symlink/reparse/traversal blocking, pre/mid/post-copy SHA-256 verification, `0600` / `icacls` restrictions, and reversible restore/delete audit trails. Refuses all mutations in `audit_only` mode.
-- **Non-Keylogging BadUSB HID Timing Defense**: Uses Windows Raw Input (`WM_INPUT` + `GetRawInputDeviceInfoW`) and Linux `evdev` (`/dev/input/event*`) to measure inter-keystroke intervals (`IKIs`), robotic cadence standard deviation, and distinct key-transition counts. Key identifiers are hashed immediately with an ephemeral random 16-byte per-session salt (BLAKE2b); **plaintext keystrokes are never stored or logged**.
-- **Zero-Trust Policy Engine (`enforce` / `balanced` / `audit_only`)**:
-  - `enforce` *(default)*: Strict allowlist—unregistered devices are disabled at the USB port (`pnputil` on Windows, `sysfs` `authorized=0` on Linux) when elevated.
-  - `balanced`: Permits configured standard desktop peripherals (`DEFAULT_BALANCED_PERIPHERAL_CATEGORIES`) while still enforcing strict serial/spoof rules, storage scanning, and BadUSB defense.
+  - **VirusTotal YARA-X Engine (`yara-x`)**: Evaluates **21** compiled YARA-X rules (rule set `e600cd7e...`, classifying bare PE MZ+API rules cleanly as `warning` below `confirmed_malicious` and using `36 KiB` ISO-9660 `CD001` header coverage) plus **7** SHA-256/MD5 malware IOCs.
+  - **Archive, Tail & Stream Inspection**: Single-pass SHA-256/MD5 hashing, Shannon entropy (`0.00–8.00` b/B), magic-byte + PE heuristics, double-extension & RTLO (`U+202E`) checks, bounded `.zip`/`.tar`/`.tgz`/OOXML archive inspection, NTFS Alternate Data Stream (ADS) inspection, `>5 MiB` tail YARA check, explicit `unable_to_scan` / `partially_scanned` outcomes for encrypted/corrupted ZIPs & `.iso`/`.img` containers (never masked as `0/100 SAFE`), and opt-in Host AV CLI integration (`USB_ANALYZER_HOST_AV_SCAN_ENABLED=true`).
+  - **Never Mutates During Scan**: Opens files read-only and skips symlinks/reparse points and OS metadata folders (`System Volume Information`, `$Recycle.Bin`).
+- **Operator-Controlled Reversible Quarantine Vault**: Moves suspicious files off verified mounted removable USB drives into `data/quarantine/<uuid>.quar` using atomic `O_EXCL` + `fsync`, strict symlink/reparse/traversal blocking (including dangling symlinks & alternate restore dirs), triple SHA-256 verification, restrictive DACLs/ACL (`SYSTEM`, `Administrators`, owner only), unlinking removable sources before DB insertion, and reversible restore (including alternate `target_dir` cross-drive fallback on mounted USB volumes). Refuses mutations in `audit_only` mode.
+- **Non-Keylogging BadUSB HID Timing Defense**: Uses x64-typed Windows Raw Input (`WM_INPUT` + `GetRawInputDeviceInfoW`) and hot-plug Linux `evdev` (`/dev/input/event*`) to measure inter-keystroke intervals (`IKIs`), robotic cadence standard deviation, and short `8`-key injection bursts while isolating `hDevice == 0` synthetic events to `"SOFTWARE\\UNATTRIBUTED_INPUT"`. Key identifiers are salted immediately with ephemeral random 16-byte BLAKE2b keys; **plaintext keystrokes are never stored or logged**.
+- **Safe Zero-Trust Policy Engine (`balanced` / `enforce` / `audit_only`)**:
+  - `balanced` *(default)*: Wires `console_hid_self_protect = true` to safeguard active console keyboards/mice from self-lockout at startup and permits standard peripherals while strictly checking serial spoofing, BadUSB HID cadence, and removable storage scans.
+  - `enforce`: Strict allowlist—unregistered devices are disabled at the USB port (`pnputil` + `cfgmgr32` verification on Windows when elevated; `sysfs` `authorized=0` on Linux), while safeguarding active console HID inputs.
   - `audit_only`: Observe-and-log only; never invokes port blockers and refuses quarantine mutations.
-- **Hardened Local API & Prebuilt Offline Console**: Loopback `Origin` and `Sec-Fetch-Site` enforcement, `X-Frame-Options: DENY`, `X-API-Token` / `Bearer` token auth (`.api_token` at `0600` permissions), HMAC-bound `HttpOnly; SameSite=Lax` cookie + `X-CSRF-Token` session bootstrap, first-frame WebSocket JSON authentication, and an offline Vite bundle with zero external CDN requests.
+- **Hardened Local API & WCAG 2.2 AA Offline Console**: Enforces strict loopback `Origin` & scheme/port rules (`"testserver"` opt-in only for tests), authenticates **all** `16` sensitive GET + `12` POST + `3` DELETE + WS routes with HMAC-bound TTL (`3600s`) `HttpOnly; SameSite=Lax` cookie + `X-CSRF-Token` or `.api_token`, offloads blocking I/O via `asyncio.to_thread`, syncs monitor heartbeat/capabilities via SQLite v3, and serves a prebuilt React 19 + Vite 6 console with Light/Dark/System themes, first-run onboarding, backup/restore UI, and zero external CDN requests.
 
 ---
 
@@ -36,21 +37,20 @@
   Physical USB / Storage / HID Events
                  │
                  ▼
-  Device Monitor (Windows WMI STA + WM_INPUT | Linux pyudev/sysfs + evdev)
-    ├─ Hardware Fingerprinting & Spoof Detection
-    ├─ StorageScanService (read-only YARA-X, hashes, entropy, magic bytes)
-    ├─ BadUsbDetector (non-logging IKI timing & robotic cadence)
-    └─ PolicyEngine (enforce / balanced / audit_only -> pnputil | sysfs)
+  Device Monitor (Windows SetupAPI+cfgmgr32+WMI | Linux pyudev/sysfs+evdev)
+    ├─ Canonical UASP/LUKS Identity & Spoof Detection
+    ├─ StorageScanService (read-only YARA-X, hashes, archives, ADS, opt-in AV)
+    ├─ BadUsbDetector (non-logging IKI timing & robotic burst heuristics)
+    └─ PolicyEngine (balanced [default] | enforce | audit_only -> pnputil | sysfs)
                  │
                  ▼  (ApiEventClient + ResilientEventSink + FIFO OfflineEventSpool)
-  FastAPI + Uvicorn (127.0.0.1:8000)
-    ├─ SQLite v2 (WAL, SHA-256 event hash chain, file_scans, file_analyses,
-    │             quarantine_records, audit_log, whitelist, session_allows)
-    ├─ Authenticated WebSocket (/api/v1/ws/telemetry)
+  FastAPI + Uvicorn (127.0.0.1:8000, asyncio.to_thread offload)
+    ├─ SQLite v3 (WAL, composite indexes, SHA-256 hash chain, backup/restore, retention)
+    ├─ Authenticated REST & WebSocket (/api/v1/ws/telemetry)
     └─ CSV / JSON / Pure-Python Vector PDF Forensic Reports
                  │
                  ▼
-  Prebuilt React 19 + Vite 6 Console (http://127.0.0.1:8000/)
+  Prebuilt React 19 + Vite 6 Console (http://127.0.0.1:8000/, Light/Dark, WCAG AA)
 ```
 
 ---
@@ -68,16 +68,9 @@
 - **Administrator / root privileges (for active port blocking)**: Unprivileged processes can still monitor, scan storage, inspect capabilities, and export reports; Windows `pnputil /disable-device` requires an elevated Administrator shell or Scheduled Task.
 
 ### Option A: Windows Batch Launchers (Recommended for Local Evaluation)
-Start the detached API + Windows monitor and verify `/api/v1/health`:
 ```powershell
 .\start_usb_analyzer.bat
-```
-Pass `--open` to open `http://127.0.0.1:8000/` in your default browser only after `/api/v1/health` reports healthy:
-```powershell
 .\start_usb_analyzer.bat --open
-```
-Stop background services and verify zero processes remain:
-```powershell
 .\stop_usb_analyzer.bat
 ```
 
@@ -99,8 +92,8 @@ $env:PYTHONPATH = "$PWD\code"
 .\venv\Scripts\python.exe -m usb_analyzer.device_monitor.windows
 ```
 
-### Option D: Windows Scheduled Tasks & Linux `systemd`/`udev`
-See [DEPLOYMENT.md](docs/DEPLOYMENT.md) for [`deploy/windows/install_service.ps1`](deploy/windows/install_service.ps1), [`deploy/windows/upgrade_backup.ps1`](deploy/windows/upgrade_backup.ps1), [`deploy/windows/uninstall_service.ps1`](deploy/windows/uninstall_service.ps1), and [`deploy/linux/install.sh`](deploy/linux/install.sh).
+### Option D: Windows Bundles / Scheduled Tasks & Linux `systemd`/`udev`
+See [DEPLOYMENT.md](docs/DEPLOYMENT.md) for [`deploy/windows/bootstrap_venv.ps1`](deploy/windows/bootstrap_venv.ps1), [`deploy/windows/build_bundle.ps1`](deploy/windows/build_bundle.ps1), [`deploy/windows/usb_analyzer.iss`](deploy/windows/usb_analyzer.iss), [`deploy/windows/install_service.ps1`](deploy/windows/install_service.ps1), [`deploy/linux/build_wheelhouse.sh`](deploy/linux/build_wheelhouse.sh), and [`deploy/linux/install.sh`](deploy/linux/install.sh).
 
 ---
 
@@ -110,20 +103,20 @@ See [DEPLOYMENT.md](docs/DEPLOYMENT.md) for [`deploy/windows/install_service.ps1
 # Install Playwright Chromium once if running test_e2e_browser.py locally
 .\venv\Scripts\python.exe -m playwright install chromium
 
-# Backend unit, integration, benchmark, and Chromium E2E test suite
+# Full backend, API, benchmark, and Chromium E2E test suite
 Push-Location code
-..\venv\Scripts\python.exe -m pytest
+..\venv\Scripts\python.exe -W error::ResourceWarning -m pytest tests -ra
 
 # Static analysis, security scan & type checking (matches .github/workflows/ci.yml)
-..\venv\Scripts\python.exe -m ruff check .
-..\venv\Scripts\python.exe -m mypy --ignore-missing-imports usb_analyzer
-..\venv\Scripts\python.exe -m bandit -r usb_analyzer -ll -q
+..\venv\Scripts\ruff.exe check --no-cache .
+..\venv\Scripts\mypy.exe --config-file pyproject.toml usb_analyzer
+..\venv\Scripts\bandit.exe -r usb_analyzer -ll -q
 Pop-Location
 
 # Frontend verification & production bundle rebuild (code/frontend/)
 Push-Location code\frontend
-npm run typecheck
-npm run lint
+npx tsc --noEmit
+npx biome check src
 npm run build
 Pop-Location
 ```
@@ -134,8 +127,8 @@ Pop-Location
 
 | Document | Contents |
 | :--- | :--- |
-| [Architecture Guide](docs/ARCHITECTURE.md) | Subsystem pipeline, SQLite v2 schema, `OfflineEventSpool`, COM STA isolation, API & React/Vite dashboard |
-| [Capability Matrix](docs/CAPABILITY_MATRIX.md) | Ground-truth classification: Verified on Windows vs Simulated Linux vs Discovery-Only vs Unsupported |
-| [Security Threat Model](docs/SECURITY_THREAT_MODEL.md) | Non-keylogging HID privacy, hash-chain boundary, PnP/sysfs/IOMMU limits, quarantine TOCTOU/symlink defenses, CSRF/WS auth |
-| [Deployment & Operations](docs/DEPLOYMENT.md) | `USB_ANALYZER_*` env vars, manual/batch/Scheduled Task/systemd startup, udev rules, online SQLite backup & restore |
-| [Troubleshooting](docs/TROUBLESHOOTING.md) | Privilege elevation, Session 0 `WM_INPUT`, COM/WMI fallback, offline `dist/`, spool backlog, auth/Origin errors |
+| [Architecture Guide](docs/ARCHITECTURE.md) | Subsystem pipeline, SQLite v3 schema, SetupAPI/UASP normalization, API & React/Vite dashboard |
+| [Capability Matrix](docs/CAPABILITY_MATRIX.md) | Ground-truth classification: Verified on Windows vs Simulated Linux vs Opt-In vs Unsupported |
+| [Security Threat Model](docs/SECURITY_THREAT_MODEL.md) | Non-keylogging HID privacy, hash-chain boundary, PnP/sysfs/IOMMU limits, quarantine & CSRF/WS auth |
+| [Deployment & Operations](docs/DEPLOYMENT.md) | `USB_ANALYZER_*` env vars, Windows bundles/Inno Setup/tasks, Linux wheelhouse/`systemd`/`udev`, SQLite backup/restore |
+| [Troubleshooting](docs/TROUBLESHOOTING.md) | Privilege elevation, Session 0 `WM_INPUT`, SetupAPI/WMI fallback, encrypted archive alerts, auth/Origin errors |
