@@ -267,7 +267,7 @@ def _block_matches_device(dev_spec: str, block_name: str) -> bool:
 
 
 def _find_mount_points_for_sysfs(device_path: Path) -> set[str]:
-    """Find mount points associated with this USB device from /proc/mounts."""
+    """Find mount points associated with this USB device, including dm-crypt/LUKS holders."""
     mount_points: set[str] = set()
     proc_mounts = Path("/proc/mounts")
     if not proc_mounts.is_file():
@@ -286,12 +286,51 @@ def _find_mount_points_for_sysfs(device_path: Path) -> set[str]:
     if not block_names:
         return mount_points
 
+    # Resolve any device-mapper / LUKS holders mapped over USB partitions (e.g. sda1 -> dm-0 -> /dev/mapper/...)
+    mapper_aliases: set[str] = set()
+    sys_class_block = Path("/sys/class/block")
+    if sys_class_block.is_dir():
+        pending_blocks = list(block_names)
+        visited_blocks: set[str] = set()
+        while pending_blocks:
+            bname = pending_blocks.pop()
+            if bname in visited_blocks:
+                continue
+            visited_blocks.add(bname)
+            dm_name_file = sys_class_block / bname / "dm" / "name"
+            if dm_name_file.is_file():
+                try:
+                    dm_name = dm_name_file.read_text(encoding="utf-8", errors="replace").strip()
+                    if dm_name:
+                        mapper_aliases.add(dm_name)
+                except OSError:
+                    pass
+            # Collect holders from parent block and any partition subdirs (sda/sda1/holders/*)
+            candidate_holder_dirs = [sys_class_block / bname / "holders"]
+            try:
+                for sub in (sys_class_block / bname).iterdir():
+                    if sub.is_dir() and sub.name.startswith(bname):
+                        candidate_holder_dirs.append(sub / "holders")
+            except OSError:
+                pass
+            for holders_dir in candidate_holder_dirs:
+                if holders_dir.is_dir():
+                    try:
+                        for holder in holders_dir.iterdir():
+                            block_names.add(holder.name)
+                            pending_blocks.append(holder.name)
+                    except OSError:
+                        pass
+
     try:
         for line in proc_mounts.read_text(encoding="utf-8", errors="replace").splitlines():
             parts = line.split()
             if len(parts) >= 2:
                 dev_spec, mount_dir = parts[0], parts[1].replace("\\040", " ")
-                if any(_block_matches_device(dev_spec, b_name) for b_name in block_names):
+                spec_name = Path(dev_spec).name
+                if any(_block_matches_device(dev_spec, b_name) for b_name in block_names) or (
+                    dev_spec.startswith("/dev/mapper/") and spec_name in mapper_aliases
+                ):
                     mount_points.add(mount_dir)
     except OSError:
         pass
@@ -300,16 +339,80 @@ def _find_mount_points_for_sysfs(device_path: Path) -> set[str]:
 
 
 class LinuxUdevProvider(DeviceProvider):
-    """Enumerate USB devices on Linux via pyudev or sysfs."""
+    """Enumerate USB devices on Linux via pyudev or sysfs with netlink change events."""
 
     def __init__(self, sysfs_root: str | Path = LINUX_USB_SYSFS_ROOT) -> None:
         self.sysfs_root = Path(sysfs_root)
+        self._pyudev_mod: Any = None
         self._udev_context: Any = None
+        self._udev_monitor: Any = None
         try:
             pyudev = importlib.import_module("pyudev")
+            self._pyudev_mod = pyudev
             self._udev_context = pyudev.Context()
         except ImportError:
             pass
+
+    def _ensure_monitor(self) -> Any:
+        if self._udev_monitor is not None:
+            return self._udev_monitor
+        if self._pyudev_mod is None or self._udev_context is None:
+            return None
+        try:
+            monitor = self._pyudev_mod.Monitor.from_netlink(self._udev_context)
+            monitor.filter_by(subsystem="usb")
+            monitor.filter_by(subsystem="block")
+            monitor.start()
+            self._udev_monitor = monitor
+            return monitor
+        except (OSError, RuntimeError, ValueError, AttributeError) as exc:
+            logger.debug("pyudev netlink monitor unavailable (%s); using interval wait", exc)
+            return None
+
+    def wait_for_change(
+        self,
+        timeout_seconds: float = 1.0,
+        stop_event: Event | None = None,
+        debounce_seconds: float = 0.15,
+    ) -> bool:
+        """Wait for a udev USB/block arrival/removal netlink event up to timeout_seconds."""
+        if timeout_seconds <= 0:
+            return False
+        if stop_event is not None and stop_event.is_set():
+            return False
+
+        monitor = self._ensure_monitor()
+        if monitor is None:
+            if stop_event is not None:
+                stop_event.wait(timeout_seconds)
+            return False
+
+        import select
+
+        deadline = __import__("time").monotonic() + timeout_seconds
+        try:
+            fd = monitor.fileno()
+        except (OSError, AttributeError, ValueError):
+            if stop_event is not None:
+                stop_event.wait(timeout_seconds)
+            return False
+
+        while not (stop_event is not None and stop_event.is_set()):
+            remaining = deadline - __import__("time").monotonic()
+            if remaining <= 0:
+                return False
+            readable, _, _ = select.select([fd], [], [], min(remaining, 0.2))
+            if readable:
+                # Drain queued udev netlink bursts during short debounce window
+                while monitor.poll(timeout=0) is not None:
+                    pass
+                if debounce_seconds > 0:
+                    if stop_event is not None and stop_event.wait(debounce_seconds):
+                        return False
+                    while monitor.poll(timeout=0) is not None:
+                        pass
+                return True
+        return False
 
     def list_devices(self) -> dict[str, UsbDevice]:
         if self._udev_context is not None:
@@ -498,6 +601,7 @@ def main() -> None:
             store=policy_store,
             blocker=LinuxSysfsBlocker(),
             mode=effective_mode,
+            protect_initial_console_hid=settings.console_hid_self_protect,
         )
         logger.info(
             "Starting USB Analyzer Linux device monitor; API base URL: %s, Policy mode: %s",

@@ -172,3 +172,35 @@ def test_block_matches_device_avoids_prefix_collision() -> None:
     assert _block_matches_device("/dev/sda", "sda") is True
     assert _block_matches_device("/dev/nvme0n1p1", "nvme0n1") is True
     assert _block_matches_device("/dev/sdab1", "sda") is False
+
+
+def test_linux_luks_holder_mount_lookup_and_netlink_wait(tmp_path: Path, monkeypatch) -> None:
+    from usb_analyzer.device_monitor import linux as linux_mod
+
+    fake_sys_block = tmp_path / "sys_class_block"
+    holders = fake_sys_block / "sdb" / "sdb1" / "holders"
+    holders.mkdir(parents=True)
+    (holders / "dm-0").mkdir()
+    dm_dir = fake_sys_block / "dm-0" / "dm"
+    dm_dir.mkdir(parents=True)
+    (dm_dir / "name").write_text("luks_usb_vault\n", encoding="utf-8")
+
+    usb_sysfs = tmp_path / "sys_usb" / "1-3"
+    (usb_sysfs / "block" / "sdb").mkdir(parents=True)
+
+    fake_mounts = tmp_path / "mounts"
+    fake_mounts.write_text("/dev/mapper/luks_usb_vault /media/user/Vault\\040USB ext4 rw 0 0\n", encoding="utf-8")
+
+    orig_path = linux_mod.Path
+
+    def mapped_path(p: str | Path) -> Path:
+        s = str(p)
+        if s == "/proc/mounts":
+            return fake_mounts
+        if s == "/sys/class/block":
+            return fake_sys_block
+        return orig_path(p)
+
+    monkeypatch.setattr(linux_mod, "Path", mapped_path)
+    mounts = linux_mod._find_mount_points_for_sysfs(usb_sysfs)
+    assert "/media/user/Vault USB" in mounts

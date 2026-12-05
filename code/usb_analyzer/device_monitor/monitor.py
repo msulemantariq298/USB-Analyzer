@@ -1,8 +1,15 @@
+from __future__ import annotations
+
+import json
 import logging
+import os
+import sqlite3
 import time
 from collections import deque
 from collections.abc import Mapping
+from contextlib import suppress
 from dataclasses import dataclass, field, replace
+from datetime import UTC, datetime
 from threading import Event
 from typing import Any, Protocol
 
@@ -20,7 +27,23 @@ from usb_analyzer.policy.models import PolicyMode
 
 logger = logging.getLogger(__name__)
 
-_USB_DEVICE_ID_PREFIXES = ("USB\\", "USBSTOR\\", "USB/")
+_USB_DEVICE_ID_PREFIXES = ("USB\\", "USBSTOR\\", "USB/", "SCSI\\DISK")
+
+
+def _resolve_canonical_usb_id(device: UsbDevice | None) -> str | None:
+    """Resolve physical root USB instance ID for storage child nodes (USBSTOR / UASP SCSI)."""
+    if device is None:
+        return None
+    canonical = (device.provenance or {}).get("canonical_usb_id")
+    if canonical:
+        return canonical
+    if (
+        device.parent_device_id
+        and device.device_id.upper().startswith(("USBSTOR\\", "SCSI\\DISK"))
+        and device.parent_device_id.upper().startswith(("USB\\", "USB/"))
+    ):
+        return device.parent_device_id
+    return None
 
 
 @dataclass(frozen=True)
@@ -108,6 +131,9 @@ def _event_for(device: UsbDevice, connected: bool) -> DeviceEvent:
     }
     if device.parent_device_id:
         details["parent_device_id"] = device.parent_device_id
+    canonical_usb_id = _resolve_canonical_usb_id(device)
+    if canonical_usb_id:
+        details["canonical_usb_id"] = canonical_usb_id
     if device.port_location:
         details["port_location"] = device.port_location
     if fingerprint.vendor_id:
@@ -172,6 +198,55 @@ class DeviceMonitor:
         self.blocked_device_ids: set[str] = set()
         self._pending_events: deque[DeviceEvent] = deque(maxlen=256)
         self._last_volume_check: dict[tuple[str, str], float] = {}
+        self._last_heartbeat_at: float = 0.0
+        self._heartbeat_interval_seconds: float = 5.0
+
+    def _sync_policy_mode_from_store(self) -> None:
+        """Keep long-lived monitor PolicyEngine synchronized with SQLite policy_mode changes."""
+        if self.policy_engine is None:
+            return
+        store = self.policy_engine.store
+        getter = getattr(type(store), "get_policy_mode", None)
+        if not callable(getter):
+            return
+        with suppress(sqlite3.Error, OSError, ValueError):
+            persisted = store.get_policy_mode()
+            if persisted is not None and persisted != self.policy_engine.mode:
+                self.policy_engine.mode = persisted
+                logger.info("Synchronized monitor policy mode from store: %s", persisted.value)
+
+    def _publish_heartbeat(self, *, status: str = "running", force: bool = False) -> None:
+        """Persist lightweight monitor liveness and HID hook status into policy_settings."""
+        if self.policy_engine is None:
+            return
+        now = time.monotonic()
+        if not force and status == "running" and (now - self._last_heartbeat_at) < self._heartbeat_interval_seconds:
+            return
+        store = self.policy_engine.store
+        setter = getattr(type(store), "set_setting", None)
+        if not callable(setter):
+            return
+
+        hid_status: dict[str, Any]
+        if self.hid_detector is not None:
+            hid_status = dict(self.hid_detector.get_capability_status())
+        else:
+            hid_status = {
+                "status": "INACTIVE",
+                "backend": "null",
+                "per_device_attribution": False,
+                "monitored_devices": 0,
+            }
+        payload = {
+            "pid": os.getpid(),
+            "status": status,
+            "updated_at": datetime.now(UTC).isoformat(),
+            "policy_mode": self.policy_engine.mode.value,
+            "hid": hid_status,
+        }
+        with suppress(sqlite3.Error, OSError, ValueError, RuntimeError):
+            store.set_setting("monitor_heartbeat", json.dumps(payload, sort_keys=True))
+            self._last_heartbeat_at = now
 
     def _emit_event(self, event: DeviceEvent) -> bool:
         """Emit an event safely, buffering on transient network/API outages."""
@@ -265,10 +340,17 @@ class DeviceMonitor:
 
         now = time.monotonic()
         active_keys: set[tuple[str, str]] = set()
-        reschedule_fn = getattr(self.storage_scan_scheduler, "check_and_reschedule", None)
+        # Use type() lookup so unittest.mock.Mock does not synthesize check_and_reschedule_async
+        if callable(getattr(type(self.storage_scan_scheduler), "check_and_reschedule_async", None)):
+            reschedule_fn = getattr(self.storage_scan_scheduler, "check_and_reschedule_async", None)
+        else:
+            reschedule_fn = getattr(self.storage_scan_scheduler, "check_and_reschedule", None)
 
         for device_id, device in current.items():
-            if device_id in self.blocked_device_ids:
+            canonical_id = _resolve_canonical_usb_id(device)
+            if device_id in self.blocked_device_ids or (
+                canonical_id is not None and canonical_id in self.blocked_device_ids
+            ):
                 continue
             old_device = previous.get(device_id)
             previous_paths = (
@@ -323,65 +405,81 @@ class DeviceMonitor:
             "Monitoring USB devices; initial inventory contains %d device(s)",
             len(initial),
         )
+        self._sync_policy_mode_from_store()
 
         previous: dict[str, UsbDevice] = {}
         if populate_initial and initial:
             initial_events = diff_devices({}, initial)
             for event in initial_events:
-                self._process_event(event, initial)
+                self._process_event(event, initial, is_initial_inventory=True)
             if self.storage_scan_scheduler is not None:
                 now = time.monotonic()
                 for device_id, device in initial.items():
-                    if device_id in self.blocked_device_ids:
+                    canonical_id = _resolve_canonical_usb_id(device)
+                    if device_id in self.blocked_device_ids or (
+                        canonical_id is not None and canonical_id in self.blocked_device_ids
+                    ):
                         continue
                     for volume_path in device.volume_paths:
                         self.storage_scan_scheduler.schedule(device_id, volume_path)
                         self._last_volume_check[(device_id, volume_path.casefold())] = now
+            self._publish_heartbeat(status="running", force=True)
             previous = initial
         else:
             previous = initial
 
         consecutive_errors = 0
         wait_seconds = self.interval_seconds
-        while not self._wait_next_cycle(
-            stop_event,
-            wait_seconds,
-            use_change_wait=(consecutive_errors == 0),
-        ):
-            try:
-                self._flush_pending_events()
-                current = dict(self.provider.list_devices())
-                events = diff_devices(previous, current)
-                for event in events:
-                    self._process_event(event, current)
+        try:
+            while not self._wait_next_cycle(
+                stop_event,
+                wait_seconds,
+                use_change_wait=(consecutive_errors == 0),
+            ):
+                try:
+                    self._sync_policy_mode_from_store()
+                    self._flush_pending_events()
+                    current = dict(self.provider.list_devices())
+                    events = diff_devices(previous, current)
+                    for event in events:
+                        self._process_event(event, current)
 
-                if (
-                    self.policy_engine is not None
-                    and self.blocked_device_ids
-                    and hasattr(self.policy_engine.store, "is_device_allowed_session")
-                ):
-                    for blocked_id in list(self.blocked_device_ids):
-                        if self.policy_engine.store.is_device_allowed_session(blocked_id):
-                            self.blocked_device_ids.discard(blocked_id)
+                    if (
+                        self.policy_engine is not None
+                        and self.blocked_device_ids
+                        and hasattr(type(self.policy_engine.store), "is_device_allowed_session")
+                    ):
+                        for blocked_id in list(self.blocked_device_ids):
+                            if self.policy_engine.store.is_device_allowed_session(blocked_id):
+                                self.blocked_device_ids.discard(blocked_id)
 
-                if self.storage_scan_scheduler is not None:
-                    self._schedule_storage_scans(previous, current)
+                    if self.storage_scan_scheduler is not None:
+                        self._schedule_storage_scans(previous, current)
 
-                previous = current
-                consecutive_errors = 0
-                wait_seconds = self.interval_seconds
-            except Exception as exc:  # noqa: BLE001 - WMI/COM/udev errors may inherit Exception directly
-                consecutive_errors += 1
-                wait_seconds = self._poll_backoff_delay(consecutive_errors)
-                logger.error(
-                    "USB monitoring poll failed (attempt %d): %s; retrying in %.2fs",
-                    consecutive_errors,
-                    exc,
-                    wait_seconds,
-                    exc_info=True,
-                )
+                    self._publish_heartbeat(status="running")
+                    previous = current
+                    consecutive_errors = 0
+                    wait_seconds = self.interval_seconds
+                except Exception as exc:  # noqa: BLE001 - WMI/COM/udev errors may inherit Exception directly
+                    consecutive_errors += 1
+                    wait_seconds = self._poll_backoff_delay(consecutive_errors)
+                    logger.error(
+                        "USB monitoring poll failed (attempt %d): %s; retrying in %.2fs",
+                        consecutive_errors,
+                        exc,
+                        wait_seconds,
+                        exc_info=True,
+                    )
+        finally:
+            self._publish_heartbeat(status="stopped", force=True)
 
-    def _process_event(self, event: DeviceEvent, current: Mapping[str, UsbDevice]) -> None:
+    def _process_event(
+        self,
+        event: DeviceEvent,
+        current: Mapping[str, UsbDevice],
+        *,
+        is_initial_inventory: bool = False,
+    ) -> None:
         if event.event_type == "device.disconnected":
             self._emit_event(event)
             logger.info(
@@ -391,11 +489,11 @@ class DeviceMonitor:
                 event.details.get("name") or "unnamed device",
             )
             self.blocked_device_ids.discard(event.device_id)
-            if (
-                self.policy_engine is not None
-                and hasattr(self.policy_engine.store, "clear_device_session")
-            ):
-                self.policy_engine.store.clear_device_session(event.device_id)
+            if self.policy_engine is not None:
+                if hasattr(self.policy_engine, "unregister_console_hid"):
+                    self.policy_engine.unregister_console_hid(event.device_id)
+                if hasattr(self.policy_engine.store, "clear_device_session"):
+                    self.policy_engine.store.clear_device_session(event.device_id)
             if self.hid_detector is not None:
                 self.hid_detector.unregister_hid_device(event.device_id)
             return
@@ -449,6 +547,9 @@ class DeviceMonitor:
         dev_label = event.details.get("friendly_name") or event.details.get("name") or "USB Device"
         dev_type = str(event.details.get("device_type") or fp.device_type)
 
+        canonical_usb_id = _resolve_canonical_usb_id(device)
+        policy_target_id = canonical_usb_id or event.device_id
+
         # 1. Check Identity Spoofing (ignoring port-synthesized instance IDs)
         trusted_list = self.policy_engine.store.list()
         is_spoofed, spoof_reason, spoof_details = detect_spoofed_identity(fp, trusted_list)
@@ -484,7 +585,7 @@ class DeviceMonitor:
             self._emit_event(spoof_event)
 
             block_decision, block_event = self.policy_engine.block_threat(
-                device_id=event.device_id,
+                device_id=policy_target_id,
                 reason=spoof_reason or "Spoofed USB identity detected",
                 threat_type="spoofed_identity",
                 details=spoof_details,
@@ -505,6 +606,7 @@ class DeviceMonitor:
             self._emit_event(block_event)
             if block_decision.blocked_successfully:
                 self.blocked_device_ids.add(event.device_id)
+                self.blocked_device_ids.add(policy_target_id)
             return
 
         # 2. Check Known Attacker Hardware Signatures (Hak5 / MalDuino / BadUSB)
@@ -538,7 +640,7 @@ class DeviceMonitor:
             self._emit_event(attacker_event)
 
             block_decision, block_event = self.policy_engine.block_threat(
-                device_id=event.device_id,
+                device_id=policy_target_id,
                 reason=attacker_reason or "Known attack hardware detected",
                 threat_type="attack_hardware",
                 details=event.details,
@@ -558,24 +660,52 @@ class DeviceMonitor:
             self._emit_event(block_event)
             if block_decision.blocked_successfully:
                 self.blocked_device_ids.add(event.device_id)
+                self.blocked_device_ids.add(policy_target_id)
             return
 
         # 3. Policy evaluation (no is_standard_peripheral bypass under ENFORCE!)
         decision, policy_events = self.policy_engine.evaluate_device(
-            device_id=event.device_id,
+            device_id=policy_target_id,
             serial_number=serial,
             vendor_id=fp.vendor_id,
             product_id=fp.product_id,
             device_type=dev_type,
             details=event.details,
+            is_initial_inventory=is_initial_inventory,
+            alternate_device_ids=(event.device_id,),
         )
 
-        if decision.matched_entry is not None:
+        if decision.action == "allow_console_baseline":
+            event.details["verdict"] = "SAFE"
+            event.details["risk"] = "None (Startup Console HID Safeguard)"
+            event.details["action_taken"] = "Safeguarded Console Input (Approve in Whitelist)"
+            event.details["summary"] = (
+                f"{dev_label} ({dev_type}) — SAFE: Existing console input device safeguarded at startup."
+            )
+            self._emit_event(event)
+            logger.info("Safeguarded baseline console HID %s (%s)", event.device_id, dev_label)
+            for pe in policy_events:
+                pe.details.update({
+                    "verdict": event.details["verdict"],
+                    "risk": event.details["risk"],
+                    "action_taken": event.details["action_taken"],
+                    "summary": event.details["summary"],
+                    "suppress_toast": True,
+                })
+                self._emit_event(pe)
+            return
+
+        if decision.matched_entry is not None or decision.action == "allow_session":
+            rule_name = (
+                decision.matched_entry.name
+                if decision.matched_entry is not None
+                else "temporary session authorization"
+            )
             event.details["verdict"] = "SAFE"
             event.details["risk"] = "None (Authorized Peripheral)"
             event.details["action_taken"] = "Allowed & Active"
             event.details["summary"] = (
-                f"{dev_label} ({dev_type}) — SAFE: Authorized by whitelist rule '{decision.matched_entry.name}'."
+                f"{dev_label} ({dev_type}) — SAFE: Authorized by whitelist rule '{rule_name}'."
             )
             self._emit_event(event)
             logger.info("Sent %s event for %s (%s)", event.event_type, event.device_id, dev_label)
@@ -656,6 +786,7 @@ class DeviceMonitor:
 
         if decision.blocked_successfully:
             self.blocked_device_ids.add(event.device_id)
+            self.blocked_device_ids.add(policy_target_id)
 
         for pe in policy_events:
             pe.details["verdict"] = "WARNING"

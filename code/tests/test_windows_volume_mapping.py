@@ -260,3 +260,76 @@ def test_com_sta_wrapper_always_calls_co_uninitialize_on_error(monkeypatch) -> N
 
     assert calls == ["init", "uninit"]
     assert callable(WindowsDeviceInventoryService.list_devices)
+
+
+def test_uasp_scsi_disk_resolves_usb_parent_and_ntfs_folder_mount() -> None:
+    usb_parent = r"USB\VID_04E8&PID_61F5\S6XNNS0T12345"
+    uasp_disk = r"SCSI\DISK&VEN_SAMSUNG&PROD_PSSD_T7\6&2A12B34&0&000000"
+    nvme_disk = r"SCSI\DISK&VEN_NVME&PROD_SAMSUNG_SSD\5&9999&0&000000"
+
+    entities = [
+        FakeWmiObject(
+            PNPDeviceID=usb_parent,
+            Name="USB Attached SCSI (UAS) Mass Storage Device",
+            Manufacturer="Samsung",
+            PNPClass="USB",
+            Service="UASPStor",
+            HardwareID=[r"USB\VID_04E8&PID_61F5"],
+            LocationInfo="Port_#0003.Hub_#0001",
+            ParentDeviceID=r"USB\ROOT_HUB30\4&1111&0",
+        ),
+        FakeWmiObject(
+            PNPDeviceID=uasp_disk,
+            Name="Samsung PSSD T7 SCSI Disk Device",
+            PNPClass="DiskDrive",
+            Service="disk",
+            HardwareID=[r"SCSI\DISK&VEN_SAMSUNG"],
+            ParentDeviceID=usb_parent,
+        ),
+        FakeWmiObject(
+            PNPDeviceID=nvme_disk,
+            Name="Internal NVMe Disk",
+            PNPClass="DiskDrive",
+            Service="disk",
+            HardwareID=[],
+            ParentDeviceID=r"PCI\VEN_10DE&DEV_0001\4&123&0",
+        ),
+    ]
+
+    part_uasp = FakeWmiObject()
+    part_uasp.set_associations(
+        "Win32_LogicalDiskToPartition",
+        [FakeWmiObject(DeviceID=r"C:\Mounts\SamsungT7")],
+    )
+    wmi_uasp = FakeWmiObject(PNPDeviceID=uasp_disk)
+    wmi_uasp.set_associations("Win32_DiskDriveToDiskPartition", [part_uasp])
+
+    connection = FakeWmiConnection(entities, [wmi_uasp])
+    provider = object.__new__(WindowsWmiProvider)
+    provider._connection = connection
+
+    devices = provider.list_devices()
+
+    assert uasp_disk in devices
+    assert nvme_disk not in devices
+    uasp_dev = devices[uasp_disk]
+    assert uasp_dev.parent_device_id == usb_parent
+    assert uasp_dev.provenance["canonical_usb_id"] == usb_parent
+    assert uasp_dev.serial_number == "S6XNNS0T12345"
+    assert uasp_dev.volume_paths == ("C:\\Mounts\\SamsungT7\\",)
+    assert r"USB\VID_04E8&PID_61F5" in uasp_dev.hardware_ids
+
+
+def test_live_windows_setupapi_inventory_runs_under_500ms() -> None:
+    import sys
+    import time
+
+    if sys.platform != "win32":
+        return
+
+    with WindowsWmiProvider() as provider:
+        t0 = time.perf_counter()
+        devices = provider.list_devices()
+        elapsed = time.perf_counter() - t0
+    assert elapsed < 0.5, f"Expected <0.5s SetupAPI inventory, took {elapsed:.3f}s"
+    assert isinstance(devices, dict)

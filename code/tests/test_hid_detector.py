@@ -238,3 +238,127 @@ def test_parse_raw_input_device_path():
     assert parsed["product_id"] == "C31C"
     assert parsed["instance_id"] == "7&1234567&0&0000"
     assert parsed["pnp_id"] == r"HID\VID_046D&PID_C31C&MI_00\7&1234567&0&0000"
+
+
+def test_software_unattributed_keystrokes_never_block_physical_keyboard(tmp_path: Path):
+    sink = FakeSink()
+    store = WhitelistStore(tmp_path / "sw.db")
+    blocker = MockDeviceBlocker()
+    engine = PolicyEngine(store=store, blocker=blocker, mode=PolicyMode.ENFORCE)
+    detector = BadUsbDetector(event_sink=sink, policy_engine=engine, backend=NullHidBackend("test"))
+
+    physical_kbd = r"USB\VID_046D&PID_C31C\REAL_PHYSICAL_KBD"
+    detector.register_hid_device(physical_kbd, "Logitech Physical Keyboard")
+
+    t = 4000.0
+    for idx, ch in enumerate("powershell -w hidden -nop -enc"):
+        detector._on_backend_event(
+            HidKeystrokeEvent(
+                timestamp=t + idx * 0.004,
+                key_token=f"tok_{ch}",
+                device_path=None,
+                vendor_id=None,
+                product_id=None,
+                attribution_method="software_or_unattributed",
+            )
+        )
+
+    assert physical_kbd not in blocker.blocked_devices
+    assert blocker.blocked_devices == []
+    assert any(
+        e.event_type == "hid.injection_detected" and e.device_id == "SOFTWARE\\UNATTRIBUTED_INPUT"
+        for e in sink.events
+    )
+
+
+def test_short_robotic_8_key_payload_detected():
+    tracker = KeystrokeDynamicsTracker(window_size=15, burst_threshold_cps=22.0)
+    t = 100.0
+    alert = None
+    for ch in "win+rcmd":
+        t += 0.005
+        alert = tracker.record_keystroke(ch, timestamp=t) or alert
+    assert alert is not None
+    assert alert.is_robotic is True
+
+
+def test_linux_evdev_backend_hotplug_discovery(tmp_path: Path):
+    import sys
+
+    del tmp_path
+    sent_events = []
+
+    class FakeDev:
+        def __init__(self, path: str, fd: int, events_to_emit):
+            self.path = path
+            self.fd = fd
+            self.phys = "usb-0000:00:14.0-1.4/input0"
+            self.uniq = "HOTPLUG_01"
+            self.info = SimpleNamespace(vendor=0x03EB, product=0x2042)
+            self.name = "Hotplugged BadUSB"
+            self._events = list(events_to_emit)
+
+        def capabilities(self, verbose: bool = False):
+            del verbose
+            return {1: [30, 28]}
+
+        def read(self):
+            items, self._events = self._events, []
+            return items
+
+        def close(self):
+            self.fd = -1
+
+    hotplug_dev = FakeDev(
+        "/dev/input/event9",
+        99,
+        [SimpleNamespace(type=1, code=30 + i, value=1) for i in range(4)],
+    )
+    list_calls = 0
+
+    def fake_list_devices():
+        nonlocal list_calls
+        list_calls += 1
+        return [] if list_calls == 1 else ["/dev/input/event9"]
+
+    fake_evdev = SimpleNamespace(
+        list_devices=fake_list_devices,
+        ecodes=SimpleNamespace(EV_KEY=1, KEY_A=30, KEY_ENTER=28),
+        InputDevice=lambda _p: hotplug_dev,
+    )
+    fake_select = SimpleNamespace(select=lambda r, _w, _x, _t=None: ([r[0]] if r else [], [], []))
+
+    backend = LinuxEvdevBackend(
+        evdev_module=fake_evdev,
+        select_module=fake_select,
+        hotplug_rescan_seconds=0.05,
+    )
+    # Bypass Linux platform check by providing evdev_module
+    assert backend.start(sent_events.append) is True
+    import time
+
+    deadline = time.monotonic() + 1.0
+    while len(sent_events) < 4 and time.monotonic() < deadline:
+        time.sleep(0.02)
+    backend.stop()
+    assert len(sent_events) >= 4
+    assert sent_events[0].vendor_id == "03EB"
+    assert sent_events[0].product_id == "2042"
+    assert sys.platform is not None
+
+
+def test_windows_raw_input_backend_live_start_stop():
+    import sys
+
+    if sys.platform != "win32":
+        return
+    from usb_analyzer.hid_detector.detector import WindowsRawInputBackend
+
+    backend = WindowsRawInputBackend()
+    started = backend.start(lambda _ev: None)
+    status = backend.get_status()
+    assert started is True
+    assert status["status"] in ("ACTIVE", "DEGRADED")
+    assert status["backend"] == "windows_raw_input"
+    backend.stop()
+    assert backend.get_status()["status"] == "INACTIVE"
