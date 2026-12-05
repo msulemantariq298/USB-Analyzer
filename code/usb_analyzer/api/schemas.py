@@ -100,6 +100,20 @@ class StorageResultsResponse(BaseModel):
     file_analyses: list[dict[str, Any]]
 
 
+class QuarantineRestoreRequest(BaseModel):
+    target_dir: str | None = None
+
+
+class RetentionPurgeRequest(BaseModel):
+    days: int = Field(ge=1, le=3650)
+
+
+class RetentionPurgeResponse(BaseModel):
+    status: str
+    deleted_events: int
+    retention_days: int
+
+
 class DatabaseBackupRequest(BaseModel):
     filename: str | None = None
 
@@ -111,3 +125,24 @@ class DatabaseBackupResponse(BaseModel):
     schema_version: int
     integrity: str
     size_bytes: int
+
+
+class DatabaseBackupItem(BaseModel):
+    filename: str
+    path: str
+    size_bytes: int
+    modified_at: datetime
+    schema_version: int
+    integrity: str
+
+
+class DatabaseRestoreRequest(BaseModel):
+    filename: str
+
+
+class DatabaseRestoreResponse(BaseModel):
+    status: str
+    restored_from: str
+    schema_version: int
+    integrity: str
+    event_count: int

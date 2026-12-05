@@ -198,17 +198,54 @@ def test_generate_incident_pdf_multipage_pagination() -> None:
 def test_api_export_incident_report_pdf_reflects_live_policy_mode() -> None:
     client = TestClient(api_main.app)
     token = load_api_token(api_main.settings)
+    headers = {"X-API-Token": token}
+
+    assert client.get("/api/v1/reports/incident/pdf").status_code == 401
 
     mode_resp = client.post(
         "/api/v1/policy/mode",
         json={"mode": "audit_only"},
-        headers={"X-API-Token": token},
+        headers=headers,
     )
     assert mode_resp.status_code == 200
 
-    response = client.get("/api/v1/reports/incident/pdf")
+    response = client.get("/api/v1/reports/incident/pdf", headers=headers)
     assert response.status_code == 200
     assert response.headers["content-type"] == "application/pdf"
     assert "usb_analyzer_incident_report.pdf" in response.headers["content-disposition"]
     assert response.content.startswith(b"%PDF-1.4")
     assert b"POLICY: AUDIT ONLY" in response.content
+
+
+def test_format_scan_file_csv_row_sanitizes_and_formats() -> None:
+    from usb_analyzer.reports.common import format_scan_file_csv_row
+
+    row = format_scan_file_csv_row(
+        event_id="ev-1",
+        timestamp_iso="2026-12-04T10:00:00+00:00",
+        dev_name="Flash Disk",
+        device_id="USB\\VID_1234&PID_5678\\SN1",
+        vid="0x1234",
+        pid="0x5678",
+        serial="SN1",
+        vol_or_path="E:\\",
+        item={
+            "path": "=payload.exe",
+            "file_type": "PE32 Executable",
+            "entropy": 7.9,
+            "risk_score": 85,
+            "sha256": "aa" * 32,
+            "md5": "bb" * 16,
+            "flags": ["=cmd|calc"],
+            "metadata": {"extension": ".pdf", "extension_mismatch": True},
+        },
+    )
+    assert len(row) == 22
+    assert row[1] == "FILE"
+    assert row[3] == "CRITICAL"
+    assert row[4] == "CRITICAL"
+    assert row[12].startswith("E:\\=payload.exe") or row[12].startswith("'")
+    assert "Mismatch: .pdf" in row[13]
+    assert row[18].startswith("'=")
+    assert row[19].startswith("'=")
+    assert row[20] == "FLAGGED"
