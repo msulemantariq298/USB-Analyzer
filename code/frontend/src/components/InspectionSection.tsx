@@ -401,6 +401,7 @@ export function InspectionSection({
 
           <CustomMenu
             id="audit-filter-menu-wrap"
+            ariaLabel="Filter by security verdict"
             selectedValue={verdictFilter}
             items={VERDICT_FILTER_ITEMS}
             onSelect={(val) => onVerdictFilterChange(val as VerdictFilterValue)}
@@ -451,6 +452,7 @@ export function InspectionSection({
 
           <CustomMenu
             id="export-menu-wrap"
+            ariaLabel="Export telemetry reports"
             roleType="menuitem"
             items={EXPORT_ITEMS}
             onSelect={(val) => {
@@ -825,6 +827,13 @@ export function InspectionSection({
                       const volPath = getFileVolumePath(f, fileScans);
                       const fileSize = getFileSizeBytes(f);
                       const fullPath = resolveFullSourcePath(f, fileScans);
+                      const isAlreadyIsolated = quarantineRecords.some(
+                        (rec) =>
+                          rec.status === "quarantined" &&
+                          ((fullPath !== null &&
+                            rec.original_path.toLowerCase() === fullPath.toLowerCase()) ||
+                            (Boolean(f.sha256) && rec.sha256 === f.sha256)),
+                      );
 
                       const riskFillClass =
                         score >= 50 ? "fill-danger" : score >= 20 ? "fill-warning" : "fill-safe";
@@ -957,9 +966,15 @@ export function InspectionSection({
                                 <button
                                   type="button"
                                   className="btn-secondary btn-danger-ghost btn-sm"
+                                  disabled={isAlreadyIsolated}
+                                  title={
+                                    isAlreadyIsolated
+                                      ? "Artifact is already in Quarantine Vault"
+                                      : "Move artifact reversibly to Quarantine Vault"
+                                  }
                                   onClick={() => onIsolateFile(f)}
                                 >
-                                  Isolate
+                                  {isAlreadyIsolated ? "Isolated" : "Isolate"}
                                 </button>
                               ) : null}
                               <button

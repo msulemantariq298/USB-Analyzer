@@ -14,6 +14,7 @@ interface FileForensicDialogProps {
   file: FileAnalysisRecord | null;
   scans: FileScanSummary[];
   policyMode: PolicyMode;
+  alreadyQuarantined?: boolean;
   onClose: () => void;
   onInspectParentDevice: (deviceId: string) => void;
   onIsolateFile: (file: FileAnalysisRecord) => Promise<void>;
@@ -24,11 +25,13 @@ export function FileForensicDialog({
   file,
   scans,
   policyMode,
+  alreadyQuarantined = false,
   onClose,
   onInspectParentDevice,
   onIsolateFile,
 }: FileForensicDialogProps) {
   const [isolating, setIsolating] = useState(false);
+  const [isolateError, setIsolateError] = useState<string | null>(null);
 
   if (!file) return null;
 
@@ -75,7 +78,10 @@ export function FileForensicDialog({
           : "CLEAN";
 
   const canIsolate =
-    Boolean(fullSourcePath) && Boolean(file.device_id) && policyMode !== "audit_only";
+    Boolean(fullSourcePath) &&
+    Boolean(file.device_id) &&
+    policyMode !== "audit_only" &&
+    !alreadyQuarantined;
 
   const footer = (
     <>
@@ -103,15 +109,20 @@ export function FileForensicDialog({
             className="btn-danger btn-sm"
             disabled={!canIsolate || isolating}
             title={
-              policyMode === "audit_only"
-                ? "Quarantine mutations are disabled in Audit Only mode"
-                : "Move file reversibly to SHA-256 verified Quarantine Vault"
+              alreadyQuarantined
+                ? "Artifact is already isolated in Quarantine Vault"
+                : policyMode === "audit_only"
+                  ? "Quarantine mutations are disabled in Audit Only mode"
+                  : "Move file reversibly to SHA-256 verified Quarantine Vault"
             }
             onClick={async () => {
               setIsolating(true);
+              setIsolateError(null);
               try {
                 await onIsolateFile(file);
                 onClose();
+              } catch (err) {
+                setIsolateError(err instanceof Error ? err.message : "Failed to isolate artifact");
               } finally {
                 setIsolating(false);
               }
@@ -121,9 +132,11 @@ export function FileForensicDialog({
             <span>
               {isolating
                 ? "Isolating..."
-                : policyMode === "audit_only"
-                  ? "Quarantine Disabled (Audit Only)"
-                  : "Isolate to Quarantine"}
+                : alreadyQuarantined
+                  ? "Already Quarantined"
+                  : policyMode === "audit_only"
+                    ? "Quarantine Disabled (Audit Only)"
+                    : "Isolate to Quarantine"}
             </span>
           </button>
         ) : null}
@@ -134,12 +147,25 @@ export function FileForensicDialog({
   return (
     <ModalDialog
       open={open}
-      onClose={onClose}
+      onClose={() => {
+        setIsolateError(null);
+        onClose();
+      }}
       title="File Forensic Inspection"
       size="wide"
       icon={<ShieldAlert size={18} className="modal-icon-loden" aria-hidden="true" />}
       footer={footer}
     >
+      {isolateError ? (
+        <div className="inline-danger-banner" role="alert">
+          <AlertTriangle size={16} aria-hidden="true" />
+          <div className="inline-banner-copy">
+            <strong>Quarantine Isolation Failed</strong>
+            <span>{isolateError}</span>
+          </div>
+        </div>
+      ) : null}
+
       {scanErrors.length > 0 ? (
         <div className="inline-warning-banner" role="alert">
           <AlertTriangle size={16} aria-hidden="true" />
@@ -240,32 +266,34 @@ export function FileForensicDialog({
             ) : null}
 
             {yaraMatches.length > 0 ? (
-              <table className="detail-factor-table">
-                <thead>
-                  <tr>
-                    <th scope="col">YARA-X Rule</th>
-                    <th scope="col">Namespace</th>
-                    <th scope="col">Tags / Metadata</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {yaraMatches.map((ym, i) => (
-                    <tr key={`${ym.rule ?? "rule"}-${i}`}>
-                      <td className="mono-cell">
-                        <strong>{ym.rule || "Matched Rule"}</strong>
-                      </td>
-                      <td className="mono-cell">{ym.namespace || "default"}</td>
-                      <td className="file-sub-meta">
-                        {Array.isArray(ym.tags) && ym.tags.length > 0
-                          ? `Tags: ${ym.tags.join(", ")}`
-                          : ym.meta
-                            ? JSON.stringify(ym.meta)
-                            : "Signature matched"}
-                      </td>
+              <div className="table-responsive">
+                <table className="detail-factor-table">
+                  <thead>
+                    <tr>
+                      <th scope="col">YARA-X Rule</th>
+                      <th scope="col">Namespace</th>
+                      <th scope="col">Tags / Metadata</th>
                     </tr>
-                  ))}
-                </tbody>
-              </table>
+                  </thead>
+                  <tbody>
+                    {yaraMatches.map((ym, i) => (
+                      <tr key={`${ym.rule ?? "rule"}-${i}`}>
+                        <td className="mono-cell">
+                          <strong>{ym.rule || "Matched Rule"}</strong>
+                        </td>
+                        <td className="mono-cell">{ym.namespace || "default"}</td>
+                        <td className="file-sub-meta">
+                          {Array.isArray(ym.tags) && ym.tags.length > 0
+                            ? `Tags: ${ym.tags.join(", ")}`
+                            : ym.meta
+                              ? JSON.stringify(ym.meta)
+                              : "Signature matched"}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
             ) : null}
           </div>
         </div>
@@ -276,32 +304,34 @@ export function FileForensicDialog({
           <span className="detail-label">WEIGHTED RISK SCORE BREAKDOWN ({score} / 100)</span>
         </div>
         {factors.length > 0 ? (
-          <table className="detail-factor-table">
-            <thead>
-              <tr>
-                <th scope="col">Indicator</th>
-                <th scope="col">Category</th>
-                <th scope="col">Forensic Explanation</th>
-                <th scope="col" className="col-align-right">
-                  Weight
-                </th>
-              </tr>
-            </thead>
-            <tbody>
-              {factors.map((fac, i) => (
-                <tr key={`${fac.indicator ?? "fac"}-${i}`}>
-                  <td>
-                    <strong>{fac.indicator || "Indicator"}</strong>
-                  </td>
-                  <td className="factor-cat-cell">{fac.category || "heuristic"}</td>
-                  <td>{fac.detail || ""}</td>
-                  <td className="col-align-right tabular-num">
-                    <strong>+{Number(fac.points ?? 0)}</strong>
-                  </td>
+          <div className="table-responsive">
+            <table className="detail-factor-table">
+              <thead>
+                <tr>
+                  <th scope="col">Indicator</th>
+                  <th scope="col">Category</th>
+                  <th scope="col">Forensic Explanation</th>
+                  <th scope="col" className="col-align-right">
+                    Weight
+                  </th>
                 </tr>
-              ))}
-            </tbody>
-          </table>
+              </thead>
+              <tbody>
+                {factors.map((fac, i) => (
+                  <tr key={`${fac.indicator ?? "fac"}-${i}`}>
+                    <td>
+                      <strong>{fac.indicator || "Indicator"}</strong>
+                    </td>
+                    <td className="factor-cat-cell">{fac.category || "heuristic"}</td>
+                    <td>{fac.detail || ""}</td>
+                    <td className="col-align-right tabular-num">
+                      <strong>+{Number(fac.points ?? 0)}</strong>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
         ) : (
           <div className="detail-section-body field-hint">
             No malicious YARA-X rules, malware hashes, extension mismatches, or anomalous behavioral

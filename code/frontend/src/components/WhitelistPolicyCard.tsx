@@ -50,6 +50,7 @@ export function WhitelistPolicyCard({
         <div className="whitelist-toolbar">
           <CustomMenu
             id="policy-menu-wrap"
+            ariaLabel="Security policy mode"
             selectedValue={policyMode}
             items={POLICY_ITEMS}
             onSelect={(value) => {

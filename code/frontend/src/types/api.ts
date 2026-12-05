@@ -345,6 +345,31 @@ export interface DatabaseBackupResponse {
   size_bytes: number;
 }
 
+export interface DatabaseBackupItem {
+  filename: string;
+  path: string;
+  size_bytes: number;
+  modified_at: string;
+  schema_version: number;
+  integrity: string;
+}
+
+export interface DatabaseRestoreResponse {
+  status: string;
+  restored_from: string;
+  schema_version: number;
+  integrity: string;
+  event_count: number;
+}
+
+export interface RetentionPurgeResponse {
+  status: string;
+  deleted_events: number;
+  retention_days: number;
+}
+
+export type ThemePreference = "system" | "light" | "dark";
+
 export interface DeviceActionResponse {
   status: string;
   device_id: string;

@@ -10,6 +10,7 @@ import {
   ShieldCheck,
   SlidersHorizontal,
 } from "lucide-react";
+import { useEffect, useRef } from "react";
 import type { SystemCapabilities } from "../types/api";
 import type { InspectionTab } from "./InspectionSection";
 
@@ -46,6 +47,15 @@ export function CommandSidebar({
   onOpenMitre,
   onOpenSettings,
 }: CommandSidebarProps) {
+  const asideRef = useRef<HTMLElement>(null);
+
+  useEffect(() => {
+    const el = asideRef.current as (HTMLElement & { inert: boolean }) | null;
+    if (el) {
+      el.inert = collapsed;
+    }
+  }, [collapsed]);
+
   const statusText = apiOnline
     ? wsConnected
       ? "Live WebSocket"
@@ -71,6 +81,7 @@ export function CommandSidebar({
       ) : null}
 
       <aside
+        ref={asideRef}
         className="app-sidebar"
         id="app-sidebar"
         aria-label="Command Navigation"

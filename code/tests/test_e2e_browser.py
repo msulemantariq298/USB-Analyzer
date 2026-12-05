@@ -487,12 +487,12 @@ def test_e2e_browser_full_workflow(isolated_e2e_server: dict[str, Any]) -> None:
                 page.locator("#policy-menu-wrap-btn").click()
                 page.get_by_role("menuitemradio", name=re.compile(r"Balanced Mode")).click()
                 expect(page.locator("#policy-menu-label")).to_have_text("Balanced")
-                assert api_http.get("/api/v1/policy/status").json()["mode"] == "balanced"
+                assert api_http.get("/api/v1/policy/status", headers=auth_headers).json()["mode"] == "balanced"
 
                 page.locator("#policy-menu-wrap-btn").click()
                 page.get_by_role("menuitemradio", name=re.compile(r"Audit Only")).click()
                 expect(page.locator("#policy-menu-label")).to_have_text("Audit Only")
-                assert api_http.get("/api/v1/policy/status").json()["mode"] == "audit_only"
+                assert api_http.get("/api/v1/policy/status", headers=auth_headers).json()["mode"] == "audit_only"
 
             page.locator("#nav-mitre").click()
             mitre_dialog = page.locator("dialog[open]")
@@ -514,11 +514,17 @@ def test_e2e_browser_full_workflow(isolated_e2e_server: dict[str, Any]) -> None:
             mitre_dialog.get_by_role("button", name="Close Matrix").click()
             expect(mitre_dialog).to_be_hidden()
 
-            # 3d. Settings dialog updates policy mode & sound preference cleanly
+            # 3d. Settings dialog updates policy mode, sound preference, and Light/Dark/System theme
             page.locator("#nav-security-settings").click()
             settings_dialog = page.locator("dialog[open]")
             expect(settings_dialog.locator(".modal-title")).to_have_text("Settings")
             expect(settings_dialog).to_contain_text("Port Enforcement")
+            settings_dialog.locator("#theme-opt-dark").click()
+            assert page.evaluate("() => document.documentElement.dataset.theme") == "dark"
+            settings_dialog.locator("#theme-opt-light").click()
+            assert page.evaluate("() => document.documentElement.dataset.theme") == "light"
+            settings_dialog.locator("#theme-opt-system").click()
+            assert page.evaluate("() => document.documentElement.getAttribute('data-theme')") is None
             settings_dialog.locator("#settings-policy-menu-wrap-btn").click()
             settings_dialog.get_by_role("menuitemradio", name=re.compile(r"Enforce \(Active Blocking")).click()
             settings_dialog.locator("#setting-sound-alerts").uncheck()
@@ -574,6 +580,7 @@ def test_e2e_browser_full_workflow(isolated_e2e_server: dict[str, Any]) -> None:
             assert del_resp_info.value.status == 200
             expect(clear_dialog).to_be_hidden()
             expect(page.locator("#total-events")).to_have_text("0", timeout=10000)
+            expect(page.locator(".onboarding-card")).to_be_visible()
 
             # 3g. Live WebSocket broadcast (POST /api/v1/events) updates UI without page reload
             with httpx.Client(base_url=base_url, timeout=10.0) as api_http:
@@ -600,11 +607,33 @@ def test_e2e_browser_full_workflow(isolated_e2e_server: dict[str, Any]) -> None:
             page.get_by_role("tab", name="Devices").click()
             expect(page.locator("#events-table")).to_contain_text("Live WS Telemetry Probe", timeout=10000)
 
-            # 3h. Layout overflow & media checks across desktop + mobile viewports
+            # 3h. Layout overflow, visible mobile posture badge & dark-mode contrast checks across viewports
             for width, height in ((1440, 900), (1024, 768), (768, 900), (390, 844)):
                 page.set_viewport_size({"width": width, "height": height})
                 page.emulate_media(color_scheme="dark")
+                expect(page.locator(".topbar-posture-pill")).to_be_visible()
                 assert page.evaluate("() => document.documentElement.scrollWidth <= window.innerWidth") is True
+                page.wait_for_timeout(220)
+                dark_styles = page.evaluate(
+                    """() => {
+                        const root = getComputedStyle(document.documentElement);
+                        const topbar = getComputedStyle(document.querySelector('.topbar')).backgroundColor;
+                        const search = getComputedStyle(document.querySelector('.search-wrapper')).backgroundColor;
+                        const inspectBtn = document.querySelector('.btn-table-inspect');
+                        const inspectBg = inspectBtn ? getComputedStyle(inspectBtn).backgroundColor : null;
+                        return {
+                            lodenTextVar: root.getPropertyValue('--loden-text').trim().toLowerCase(),
+                            topbar,
+                            search,
+                            inspectBg,
+                        };
+                    }"""
+                )
+                assert dark_styles["lodenTextVar"] == "#8ad4ac"
+                assert dark_styles["topbar"] == "rgb(19, 28, 23)"
+                assert dark_styles["search"] == "rgb(31, 43, 36)"
+                if dark_styles["inspectBg"] is not None:
+                    assert dark_styles["inspectBg"] == "rgb(31, 43, 36)"
                 page.locator("#sidebar-toggle-btn").click()
                 assert page.evaluate("() => document.documentElement.scrollWidth <= window.innerWidth") is True
                 if width <= 1024:

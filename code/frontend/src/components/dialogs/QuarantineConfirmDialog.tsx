@@ -1,5 +1,5 @@
-import { RotateCcw, Trash2 } from "lucide-react";
-import { useState } from "react";
+import { AlertTriangle, RotateCcw, Trash2 } from "lucide-react";
+import { useEffect, useState } from "react";
 import type { QuarantineRecord } from "../../types/api";
 import { formatBytes } from "../../utils/format";
 import { ModalDialog } from "../ModalDialog";
@@ -9,7 +9,11 @@ interface QuarantineConfirmDialogProps {
   record: QuarantineRecord | null;
   action: "restore" | "delete" | null;
   onClose: () => void;
-  onConfirm: (record: QuarantineRecord, action: "restore" | "delete") => Promise<void>;
+  onConfirm: (
+    record: QuarantineRecord,
+    action: "restore" | "delete",
+    targetDir?: string,
+  ) => Promise<void>;
 }
 
 export function QuarantineConfirmDialog({
@@ -20,6 +24,15 @@ export function QuarantineConfirmDialog({
   onConfirm,
 }: QuarantineConfirmDialogProps) {
   const [submitting, setSubmitting] = useState(false);
+  const [targetDir, setTargetDir] = useState("");
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (open) {
+      setTargetDir("");
+      setErrorMsg(null);
+    }
+  }, [open]);
 
   if (!record || !action) return null;
 
@@ -36,9 +49,12 @@ export function QuarantineConfirmDialog({
         disabled={submitting}
         onClick={async () => {
           setSubmitting(true);
+          setErrorMsg(null);
           try {
-            await onConfirm(record, action);
+            await onConfirm(record, action, targetDir.trim() || undefined);
             onClose();
+          } catch (err) {
+            setErrorMsg(err instanceof Error ? err.message : `Quarantine ${action} failed`);
           } finally {
             setSubmitting(false);
           }
@@ -76,8 +92,18 @@ export function QuarantineConfirmDialog({
       <p className="confirm-lead-text">
         {isDelete
           ? "This permanently removes the quarantined payload from the vault on disk. This operation cannot be undone."
-          : "The backend will verify the stored SHA-256 checksum against the custody record and restore the file to its original removable USB drive path."}
+          : "The backend will verify the stored SHA-256 checksum against the custody record and restore the file to its original removable USB path (or another attached removable USB folder)."}
       </p>
+
+      {errorMsg ? (
+        <div className="inline-danger-banner" role="alert">
+          <AlertTriangle size={16} aria-hidden="true" />
+          <div className="inline-banner-copy">
+            <strong>Quarantine Action Error</strong>
+            <span>{errorMsg}</span>
+          </div>
+        </div>
+      ) : null}
 
       <div className="detail-meta-grid">
         <div className="detail-meta-cell">
@@ -99,6 +125,25 @@ export function QuarantineConfirmDialog({
           <div className="detail-value detail-value-mono break-all">{record.sha256}</div>
         </div>
       </div>
+
+      {!isDelete ? (
+        <div className="form-field">
+          <label htmlFor="quarantine-restore-target-dir" className="form-label">
+            Alternate Removable USB Directory (Optional Cross-Drive Restore)
+          </label>
+          <input
+            id="quarantine-restore-target-dir"
+            type="text"
+            className="form-input mono-cell"
+            placeholder="Leave blank to restore to original USB path"
+            value={targetDir}
+            onChange={(e) => setTargetDir(e.target.value)}
+          />
+          <span className="field-hint">
+            Only verified attached removable USB roots are permitted as restore destinations.
+          </span>
+        </div>
+      ) : null}
     </ModalDialog>
   );
 }

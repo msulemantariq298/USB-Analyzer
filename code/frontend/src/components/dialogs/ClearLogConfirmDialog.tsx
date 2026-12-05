@@ -22,6 +22,7 @@ export function ClearLogConfirmDialog({
   const [clearing, setClearing] = useState(false);
   const [backupResult, setBackupResult] = useState<DatabaseBackupResponse | null>(null);
   const [backupError, setBackupError] = useState<string | null>(null);
+  const [clearError, setClearError] = useState<string | null>(null);
 
   const handleBackupFirst = async () => {
     setBackingUp(true);
@@ -58,11 +59,14 @@ export function ClearLogConfirmDialog({
           disabled={clearing || backingUp}
           onClick={async () => {
             setClearing(true);
+            setClearError(null);
             try {
               await onConfirmedClear();
               setBackupResult(null);
               setBackupError(null);
               onClose();
+            } catch (err) {
+              setClearError(err instanceof Error ? err.message : "Failed to clear telemetry log");
             } finally {
               setClearing(false);
             }
@@ -81,6 +85,7 @@ export function ClearLogConfirmDialog({
       onClose={() => {
         setBackupResult(null);
         setBackupError(null);
+        setClearError(null);
         onClose();
       }}
       title="Clear Hardware Telemetry Log?"
@@ -92,6 +97,16 @@ export function ClearLogConfirmDialog({
         event(s) and reset the SHA-256 event hash chain. This action is audited and cannot be undone
         without a SQLite backup.
       </p>
+
+      {clearError ? (
+        <div className="inline-danger-banner" role="alert">
+          <AlertTriangle size={16} aria-hidden="true" />
+          <div className="inline-banner-copy">
+            <strong>Clear Log Failed</strong>
+            <span>{clearError}</span>
+          </div>
+        </div>
+      ) : null}
 
       {backupResult ? (
         <output className="inline-safe-banner">

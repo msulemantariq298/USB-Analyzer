@@ -31,6 +31,7 @@ export function ModalDialog({
 }: ModalDialogProps) {
   const dialogRef = useRef<HTMLDialogElement>(null);
   const pressedOutsideRef = useRef(false);
+  const closingViaPropRef = useRef(false);
   const titleId = useId();
 
   useEffect(() => {
@@ -38,9 +39,11 @@ export function ModalDialog({
     if (!dialog) return;
     if (open) {
       if (!dialog.open) {
+        closingViaPropRef.current = false;
         dialog.showModal();
       }
     } else if (dialog.open) {
+      closingViaPropRef.current = true;
       dialog.close();
     }
   }, [open]);
@@ -59,6 +62,10 @@ export function ModalDialog({
       onClose={() => {
         if (dialogRef.current) {
           dialogRef.current.returnValue = "";
+        }
+        if (closingViaPropRef.current) {
+          closingViaPropRef.current = false;
+          return;
         }
         onClose();
       }}

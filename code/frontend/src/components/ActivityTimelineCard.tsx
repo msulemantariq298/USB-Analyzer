@@ -44,6 +44,24 @@ export function ActivityTimelineCard({
     const canvas = canvasRef.current;
     if (!canvas) return;
 
+    const getPalette = () => {
+      const style = window.getComputedStyle(document.documentElement);
+      const isDark =
+        document.documentElement.dataset.theme === "dark" ||
+        (document.documentElement.dataset.theme !== "light" &&
+          window.matchMedia("(prefers-color-scheme: dark)").matches);
+      return {
+        lineColor: isDark ? "#76C799" : style.getPropertyValue("--loden-900").trim() || "#1D422E",
+        fillColor: isDark ? "rgba(118, 199, 153, 0.16)" : "rgba(29, 66, 46, 0.10)",
+        pointBg: isDark ? "#131C17" : "#FFFFFF",
+        tickColor:
+          style.getPropertyValue("--text-muted").trim() || (isDark ? "#B4C2BA" : "#4B5750"),
+        gridColor: isDark ? "rgba(118, 199, 153, 0.14)" : "rgba(29, 66, 46, 0.08)",
+      };
+    };
+
+    const pal = getPalette();
+
     const config: ChartConfiguration<"line", number[], string> = {
       type: "line",
       data: {
@@ -52,13 +70,13 @@ export function ActivityTimelineCard({
           {
             label: "Events",
             data: [],
-            borderColor: "#1D422E",
+            borderColor: pal.lineColor,
             borderWidth: 2,
-            backgroundColor: "rgba(29, 66, 46, 0.10)",
+            backgroundColor: pal.fillColor,
             fill: true,
             tension: 0.25,
-            pointBackgroundColor: "#FFFFFF",
-            pointBorderColor: "#1D422E",
+            pointBackgroundColor: pal.pointBg,
+            pointBorderColor: pal.lineColor,
             pointBorderWidth: 2,
             pointRadius: 3,
             pointHoverRadius: 5,
@@ -71,7 +89,7 @@ export function ActivityTimelineCard({
         scales: {
           x: {
             ticks: {
-              color: "#65726B",
+              color: pal.tickColor,
               font: { family: "Montserrat", size: 10.5, weight: 500 },
             },
             grid: { display: false },
@@ -79,11 +97,11 @@ export function ActivityTimelineCard({
           y: {
             beginAtZero: true,
             ticks: {
-              color: "#65726B",
+              color: pal.tickColor,
               precision: 0,
               font: { family: "Montserrat", size: 10.5, weight: 500 },
             },
-            grid: { color: "rgba(29, 66, 46, 0.08)" },
+            grid: { color: pal.gridColor },
           },
         },
         plugins: {
@@ -101,7 +119,33 @@ export function ActivityTimelineCard({
 
     const chart = new Chart(canvas, config);
     chartRef.current = chart;
+
+    const applyThemeToChart = () => {
+      const nextPal = getPalette();
+      const ds = chart.data.datasets[0];
+      if (ds) {
+        ds.borderColor = nextPal.lineColor;
+        ds.backgroundColor = nextPal.fillColor;
+        ds.pointBackgroundColor = nextPal.pointBg;
+        ds.pointBorderColor = nextPal.lineColor;
+      }
+      if (chart.options.scales?.x?.ticks) chart.options.scales.x.ticks.color = nextPal.tickColor;
+      if (chart.options.scales?.y?.ticks) chart.options.scales.y.ticks.color = nextPal.tickColor;
+      if (chart.options.scales?.y?.grid) chart.options.scales.y.grid.color = nextPal.gridColor;
+      chart.update("none");
+    };
+
+    const observer = new MutationObserver(applyThemeToChart);
+    observer.observe(document.documentElement, {
+      attributes: true,
+      attributeFilter: ["data-theme"],
+    });
+    const mq = window.matchMedia("(prefers-color-scheme: dark)");
+    mq.addEventListener("change", applyThemeToChart);
+
     return () => {
+      observer.disconnect();
+      mq.removeEventListener("change", applyThemeToChart);
       chart.destroy();
       chartRef.current = null;
     };

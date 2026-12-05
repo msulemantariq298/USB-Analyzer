@@ -1,5 +1,5 @@
 import { AlertTriangle, Info, ShieldAlert, ShieldCheck, X } from "lucide-react";
-import { useEffect, useState } from "react";
+import { type CSSProperties, useEffect, useState } from "react";
 import type { ToastItem } from "../types/api";
 
 interface ToastStackProps {
@@ -105,7 +105,11 @@ function ToastCard({
           </div>
         ) : null}
       </div>
-      <div className="toast-progress" aria-hidden="true" />
+      <div
+        className="toast-progress"
+        aria-hidden="true"
+        style={{ "--toast-duration": `${toast.durationMs}ms` } as CSSProperties}
+      />
     </div>
   );
 }
