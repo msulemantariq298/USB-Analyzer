@@ -1,49 +1,60 @@
 @echo off
-setlocal EnableExtensions
+rem USB Analyzer launcher. All paths resolve relative to this script (%~dp0) and are quoted,
+rem so installs under paths with spaces or parentheses work. The dashboard is opened only via
+rem `python -m usb_analyzer.service open`, which mints a one-time launch ticket (never a bare URL).
+setlocal EnableExtensions DisableDelayedExpansion
 title USB Analyzer - Background Defense Service
-cd /d "%~dp0"
+set "UA_ROOT=%~dp0"
+cd /d "%UA_ROOT%"
 
 set "OPEN_DASHBOARD=0"
 if /i "%~1"=="--open" set "OPEN_DASHBOARD=1"
 
+rem 0. Installed layout: same data dir / port as the Scheduled Tasks (never <install dir>\data).
+if exist "%UA_ROOT%usb_analyzer_layout.cmd" call "%UA_ROOT%usb_analyzer_layout.cmd"
+if /i "%USB_ANALYZER_LAYOUT_DATA%"=="localappdata" if not defined USB_ANALYZER_DATA_DIR set "USB_ANALYZER_DATA_DIR=%LOCALAPPDATA%\USBAnalyzer"
+if /i "%USB_ANALYZER_LAYOUT_DATA%"=="explicit" if not defined USB_ANALYZER_DATA_DIR set "USB_ANALYZER_DATA_DIR=%USB_ANALYZER_LAYOUT_DATA_DIR%"
+rem Installed copies live under Program Files: bytecode is precompiled, never written at runtime.
+if defined USB_ANALYZER_LAYOUT_MODE set "PYTHONDONTWRITEBYTECODE=1"
+
 rem 1. Locate Python virtual environment (prefer code\.venv, fall back to root venv or .venv)
 set "PYTHON_EXE="
-if exist "%~dp0code\.venv\Scripts\python.exe" (
-    set "PYTHON_EXE=%~dp0code\.venv\Scripts\python.exe"
-) else if exist "%~dp0venv\Scripts\python.exe" (
-    set "PYTHON_EXE=%~dp0venv\Scripts\python.exe"
-) else if exist "%~dp0.venv\Scripts\python.exe" (
-    set "PYTHON_EXE=%~dp0.venv\Scripts\python.exe"
-)
+if exist "%UA_ROOT%code\.venv\Scripts\python.exe" set "PYTHON_EXE=%UA_ROOT%code\.venv\Scripts\python.exe"
+if not defined PYTHON_EXE if exist "%UA_ROOT%venv\Scripts\python.exe" set "PYTHON_EXE=%UA_ROOT%venv\Scripts\python.exe"
+if not defined PYTHON_EXE if exist "%UA_ROOT%.venv\Scripts\python.exe" set "PYTHON_EXE=%UA_ROOT%.venv\Scripts\python.exe"
+if defined PYTHON_EXE goto :have_python
+echo [ERROR] Python virtual environment not found.
+echo         Checked:
+echo           - "%UA_ROOT%code\.venv\Scripts\python.exe"
+echo           - "%UA_ROOT%venv\Scripts\python.exe"
+echo           - "%UA_ROOT%.venv\Scripts\python.exe"
+echo.
+echo Remediation (64-bit Python 3.11+ required):
+echo   powershell -ExecutionPolicy Bypass -File "%UA_ROOT%deploy\windows\bootstrap_venv.ps1" -RepoRoot "%UA_ROOT%."
+echo   or: py -3.12 -m venv code\.venv ^&^& code\.venv\Scripts\python.exe -m pip install -e ".\code[dev]"
+exit /b 1
 
-if not defined PYTHON_EXE (
-    echo [ERROR] Python virtual environment not found.
-    echo         Checked:
-    echo           - "%~dp0code\.venv\Scripts\python.exe"
-    echo           - "%~dp0venv\Scripts\python.exe"
-    echo           - "%~dp0.venv\Scripts\python.exe"
-    echo.
-    echo Remediation:
-    echo   py -3.12 -m venv code\.venv
-    echo   code\.venv\Scripts\python.exe -m pip install -e ".\code[dev]"
+:have_python
+if defined PYTHONPATH goto :pythonpath_append
+set "PYTHONPATH=%UA_ROOT%code"
+goto :pythonpath_done
+:pythonpath_append
+set "PYTHONPATH=%UA_ROOT%code;%PYTHONPATH%"
+:pythonpath_done
+
+"%PYTHON_EXE%" -c "import sys, struct; sys.exit(0 if sys.version_info >= (3, 11) and struct.calcsize('P') == 8 else 1)"
+if errorlevel 1 (
+    echo [ERROR] "%PYTHON_EXE%" is not a 64-bit Python 3.11+ interpreter. Recreate the virtual environment.
     exit /b 1
 )
 
-if defined PYTHONPATH (
-    set "PYTHONPATH=%~dp0code;%PYTHONPATH%"
-) else (
-    set "PYTHONPATH=%~dp0code"
-)
-
 rem 2. Verify prebuilt frontend dist/index.html exists (build only if missing and npm is installed)
-set "DIST_INDEX=%~dp0code\usb_analyzer\api\static\dist\index.html"
-if not exist "%DIST_INDEX%" goto :build_frontend
-goto :start_service
+set "DIST_INDEX=%UA_ROOT%code\usb_analyzer\api\static\dist\index.html"
+if exist "%DIST_INDEX%" goto :start_service
 
-:build_frontend
 echo [WARN] Dashboard bundle missing at "%DIST_INDEX%".
-if not exist "%~dp0code\frontend\package.json" (
-    echo [ERROR] Frontend source manifest not found at "%~dp0code\frontend\package.json".
+if not exist "%UA_ROOT%code\frontend\package.json" (
+    echo [ERROR] Frontend source manifest not found at "%UA_ROOT%code\frontend\package.json".
     exit /b 1
 )
 where npm >nul 2>&1
@@ -56,21 +67,16 @@ if errorlevel 1 (
     echo        cd code\frontend ^&^& npm ci ^&^& npm run build
     exit /b 1
 )
-
 echo [*] Building frontend dashboard via Vite ^(npm run build^)...
-pushd "%~dp0code\frontend"
-if not exist "node_modules" (
-    if exist "package-lock.json" (
-        call npm ci
-    ) else (
-        call npm install
-    )
-    if errorlevel 1 (
-        popd
-        echo [ERROR] Failed to install frontend dependencies in code\frontend.
-        exit /b 1
-    )
+pushd "%UA_ROOT%code\frontend"
+if exist "node_modules" goto :npm_build
+if exist "package-lock.json" (call npm ci) else (call npm install)
+if errorlevel 1 (
+    popd
+    echo [ERROR] Failed to install frontend dependencies in code\frontend.
+    exit /b 1
 )
+:npm_build
 call npm run build
 set "BUILD_EXIT=%errorlevel%"
 popd
@@ -85,28 +91,41 @@ if not exist "%DIST_INDEX%" (
 
 :start_service
 echo [*] Using Python interpreter: "%PYTHON_EXE%"
+if defined USB_ANALYZER_DATA_DIR echo [*] Data directory: "%USB_ANALYZER_DATA_DIR%"
+if /i not "%USB_ANALYZER_LAYOUT_MODE%"=="scheduled-tasks" goto :start_detached
+
+rem Scheduled-task layout: the elevated tasks own the API/monitor; start them if they are down.
+"%PYTHON_EXE%" "%UA_ROOT%deploy\common\launcher_check.py" --quick
+if not errorlevel 1 goto :verify
+echo [*] Starting the USB Analyzer Scheduled Tasks...
+schtasks /Run /TN "USBAnalyzerAPI" >nul 2>&1
+set "TASK_EXIT=%errorlevel%"
+schtasks /Run /TN "USBAnalyzerMonitor" >nul 2>&1
+if "%TASK_EXIT%"=="0" goto :verify
+echo [WARN] Could not start the Scheduled Tasks from this account; starting unelevated processes instead.
+
+:start_detached
 "%PYTHON_EXE%" -m usb_analyzer.service start --no-browser
 set "START_EXIT=%errorlevel%"
 if not "%START_EXIT%"=="0" (
     echo [ERROR] usb_analyzer.service start failed with exit code %START_EXIT%.
-    echo         Inspect logs under data\logs\api.log and data\logs\monitor.log.
-    exit /b %START_EXIT%
+    goto :show_logs_fail
 )
 
-rem 3. Verify API /api/v1/health and monitor process liveness
-"%PYTHON_EXE%" -c "import json, sys, time; from usb_analyzer.core.capabilities import is_process_admin; from usb_analyzer.core.config import get_settings; from usb_analyzer.service import fetch_api_health, get_service_status; cfg = get_settings(); health = None; [ (health := fetch_api_health(cfg)) or time.sleep(0.5) for _ in range(10) if health is None ]; st = get_service_status(settings=cfg); print('[CHECK] Service Status:', json.dumps({'status': st['status'], 'api_active': st['api_active'], 'monitor_active': st['monitor_active'], 'tracked_pids': st['tracked_pids'], 'running_pids': st['running_pids'], 'health_url': st['health_url'], 'api_health': health})); (print('[ERROR] API health endpoint did not return HTTP 200 with healthy database:', st['health_url'], '-> check', str(cfg.log_dir / 'api.log')), sys.exit(1)) if not (st['api_active'] and isinstance(health, dict) and health.get('database_ok', False)) else None; (print('[ERROR] Monitor process is not running -> check', str(cfg.log_dir / 'monitor.log'), 'and ensure Windows USB monitor dependencies (SetupAPI / pywin32 / WMI) are installed.'), sys.exit(1)) if not st['monitor_active'] else None; print('[NOTE] Running without Administrator elevation: port blocking via pnputil requires an elevated shell or Scheduled Task.') if (not is_process_admin() and cfg.policy_mode != 'audit_only') else None; print('[OK] USB Analyzer verified online at', st['dashboard_url'], '(auth enabled:' if cfg.auth_enabled else '(auth disabled:', str(cfg.auth_enabled) + ')')"
-set "HEALTH_EXIT=%errorlevel%"
-if not "%HEALTH_EXIT%"=="0" (
-    echo.
-    echo Remediation:
-    echo   - Inspect "%~dp0data\logs\api.log" and "%~dp0data\logs\monitor.log"
-    echo   - Confirm no conflicting process is bound to the API port ^(default 8000^)
-    echo   - Test foreground startup: "%PYTHON_EXE%" -m uvicorn usb_analyzer.api.main:app --host 127.0.0.1 --port 8000
-    exit /b %HEALTH_EXIT%
-)
+:verify
+rem 3. Verify /api/v1/health (database_ok) and a fresh monitor heartbeat; prints real log paths.
+"%PYTHON_EXE%" "%UA_ROOT%deploy\common\launcher_check.py" --expect-running --timeout 30
+if errorlevel 1 goto :show_logs_fail
 
-if "%OPEN_DASHBOARD%"=="1" (
-    "%PYTHON_EXE%" -m usb_analyzer.service open
-)
+if "%OPEN_DASHBOARD%"=="1" "%PYTHON_EXE%" -m usb_analyzer.service open
+exit /b %errorlevel%
 
-exit /b 0
+:show_logs_fail
+echo.
+echo Remediation:
+echo   - Inspect the log files listed above (log directory:
+"%PYTHON_EXE%" "%UA_ROOT%deploy\common\launcher_check.py" --print-log-dir
+echo     ^)
+echo   - Confirm no conflicting process is bound to the API port ^(default 8000^)
+echo   - Test foreground startup: "%PYTHON_EXE%" -m uvicorn usb_analyzer.api.main:app --host 127.0.0.1 --port 8000
+exit /b 1

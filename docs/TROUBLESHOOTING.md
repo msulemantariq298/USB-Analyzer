@@ -7,10 +7,11 @@
 - **Symptom**: `/api/v1/capabilities` reports `enforcement.status == "DEGRADED"`, `can_block_ports == false`, or alerts show `Block Failed (Administrator Privileges Required)`.
 - **Cause**:
   - On Windows, `pnputil.exe /disable-device` requires Administrator elevation (`is_process_admin() == True`). `WindowsPnpUtilBlocker` also probes `cfgmgr32` `CM_Get_DevNode_Status` so already-enabled devices skip redundant `/enable-device` calls and disconnected nodes report clean errors.
-  - On Linux, writing `/sys/bus/usb/devices/*/authorized` requires root (`euid == 0`) or `udev` write permission (`0664` for group `usb_analyzer` via `99-usb-analyzer.rules`).
+  - On Linux, writing `/sys/bus/usb/devices/<port>/authorized` requires root (`euid == 0`) or the `udev` group permission (`0664`, group `usb_analyzer`, via `99-usb-analyzer.rules`). Root hubs (`usbN`) are intentionally excluded. Linux blocking is **post-enumeration** (the device was already enumerated and bound); it is not pre-driver protection unless `authorized_default=0` is configured, which this project does not do (see DEPLOYMENT.md §6).
 - **Remediation**:
   - **Windows**: Start USB Analyzer from an elevated Administrator PowerShell/Command Prompt, or install Scheduled Tasks via [`deploy/windows/install_service.ps1`](../deploy/windows/install_service.ps1) (`RunLevel Highest`).
-  - **Linux**: Verify `99-usb-analyzer.rules` is loaded (`sudo udevadm control --reload-rules && sudo udevadm trigger`), confirm `usb-analyzer` belongs to `usb_analyzer`, and verify `ls -l /sys/bus/usb/devices/*/authorized`.
+  - **Linux**: Reload the rules (`sudo udevadm control --reload-rules && sudo udevadm trigger --action=change --subsystem-match=usb --subsystem-match=input && sudo udevadm settle`), confirm `usb-analyzer` belongs to `usb_analyzer`, and check `ls -l /sys/bus/usb/devices/[0-9]*-*/authorized`.
+  - **Windows Scheduled Tasks for a standard user**: `RunLevel Highest` cannot elevate a non-administrator, so blocking reports `block_requires_elevation`. Register the tasks for an administrator account (`install_service.ps1 -TaskUser`).
   - If you only need visibility without port blocking, set `USB_ANALYZER_POLICY_MODE=balanced` (default) or `audit_only`.
 
 ---
@@ -24,7 +25,7 @@
   - Under Windows Session 0 (`install_service.ps1 -RunAsSystem`), `monitor_heartbeat` propagates Session-0 `UNAVAILABLE` directly to `/api/v1/capabilities`.
 - **Remediation**:
   - Reinstall without `-RunAsSystem` so `USBAnalyzerMonitor` runs in the interactive user's elevated desktop session (`AtLogOn`), where `WM_INPUT` can inspect hardware timing (`hDevice > 0`).
-  - On Linux, ensure `code[linux]` (`evdev`, `pyudev`) is installed, `/dev/input/event*` is readable via `input`/`usb_analyzer` ACLs (`99-usb-analyzer.rules`), and hot-plug udev events are enabled.
+  - On Linux, ensure `code[linux]` (`evdev`, `pyudev`) is installed and that `/dev/input/event*` is readable. Nodes stay `root:input 0660`; the monitor reads them through `SupplementaryGroups=input` or the optional `usb_analyzer` ACL. If `setfacl` is missing or ACLs are unsupported, look for `usb-analyzer-udev` messages in `journalctl`. The monitor unit must keep `AF_NETLINK` in `RestrictAddressFamilies`, otherwise hot-plug events degrade to interval polling.
 
 ---
 
@@ -51,18 +52,25 @@
 
 ---
 
-## 6. `start_usb_analyzer.bat` / `stop_usb_analyzer.bat` Errors
+## 6. Launchers, Installer & Scheduled Tasks (Windows)
 
-- **Missing venv / `dist/index.html`**: Create `code\.venv` or `venv` and install `-e ".\code[dev]"`; build frontend in `code\frontend` with `npm ci && npm run build`.
-- **Processes remain active after `stop_usb_analyzer.bat`**: Run `stop_usb_analyzer.bat` from an **Administrator** prompt (required to terminate elevated monitor/Scheduled Task PIDs), or run `Stop-ScheduledTask -TaskName USBAnalyzerMonitor, USBAnalyzerAPI`.
+- **Missing venv / `dist/index.html`**: Run `deploy\windows\bootstrap_venv.ps1 -RepoRoot <dir>` (64-bit Python 3.11+), or create `code\.venv` and `pip install -e ".\code[dev]"`. To rebuild the frontend, run `cd code\frontend && npm ci && npm run build`.
+- **Where are the logs?** `<data_dir>\logs`. The launchers print the exact path on failure (`launcher_check.py --print-log-dir`). Files: `usb-analyzer-api.log`, `monitor.log` (application), `api.boot.log` / `monitor.boot.log` (CLI start), `api.task.log` / `monitor.task.log` (Scheduled Tasks, including import errors before logging starts). The installed app uses `%LOCALAPPDATA%\USBAnalyzer\logs` for the desktop user, never `C:\Program Files\USB Analyzer\data`.
+- **Dashboard shows "Session required"**: open it with the Start Menu shortcut, `start_usb_analyzer.bat --open`, `usb-analyzer open`, or a URL printed by `usb-analyzer launch-url`. Visiting `http://127.0.0.1:8000/` directly cannot create a session. Tickets are single-use and expire after `USB_ANALYZER_LAUNCH_TICKET_TTL_SECONDS` (120 s).
+- **Shortcut and tasks disagree on data** (empty dashboard, `401` from the launcher): the launcher reads `usb_analyzer_layout.cmd` in the install directory. Re-run `install_service.ps1 -UseLocalAppData` to rewrite it. Data and Scheduled Tasks belong to the desktop user that was detected at install time (see the `Task user` line in the install log). Other Windows accounts get their own data directory.
+- **Installer aborted in "Preparing to install"**: see `%TEMP%\usb-analyzer-preinstall.log`. Typical causes are no 64-bit Python 3.11+ (or not the wheelhouse's exact version), an unkillable USB Analyzer process, or a failed pre-upgrade DB backup. Nothing was changed.
+- **Post-install configuration failed**: see `%TEMP%\usb-analyzer-postinstall.log`. The previous code, venv and (if the schema changed) database were restored, and the replaced DB was kept as `*.failed-upgrade-*`. Re-run the previous installer to realign "Installed apps".
+- **Processes remain after `stop_usb_analyzer.bat`**: processes started by the elevated Scheduled Tasks can only be stopped from an **Administrator** prompt (`schtasks /End /TN USBAnalyzerAPI`, `Stop-ScheduledTask -TaskName USBAnalyzerMonitor,USBAnalyzerAPI`, or `uninstall_service.ps1`).
+- **UAC prompt used a different administrator account**: the scripts target the desktop session owner and log `[WARN] UAC account mismatch`. If that is wrong, pass `-TaskUser DOMAIN\name`.
 
 ---
 
-## 7. `401 Unauthorized` or `403 Forbidden` on API / WebSocket Requests
+## 7. `401 Unauthorized`, `403`, or `421` on API / WebSocket Requests
 
-- **403 `Forbidden Origin header` / `Cross-site request blocked`**: Only same-origin loopback origins (`127.0.0.1`, `localhost`, `::1` matching API or Vite dev port) are allowed in production (`"testserver"` is blocked unless `USB_ANALYZER_ALLOW_TESTSERVER=1` during automated tests, and omitted-port URLs are checked against `80`/`443`).
-- **401 `Unauthorized`**: All `16` sensitive GET plus `12` POST and `3` DELETE routes require `X-API-Token` / `Authorization: Bearer` (from `.api_token`) OR HMAC-signed `usb_analyzer_session` cookie (expires every `3600s` by default) + matching `X-CSRF-Token`. Browser tabs refresh expired sessions automatically.
-- **WebSockets (`/api/v1/ws/telemetry`)**: Authenticate via cookie or first-frame `{"type": "auth", "token": "<api_token>"}` within `5s`; query-string tokens are ignored.
+- **421 `Misdirected Request`**: the `Host` header is not `127.0.0.1` / `localhost` / `[::1]` with the configured `USB_ANALYZER_API_PORT` (DNS-rebinding protection). Use the loopback URL printed by the launcher.
+- **403 Origin rejected**: only same-origin loopback origins are accepted. Vite dev origins (5173/4173) require `USB_ANALYZER_ALLOW_DEV_ORIGINS=true`, and `testserver` requires `USB_ANALYZER_ALLOW_TESTSERVER_ORIGIN=true` (set explicitly by the test suite only).
+- **401 Unauthorized**: requests need `X-API-Token` / `Authorization: Bearer` (from `.api_token`) **or** the `SameSite=Strict` HttpOnly session cookie plus a matching `X-CSRF-Token`. Sessions are created only by `POST /api/v1/auth/session` with a launch ticket, a valid cookie (renewal), or the API token. `GET /api/v1/auth/session` is a read-only probe and never issues credentials. Sessions last `USB_ANALYZER_SESSION_TOKEN_TTL_SECONDS` (3600 s), renewable up to `USB_ANALYZER_SESSION_ABSOLUTE_TTL_SECONDS` (12 h). Rotating the API token ends all sessions.
+- **WebSockets (`/api/v1/ws/telemetry`)**: authenticated by the session cookie (or a first-frame `{"type": "auth", "token": ...}`). Close code `4401` means re-authentication is needed (the client renews once); `1008` means an Origin/Host policy failure.
 
 ---
 
@@ -78,3 +86,13 @@
 
 - **`2 skipped` in `pytest` on Windows (`WinError 1314`)**: `test_storage_scanner.py` lines `106` & `150` skip directory symlink tests on unprivileged Windows accounts without Developer Mode / `SeCreateSymbolicLinkPrivilege`.
 - **Playwright Chromium**: Install once via `.\venv\Scripts\python.exe -m playwright install chromium` (Linux CI: `uv run --frozen playwright install --with-deps chromium`).
+
+---
+
+## 10. Linux Services (`systemd` / `udev`)
+
+- **Service fails with `EROFS` / permission denied**: the units only grant `ReadWritePaths=<data-dir> <log-dir>` (the API also gets `-/media -/run/media -/mnt` for quarantine and restore). Paths configured outside these must be re-installed with `install.sh --data-dir/--log-dir` so the units are re-rendered. Do not hand-edit the rendered units.
+- **Port changed but the monitor still uses the old one**: remove `USB_ANALYZER_API_BASE_URL` from `/etc/usb-analyzer/usb-analyzer.env` (it is derived from `API_HOST`/`API_PORT`), then `systemctl restart usb-analyzer-api usb-analyzer-monitor`.
+- **Scanner sees no files on a desktop-mounted drive**: udisks2 mounts under `/run/media/<user>` with per-user permissions. Grant the service account read access (`setfacl -m u:usb-analyzer:rx /run/media/<user>`), and check that the mount is visible inside the unit's namespace (`nsenter -t <MainPID> -m ls /run/media/<user>`). Mount propagation into hardened units is not yet verified on real hardware.
+- **Upgrade failed health check**: `install.sh` already rolled back (`current` points at the previous release, and the DB backup was restored if the schema changed). Inspect `journalctl -u usb-analyzer-api -u usb-analyzer-monitor -n 100`; the failed release is kept under `<prefix>/releases/`.
+
