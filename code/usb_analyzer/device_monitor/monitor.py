@@ -17,13 +17,14 @@ import httpx
 
 from usb_analyzer.core.events import DeviceEvent, EventSeverity
 from usb_analyzer.device_monitor.fingerprint import (
+    DeviceFingerprint,
     detect_spoofed_identity,
     extract_fingerprint,
     is_known_attacker_hardware,
 )
 from usb_analyzer.hid_detector.detector import BadUsbDetector
-from usb_analyzer.policy.engine import PolicyEngine
-from usb_analyzer.policy.models import PolicyMode
+from usb_analyzer.policy.engine import DeviceIdSet, PolicyEngine, action_taken_for_status
+from usb_analyzer.policy.models import PolicyDecision, PolicyMode, is_console_hid_candidate
 
 logger = logging.getLogger(__name__)
 
@@ -195,11 +196,24 @@ class DeviceMonitor:
         self.hid_detector = hid_detector
         self.max_backoff_seconds = max_backoff_seconds
         self.rescan_check_interval_seconds = rescan_check_interval_seconds
-        self.blocked_device_ids: set[str] = set()
+        # Only used when no PolicyEngine is attached (nothing can be blocked then).
+        self._local_blocked_ids: set[str] = set()
         self._pending_events: deque[DeviceEvent] = deque(maxlen=256)
         self._last_volume_check: dict[tuple[str, str], float] = {}
         self._last_heartbeat_at: float = 0.0
         self._heartbeat_interval_seconds: float = 5.0
+
+    @property
+    def blocked_device_ids(self) -> DeviceIdSet:
+        """Devices contained at the OS port.
+
+        Authoritative state is persisted by the PolicyEngine in SQLite so the API process
+        (manual block/allow, whitelist recovery) and this monitor process agree.
+        Membership is case-insensitive.
+        """
+        if self.policy_engine is not None:
+            return self.policy_engine.blocked_device_ids
+        return DeviceIdSet(self._local_blocked_ids)
 
     def _sync_policy_mode_from_store(self) -> None:
         """Keep long-lived monitor PolicyEngine synchronized with SQLite policy_mode changes."""
@@ -346,11 +360,10 @@ class DeviceMonitor:
         else:
             reschedule_fn = getattr(self.storage_scan_scheduler, "check_and_reschedule", None)
 
+        blocked_ids = self.blocked_device_ids
         for device_id, device in current.items():
             canonical_id = _resolve_canonical_usb_id(device)
-            if device_id in self.blocked_device_ids or (
-                canonical_id is not None and canonical_id in self.blocked_device_ids
-            ):
+            if device_id in blocked_ids or (canonical_id is not None and canonical_id in blocked_ids):
                 continue
             old_device = previous.get(device_id)
             previous_paths = (
@@ -406,19 +419,22 @@ class DeviceMonitor:
             len(initial),
         )
         self._sync_policy_mode_from_store()
+        # Self-lockout guard: enroll the console keyboards/mice present at startup BEFORE
+        # any spoofing / attack-hardware / whitelist / injection evaluation can block them.
 
         previous: dict[str, UsbDevice] = {}
+        self._baseline_trusted_list: list[Any] | None = None
+        self._enroll_console_baseline(initial)
         if populate_initial and initial:
             initial_events = diff_devices({}, initial)
             for event in initial_events:
                 self._process_event(event, initial, is_initial_inventory=True)
             if self.storage_scan_scheduler is not None:
                 now = time.monotonic()
+                blocked_ids = self.blocked_device_ids
                 for device_id, device in initial.items():
                     canonical_id = _resolve_canonical_usb_id(device)
-                    if device_id in self.blocked_device_ids or (
-                        canonical_id is not None and canonical_id in self.blocked_device_ids
-                    ):
+                    if device_id in blocked_ids or (canonical_id is not None and canonical_id in blocked_ids):
                         continue
                     for volume_path in device.volume_paths:
                         self.storage_scan_scheduler.schedule(device_id, volume_path)
@@ -444,15 +460,6 @@ class DeviceMonitor:
                     for event in events:
                         self._process_event(event, current)
 
-                    if (
-                        self.policy_engine is not None
-                        and self.blocked_device_ids
-                        and hasattr(type(self.policy_engine.store), "is_device_allowed_session")
-                    ):
-                        for blocked_id in list(self.blocked_device_ids):
-                            if self.policy_engine.store.is_device_allowed_session(blocked_id):
-                                self.blocked_device_ids.discard(blocked_id)
-
                     if self.storage_scan_scheduler is not None:
                         self._schedule_storage_scans(previous, current)
 
@@ -473,6 +480,82 @@ class DeviceMonitor:
         finally:
             self._publish_heartbeat(status="stopped", force=True)
 
+    def _fingerprint_for(self, device_id: str, device: UsbDevice | None) -> DeviceFingerprint:
+        fp = extract_fingerprint(
+            device_id=device_id,
+            hardware_ids=device.hardware_ids if device else (),
+            pnp_class=device.pnp_class if device else None,
+            service=device.service if device else None,
+            name=device.name if device else None,
+            manufacturer=device.manufacturer if device else None,
+            explicit_serial=device.serial_number if device else None,
+        )
+        if device and device.serial_is_synthesized and not fp.serial_is_synthesized:
+            fp = replace(fp, serial_is_synthesized=True)
+        return fp
+
+    def _enroll_console_baseline(self, initial: Mapping[str, UsbDevice]) -> None:
+        """Enroll console HID devices present at monitoring start (runs before any evaluation).
+
+        Devices that match an attack-hardware signature or a spoofed whitelist identity are
+        still enrolled for this attachment (blocking what may be the operator's only
+        keyboard is a lockout), but flagged: a CRITICAL alert is raised during evaluation
+        and the enrollment is dropped on disconnect.
+        """
+        engine = self.policy_engine
+        if engine is None or not engine.protect_initial_console_hid or not initial:
+            return
+        try:
+            trusted_list = engine.store.list()
+        except Exception as exc:  # noqa: BLE001 - enrollment must proceed even if whitelist read fails
+            logger.warning("Whitelist unavailable during console enrollment: %s", exc)
+            trusted_list = []
+        # Reused while the initial inventory is evaluated (same instant, avoids a re-read).
+        self._baseline_trusted_list = list(trusted_list)
+        for device_id, device in initial.items():
+            fp = self._fingerprint_for(device_id, device)
+            dev_type = device.device_type or fp.device_type
+            if not is_console_hid_candidate(
+                dev_type,
+                device_class=fp.device_class,
+                pnp_class=device.pnp_class,
+                service=device.service,
+                hardware_ids=device.hardware_ids,
+            ):
+                continue
+            flagged: str | None = None
+            is_attacker, attacker_reason = is_known_attacker_hardware(fp)
+            if is_attacker:
+                flagged = attacker_reason
+            else:
+                spoofed, spoof_reason, _ = detect_spoofed_identity(fp, trusted_list)
+                if spoofed:
+                    flagged = spoof_reason
+            canonical = _resolve_canonical_usb_id(device)
+            target = canonical or device_id
+            engine.enroll_console_hid(
+                target,
+                vendor_id=fp.vendor_id,
+                product_id=fp.product_id,
+                serial_number=device.serial_number if device.serial_number is not None else fp.serial_number,
+                serial_is_synthesized=device.serial_is_synthesized or fp.serial_is_synthesized,
+                port_location=device.port_location or (device.provenance or {}).get("port_location"),
+                device_type=dev_type,
+                name=device.name or fp.friendly_name,
+                flagged_reason=flagged,
+                alternate_device_ids=(device_id,) if target != device_id else (),
+            )
+
+    def _decision_action_text(self, decision: PolicyDecision) -> str:
+        status = decision.enforcement_status or decision.details.get("enforcement_status")
+        if not status:
+            return "Logged (Detection Only — Port Not Disabled)"
+        return action_taken_for_status(
+            status,
+            mode=self.policy_engine.mode if self.policy_engine is not None else None,
+            console_protected=bool(decision.details.get("console_hid_protected")),
+        )
+
     def _process_event(
         self,
         event: DeviceEvent,
@@ -488,10 +571,14 @@ class DeviceMonitor:
                 event.device_id,
                 event.details.get("name") or "unnamed device",
             )
-            self.blocked_device_ids.discard(event.device_id)
+            self._local_blocked_ids.discard(event.device_id)
             if self.policy_engine is not None:
-                if hasattr(self.policy_engine, "unregister_console_hid"):
-                    self.policy_engine.unregister_console_hid(event.device_id)
+                # Physically unplugged: Linux re-authorizes on replug; on reconnect the
+                # policy re-evaluates the device, so drop it from the shared blocked set.
+                self.policy_engine.forget_blocked_device(event.device_id)
+                # Persistent console enrollments survive disconnect (replug/resume stay
+                # protected); only enrollments flagged at startup are dropped.
+                self.policy_engine.unregister_console_hid(event.device_id)
                 if hasattr(self.policy_engine.store, "clear_device_session"):
                     self.policy_engine.store.clear_device_session(event.device_id)
             if self.hid_detector is not None:
@@ -502,18 +589,38 @@ class DeviceMonitor:
             self._emit_event(event)
             return
 
-        if self.hid_detector is not None:
-            dev_class = str(event.details.get("device_class") or "")
-            dev_type_hint = str(event.details.get("device_type") or "")
-            if any(tok in dev_class or tok in dev_type_hint for tok in ("HID", "Keyboard", "Mouse")):
-                self.hid_detector.register_hid_device(
-                    event.device_id,
-                    event.details.get("name"),
-                    vendor_id=event.details.get("vendor_id"),
-                    product_id=event.details.get("product_id"),
-                    serial_number=event.details.get("serial_number"),
-                    hardware_ids=tuple(event.details.get("hardware_ids") or ()),
-                )
+        device = current.get(event.device_id)
+        fp = self._fingerprint_for(event.device_id, device)
+        serial = event.details.get("serial_number") or fp.serial_number
+        serial_is_synthesized = bool(event.details.get("serial_is_synthesized")) or fp.serial_is_synthesized
+        dev_label = event.details.get("friendly_name") or event.details.get("name") or "USB Device"
+        dev_type = str(event.details.get("device_type") or fp.device_type)
+        port_location = event.details.get("port_location") or (event.details.get("provenance") or {}).get(
+            "port_location"
+        )
+        canonical_usb_id = _resolve_canonical_usb_id(device)
+        policy_target_id = canonical_usb_id or event.device_id
+        alternate_ids = (event.device_id,) if policy_target_id != event.device_id else ()
+        is_hid = is_console_hid_candidate(
+            dev_type,
+            device_class=str(event.details.get("device_class") or ""),
+            pnp_class=event.details.get("pnp_class"),
+            service=event.details.get("service"),
+            hardware_ids=tuple(event.details.get("hardware_ids") or ()),
+        )
+
+        if self.hid_detector is not None and is_hid:
+            self.hid_detector.register_hid_device(
+                event.device_id,
+                event.details.get("name"),
+                vendor_id=event.details.get("vendor_id"),
+                product_id=event.details.get("product_id"),
+                serial_number=event.details.get("serial_number"),
+                hardware_ids=tuple(event.details.get("hardware_ids") or ()),
+                is_initial_inventory=is_initial_inventory,
+                port_location=port_location,
+                policy_device_id=policy_target_id,
+            )
 
         if self.policy_engine is None:
             self._emit_event(event)
@@ -525,142 +632,82 @@ class DeviceMonitor:
             )
             return
 
-        if hasattr(self.policy_engine.store, "get_policy_mode"):
-            persisted_mode = self.policy_engine.store.get_policy_mode()
-            if persisted_mode is not None:
-                self.policy_engine.mode = persisted_mode
+        # Mode was synced at the top of this poll cycle (and by the engine, TTL-cached).
+        audit_mode = self.policy_engine.mode == PolicyMode.AUDIT_ONLY
 
-        device = current.get(event.device_id)
-        fp = extract_fingerprint(
-            device_id=event.device_id,
-            hardware_ids=device.hardware_ids if device else (),
-            pnp_class=device.pnp_class if device else None,
-            service=device.service if device else None,
-            name=device.name if device else None,
-            manufacturer=device.manufacturer if device else None,
-            explicit_serial=device.serial_number if device else None,
-        )
-        if device and device.serial_is_synthesized and not fp.serial_is_synthesized:
-            fp = replace(fp, serial_is_synthesized=True)
-
-        serial = event.details.get("serial_number") or fp.serial_number
-        dev_label = event.details.get("friendly_name") or event.details.get("name") or "USB Device"
-        dev_type = str(event.details.get("device_type") or fp.device_type)
-
-        canonical_usb_id = _resolve_canonical_usb_id(device)
-        policy_target_id = canonical_usb_id or event.device_id
-
-        # 1. Check Identity Spoofing (ignoring port-synthesized instance IDs)
-        trusted_list = self.policy_engine.store.list()
+        # 1. Identity spoofing / 2. known attack hardware. Both route through block_threat,
+        #    which never blocks an enrolled (protected) console device automatically.
+        baseline_list = getattr(self, "_baseline_trusted_list", None)
+        if is_initial_inventory and baseline_list is not None:
+            trusted_list = baseline_list
+        else:
+            trusted_list = self.policy_engine.store.list()
         is_spoofed, spoof_reason, spoof_details = detect_spoofed_identity(fp, trusted_list)
-        if is_spoofed:
+        is_attacker, attacker_reason = (False, None) if is_spoofed else is_known_attacker_hardware(fp)
+        if is_spoofed or is_attacker:
+            if is_spoofed:
+                risk = "Identity Spoofing Detected"
+                threat_reason = spoof_reason or "Spoofed USB identity detected"
+                threat_type = "spoofed_identity"
+                alert_type = "device.spoofed_identity"
+                headline = f"Identity spoofing detected ({spoof_reason})"
+                threat_details: dict[str, Any] = dict(spoof_details)
+            else:
+                risk = "Malicious Attacker Hardware"
+                threat_reason = attacker_reason or "Known attack hardware detected"
+                threat_type = "attack_hardware"
+                alert_type = "device.attack_hardware"
+                headline = str(attacker_reason)
+                threat_details = dict(event.details)
+
             event.details["verdict"] = "DANGER"
-            event.details["risk"] = "Identity Spoofing Detected"
-            event.details["action_taken"] = (
-                "Logged (Audit Mode)"
-                if self.policy_engine.mode == PolicyMode.AUDIT_ONLY
-                else "Inspecting & Isolating Threat"
-            )
-            event.details["summary"] = (
-                f"{dev_label} ({dev_type}) — DANGER: Identity spoofing detected ({spoof_reason})."
-            )
+            event.details["risk"] = risk
+            event.details["action_taken"] = "Logged (Audit Mode)" if audit_mode else "Inspecting Threat"
+            event.details["summary"] = f"{dev_label} ({dev_type}) — DANGER: {headline}."
             self._emit_event(event)
             logger.info("Sent %s event for %s (%s)", event.event_type, event.device_id, dev_label)
 
-            spoof_event = DeviceEvent(
-                device_id=event.device_id,
-                source="device-monitor",
-                severity=EventSeverity.CRITICAL,
-                event_type="device.spoofed_identity",
-                details={
-                    "reason": spoof_reason,
-                    "verdict": "DANGER",
-                    "risk": "Identity Spoofing Detected",
-                    "suppress_toast": True,
-                    "summary": event.details["summary"],
-                    **spoof_details,
-                    **event.details,
-                },
+            alert_details: dict[str, Any] = {
+                "reason": threat_reason,
+                "verdict": "DANGER",
+                "risk": risk,
+                "suppress_toast": True,
+                "summary": event.details["summary"],
+                **(spoof_details if is_spoofed else {}),
+                **event.details,
+            }
+            self._emit_event(
+                DeviceEvent(
+                    device_id=event.device_id,
+                    source="device-monitor",
+                    severity=EventSeverity.CRITICAL,
+                    event_type=alert_type,
+                    details=alert_details,
+                )
             )
-            self._emit_event(spoof_event)
 
             block_decision, block_event = self.policy_engine.block_threat(
                 device_id=policy_target_id,
-                reason=spoof_reason or "Spoofed USB identity detected",
-                threat_type="spoofed_identity",
-                details=spoof_details,
+                reason=threat_reason,
+                threat_type=threat_type,
+                details=threat_details,
+                alternate_device_ids=alternate_ids,
             )
-            if self.policy_engine.mode == PolicyMode.AUDIT_ONLY or block_decision.action == "audit_violation":
-                block_action = "Logged (Audit Mode — Port Not Disabled)"
-            elif block_decision.blocked_successfully:
-                block_action = "Hardware Blocked (Port Disabled)"
-            else:
-                block_action = "Block Failed (Administrator Privileges Required)"
+            block_action = self._decision_action_text(block_decision)
             block_event.details["verdict"] = "DANGER"
-            block_event.details["risk"] = "Identity Spoofing Detected"
+            block_event.details["risk"] = risk
             block_event.details["action_taken"] = block_action
-            block_event.details["summary"] = (
-                f"{dev_label} ({dev_type}) — DANGER: Identity spoofing detected ({spoof_reason}). "
-                f"Action taken: {block_action}."
-            )
-            self._emit_event(block_event)
-            if block_decision.blocked_successfully:
-                self.blocked_device_ids.add(event.device_id)
-                self.blocked_device_ids.add(policy_target_id)
-            return
-
-        # 2. Check Known Attacker Hardware Signatures (Hak5 / MalDuino / BadUSB)
-        is_attacker, attacker_reason = is_known_attacker_hardware(fp)
-        if is_attacker:
-            event.details["verdict"] = "DANGER"
-            event.details["risk"] = "Malicious Attacker Hardware"
-            event.details["action_taken"] = (
-                "Logged (Audit Mode)"
-                if self.policy_engine.mode == PolicyMode.AUDIT_ONLY
-                else "Inspecting & Isolating Threat"
-            )
-            event.details["summary"] = f"{dev_label} ({dev_type}) — DANGER: {attacker_reason}."
-            self._emit_event(event)
-            logger.info("Sent %s event for %s (%s)", event.event_type, event.device_id, dev_label)
-
-            attacker_event = DeviceEvent(
-                device_id=event.device_id,
-                source="device-monitor",
-                severity=EventSeverity.CRITICAL,
-                event_type="device.attack_hardware",
-                details={
-                    "reason": attacker_reason,
-                    "verdict": "DANGER",
-                    "risk": "Malicious Attacker Hardware",
-                    "suppress_toast": True,
-                    "summary": event.details["summary"],
-                    **event.details,
-                },
-            )
-            self._emit_event(attacker_event)
-
-            block_decision, block_event = self.policy_engine.block_threat(
-                device_id=policy_target_id,
-                reason=attacker_reason or "Known attack hardware detected",
-                threat_type="attack_hardware",
-                details=event.details,
-            )
-            if self.policy_engine.mode == PolicyMode.AUDIT_ONLY or block_decision.action == "audit_violation":
-                block_action = "Logged (Audit Mode — Port Not Disabled)"
-            elif block_decision.blocked_successfully:
-                block_action = "Hardware Blocked (Port Disabled)"
+            if block_decision.details.get("console_hid_protected"):
+                block_event.details["summary"] = (
+                    f"{dev_label} ({dev_type}) — DANGER: {headline}. This device is an enrolled console input "
+                    "device, so it was NOT blocked automatically (lockout prevention). Review and block manually "
+                    "if it is not yours."
+                )
             else:
-                block_action = "Block Failed (Administrator Privileges Required)"
-            block_event.details["verdict"] = "DANGER"
-            block_event.details["risk"] = "Malicious Attacker Hardware"
-            block_event.details["action_taken"] = block_action
-            block_event.details["summary"] = (
-                f"{dev_label} ({dev_type}) — DANGER: {attacker_reason}. Action taken: {block_action}."
-            )
+                block_event.details["summary"] = (
+                    f"{dev_label} ({dev_type}) — DANGER: {headline}. Action taken: {block_action}."
+                )
             self._emit_event(block_event)
-            if block_decision.blocked_successfully:
-                self.blocked_device_ids.add(event.device_id)
-                self.blocked_device_ids.add(policy_target_id)
             return
 
         # 3. Policy evaluation (no is_standard_peripheral bypass under ENFORCE!)
@@ -672,18 +719,23 @@ class DeviceMonitor:
             device_type=dev_type,
             details=event.details,
             is_initial_inventory=is_initial_inventory,
-            alternate_device_ids=(event.device_id,),
+            alternate_device_ids=alternate_ids,
+            serial_is_synthesized=serial_is_synthesized,
+            port_location=port_location,
         )
 
         if decision.action == "allow_console_baseline":
             event.details["verdict"] = "SAFE"
-            event.details["risk"] = "None (Startup Console HID Safeguard)"
+            event.details["risk"] = "None (Protected Console Input)"
             event.details["action_taken"] = "Safeguarded Console Input (Approve in Whitelist)"
+            event.details["console_hid_protected"] = True
+            reassociated = " (re-associated after reconnect)" if decision.details.get("console_reassociated") else ""
             event.details["summary"] = (
-                f"{dev_label} ({dev_type}) — SAFE: Existing console input device safeguarded at startup."
+                f"{dev_label} ({dev_type}) — SAFE: Console input device enrolled at monitoring start"
+                f"{reassociated} is protected from automatic blocking."
             )
             self._emit_event(event)
-            logger.info("Safeguarded baseline console HID %s (%s)", event.device_id, dev_label)
+            logger.info("Safeguarded console HID %s (%s)", event.device_id, dev_label)
             for pe in policy_events:
                 pe.details.update({
                     "verdict": event.details["verdict"],
@@ -725,32 +777,48 @@ class DeviceMonitor:
                     **event.details,
                 },
             )
+            for key in ("enforcement_status", "enforcement_message", "reenabled_after_whitelist"):
+                if key in decision.details:
+                    wl_event.details[key] = decision.details[key]
             self._emit_event(wl_event)
             return
 
-        if decision.allowed and decision.action == "allow_balanced":
-            event.details["verdict"] = "SAFE"
-            event.details["risk"] = "None (Balanced Policy)"
-            event.details["action_taken"] = "Allowed & Monitored"
-            event.details["summary"] = (
-                f"{dev_label} ({dev_type}) — SAFE: Standard desktop peripheral permitted under balanced policy."
-            )
+        if decision.allowed and decision.action in ("allow_balanced", "allow_console_model"):
+            if decision.action == "allow_balanced":
+                risk_txt = "None (Balanced Policy)"
+                action_txt = "Allowed & Monitored"
+                summary_txt = (
+                    f"{dev_label} ({dev_type}) — SAFE: Standard desktop peripheral permitted under balanced policy."
+                )
+                verdict = "SAFE"
+            else:
+                risk_txt = "Unapproved Console Input (Anti-Lockout Admission)"
+                action_txt = "Allowed Pending Approval (Console Input Safeguard)"
+                summary_txt = (
+                    f"{dev_label} ({dev_type}) — WARNING: matches an enrolled serial-less console keyboard/mouse "
+                    "model on a different port; admitted to prevent lockout. Approve it in the whitelist."
+                )
+                verdict = "WARNING"
+            event.details["verdict"] = verdict
+            event.details["risk"] = risk_txt
+            event.details["action_taken"] = action_txt
+            event.details["summary"] = summary_txt
             self._emit_event(event)
             logger.info("Sent %s event for %s (%s)", event.event_type, event.device_id, dev_label)
 
             bal_event = DeviceEvent(
                 device_id=event.device_id,
                 source="policy-engine",
-                severity=EventSeverity.INFO,
+                severity=EventSeverity.INFO if verdict == "SAFE" else EventSeverity.WARNING,
                 event_type="policy.allowed",
                 details={
                     "reason": decision.reason,
-                    "action": "allow_balanced",
-                    "balanced_mode": True,
-                    "verdict": "SAFE",
-                    "risk": "None (Balanced Policy)",
-                    "action_taken": "Allowed & Monitored",
-                    "summary": event.details["summary"],
+                    "action": decision.action,
+                    "balanced_mode": decision.action == "allow_balanced",
+                    "verdict": verdict,
+                    "risk": risk_txt,
+                    "action_taken": action_txt,
+                    "summary": summary_txt,
                     **event.details,
                 },
             )
@@ -758,7 +826,9 @@ class DeviceMonitor:
             return
 
         # Unauthorized or policy violation
-        if self.policy_engine.mode == PolicyMode.AUDIT_ONLY:
+        action_msg = self._decision_action_text(decision)
+        status = decision.enforcement_status
+        if audit_mode or decision.action == "audit_violation":
             risk_msg = "Unauthorized Hardware (Audit Only)"
             action_msg = "Logged (Audit Mode)"
             summary_msg = f"{dev_label} ({dev_type}) — WARNING: Unregistered hardware logged in audit-only mode."
@@ -768,12 +838,17 @@ class DeviceMonitor:
             summary_msg = (
                 f"{dev_label} ({dev_type}) — WARNING: Unregistered hardware held in containment until operator approval."
             )
-        else:
+        elif status == "block_requires_elevation":
             risk_msg = "Unauthorized Hardware (Elevation Required to Block)"
-            action_msg = "Block Failed (Run as Admin)"
             summary_msg = (
                 f"{dev_label} ({dev_type}) — WARNING: Unregistered hardware detected; "
                 "Administrator privileges required to disable the USB port."
+            )
+        else:
+            risk_msg = "Unauthorized Hardware (Not Contained)"
+            summary_msg = (
+                f"{dev_label} ({dev_type}) — WARNING: Unregistered hardware detected; "
+                f"containment not confirmed ({action_msg})."
             )
 
         event.details["verdict"] = "WARNING"
@@ -781,12 +856,12 @@ class DeviceMonitor:
         event.details["action_taken"] = action_msg
         event.details["summary"] = summary_msg
         event.details["blocked_successfully"] = decision.blocked_successfully
+        if status:
+            event.details["enforcement_status"] = status
+            event.details["enforcement_message"] = decision.enforcement_message
+            event.details["blocked"] = decision.blocked_successfully
         self._emit_event(event)
         logger.info("Sent %s event for %s (%s)", event.event_type, event.device_id, dev_label)
-
-        if decision.blocked_successfully:
-            self.blocked_device_ids.add(event.device_id)
-            self.blocked_device_ids.add(policy_target_id)
 
         for pe in policy_events:
             pe.details["verdict"] = "WARNING"

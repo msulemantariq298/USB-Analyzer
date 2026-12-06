@@ -91,9 +91,21 @@ def test_quarantine_restore_and_delete_lifecycle(tmp_path: Path) -> None:
     with closing(sqlite3.connect(db_path)) as conn:
         actions = [
             row[0]
-            for row in conn.execute("SELECT action FROM audit_log ORDER BY time ASC").fetchall()
+            for row in conn.execute("SELECT action FROM audit_log ORDER BY rowid ASC").fetchall()
         ]
-    assert actions == ["quarantine.isolate", "quarantine.restore", "quarantine.isolate", "quarantine.delete"]
+    # Every QuarantineState transition (contract C1) is audited, including the intermediate
+    # PENDING/RESTORING states and the post-commit source removal.
+    assert actions == [
+        "quarantine.pending",
+        "quarantine.isolate",
+        "quarantine.source_removed",
+        "quarantine.restoring",
+        "quarantine.restore",
+        "quarantine.pending",
+        "quarantine.isolate",
+        "quarantine.source_removed",
+        "quarantine.delete",
+    ]
 
 
 def test_quarantine_refuses_audit_only_and_outside_roots_and_traversal(tmp_path: Path) -> None:
