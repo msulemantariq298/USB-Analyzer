@@ -3118,14 +3118,33 @@ dialog.modal-dialog::backdrop {
 /* Toast Notifications */
 .toast-container {
   position: fixed;
-  bottom: 22px;
-  right: 22px;
+  /* Reset UA [popover] box styles: the container joins the top layer (above modal
+     dialogs) but must keep its original bottom-right, chrome-less placement. */
+  inset: auto 22px 22px auto;
+  margin: 0;
+  border: 0;
+  padding: 0;
+  background: transparent;
+  color: inherit;
+  overflow: hidden;
+  width: auto;
+  height: auto;
   z-index: 140;
   display: flex;
   flex-direction: column;
+  justify-content: flex-end;
   gap: 10px;
   pointer-events: none;
   max-width: calc(100vw - 32px);
+  max-height: calc(100vh - 44px);
+}
+
+.toast-container[popover]:not(:popover-open):empty {
+  display: none;
+}
+
+.toast-message {
+  overflow-wrap: anywhere;
 }
 
 .toast {
@@ -3312,6 +3331,35 @@ dialog.modal-dialog::backdrop {
   flex-direction: column;
   gap: 8px;
   margin-top: 8px;
+  min-width: 0;
+}
+
+/* Long timestamped backup filenames previously overflowed the dialog width. */
+.settings-backup-list .capability-row {
+  cursor: default;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.settings-backup-list .capability-text-col {
+  flex: 1 1 220px;
+  min-width: 0;
+}
+
+.settings-backup-list .capability-text {
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.settings-backup-list .capability-text strong {
+  overflow-wrap: anywhere;
+  min-width: 0;
+}
+
+/* Scrollable tables are keyboard-focusable regions (WCAG 2.1.1); show the focus. */
+.table-responsive:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: -2px;
 }
 
 /* Minimum 24x24px interactive targets (WCAG 2.2 AA 2.5.8) */
@@ -3387,6 +3435,13 @@ dialog.modal-dialog::backdrop {
   }
   .search-input {
     padding: 6px 12px 6px 34px;
+  }
+  /* Give the search its own row on phones; the posture pill used to squeeze it to ~0px. */
+  .topbar-left {
+    flex: 1 1 100%;
+  }
+  .search-wrapper {
+    max-width: none;
   }
   .band-header {
     padding: 16px;

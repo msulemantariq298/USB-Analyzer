@@ -40,6 +40,8 @@ export function CustomMenu({
   const generatedId = useId();
   const triggerId = id ? `${id}-btn` : `menu-trigger-${generatedId}`;
   const panelId = id ? `${id}-panel` : `menu-panel-${generatedId}`;
+  const selectedItem =
+    roleType === "menuitemradio" ? items.find((item) => item.value === selectedValue) : undefined;
 
   useEffect(() => {
     if (!open) return;
@@ -56,6 +58,10 @@ export function CustomMenu({
     };
     const handleKey = (event: KeyboardEvent) => {
       if (event.key === "Escape") {
+        // Close only the menu: without preventDefault the same Escape also fired the
+        // enclosing <dialog> cancel and closed Settings.
+        event.preventDefault();
+        event.stopPropagation();
         setOpen(false);
         triggerRef.current?.focus();
       }
@@ -63,11 +69,11 @@ export function CustomMenu({
 
     document.addEventListener("mousedown", handleDocClick);
     document.addEventListener("focusin", handleDocFocusIn);
-    document.addEventListener("keydown", handleKey);
+    document.addEventListener("keydown", handleKey, true);
     return () => {
       document.removeEventListener("mousedown", handleDocClick);
       document.removeEventListener("focusin", handleDocFocusIn);
-      document.removeEventListener("keydown", handleKey);
+      document.removeEventListener("keydown", handleKey, true);
     };
   }, [open]);
 
@@ -104,12 +110,14 @@ export function CustomMenu({
         className={triggerClassName}
         aria-haspopup="menu"
         aria-expanded={open}
-        aria-label={ariaLabel}
-        onClick={() => {
+        aria-controls={panelId}
+        aria-label={ariaLabel && selectedItem ? `${ariaLabel}: ${selectedItem.title}` : ariaLabel}
+        onClick={(event) => {
           if (open) {
             setOpen(false);
           } else {
-            openMenu(false);
+            // Keyboard activation (Enter/Space => detail 0) moves focus into the menu.
+            openMenu(event.detail === 0);
           }
         }}
         onKeyDown={(event) => {
@@ -178,7 +186,7 @@ export function CustomMenu({
               role={roleType}
               aria-checked={roleType === "menuitemradio" ? active : undefined}
               className={`custom-menu-item ${active ? "active" : ""}`.trim()}
-              tabIndex={open ? 0 : -1}
+              tabIndex={-1}
               onClick={() => {
                 setOpen(false);
                 onSelect(item.value);

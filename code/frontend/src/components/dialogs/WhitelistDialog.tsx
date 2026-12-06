@@ -61,6 +61,29 @@ export function WhitelistDialog({
   const gliderRef = useRef<HTMLSpanElement>(null);
   const formId = useId();
 
+  // Background polls replace `whitelist` / `summaryDevices` / `prefill` with new array
+  // references every ~12 s. They are read through refs so they never re-trigger form
+  // initialization (NEW-06: typed values used to be wiped on every poll).
+  const summaryDevicesRef = useRef(summaryDevices);
+  summaryDevicesRef.current = summaryDevices;
+  const whitelistRef = useRef(whitelist);
+  whitelistRef.current = whitelist;
+  const prefillRef = useRef(prefill);
+  prefillRef.current = prefill;
+  /** Operator edited a field since the last explicit device pick. */
+  const dirtyRef = useRef(false);
+  /** Monotonic token: stale connected-device scans must not apply their results. */
+  const loadSeqRef = useRef(0);
+  const modeRef = useRef(mode);
+  modeRef.current = mode;
+  const selectedRef = useRef(selectedDeviceId);
+  selectedRef.current = selectedDeviceId;
+  const wasOpenRef = useRef(false);
+
+  const markDirty = () => {
+    dirtyRef.current = true;
+  };
+
   const isDeviceWhitelisted = useCallback(
     (dev: ConnectedPickerItem) =>
       whitelist.some((entry) => {
@@ -88,7 +111,9 @@ export function WhitelistDialog({
     [whitelist],
   );
 
+  /** Explicit operator pick (or first auto-selection of a pristine form). */
   const applyDevice = useCallback((dev: ConnectedPickerItem) => {
+    dirtyRef.current = false;
     setSelectedDeviceId(dev.device_id);
     setName(dev.name || dev.device_id);
     setVid(dev.vendor_id.slice(0, 4));
@@ -100,11 +125,13 @@ export function WhitelistDialog({
 
   const loadConnected = useCallback(
     async (preferredId?: string) => {
+      const seq = ++loadSeqRef.current;
       setLoadingConnected(true);
       const items: ConnectedPickerItem[] = [];
       const seen = new Set<string>();
       try {
         const live = await apiClient.listConnectedDevices();
+        if (seq !== loadSeqRef.current) return;
         for (const item of live) {
           const det = item.details ?? {};
           const id = item.device_id || String(det.pnp_device_id ?? "");
@@ -123,9 +150,10 @@ export function WhitelistDialog({
       } catch {
         // Fall back to summary connected devices
       }
+      if (seq !== loadSeqRef.current) return;
 
       if (items.length === 0) {
-        for (const sd of summaryDevices) {
+        for (const sd of summaryDevicesRef.current) {
           if (sd.is_disconnected || seen.has(sd.device_id)) continue;
           seen.add(sd.device_id);
           items.push({
@@ -143,37 +171,56 @@ export function WhitelistDialog({
       setConnectedList(items);
       setLoadingConnected(false);
 
-      if (preferredId) {
-        const match = items.find((d) => d.device_id.toLowerCase() === preferredId.toLowerCase());
+      // Never overwrite what the operator typed, and only auto-fill while the
+      // operator is still in "connected" mode.
+      if (dirtyRef.current || modeRef.current !== "connected") return;
+      const wanted = preferredId ?? selectedRef.current ?? undefined;
+      if (wanted) {
+        const match = items.find((d) => d.device_id.toLowerCase() === wanted.toLowerCase());
         if (match) {
           applyDevice(match);
           return;
         }
       }
-      if (items.length > 0 && !prefill) {
-        const firstUntrusted = items.find((d) => !isDeviceWhitelisted(d));
+      if (items.length > 0 && !prefillRef.current && selectedRef.current === null) {
+        const firstUntrusted = items.find((d) => !isDeviceWhitelistedRef.current(d));
         const chosen = firstUntrusted ?? items[0];
         if (chosen) applyDevice(chosen);
       }
     },
-    [applyDevice, isDeviceWhitelisted, prefill, summaryDevices],
+    [applyDevice],
   );
+  const isDeviceWhitelistedRef = useRef(isDeviceWhitelisted);
+  isDeviceWhitelistedRef.current = isDeviceWhitelisted;
 
+  // Form initialization runs only on the closed -> open transition.
   useEffect(() => {
-    if (!open) return;
+    if (!open) {
+      wasOpenRef.current = false;
+      loadSeqRef.current += 1; // drop any scan still in flight
+      return;
+    }
+    if (wasOpenRef.current) return;
+    wasOpenRef.current = true;
+    dirtyRef.current = false;
     setErrorMsg(null);
     setNotes("");
-    if (prefill && (prefill.serialNumber || prefill.vendorId || prefill.name)) {
+    const initial = prefillRef.current;
+    if (initial && (initial.serialNumber || initial.vendorId || initial.name)) {
       setMode("manual");
-      setName(prefill.name ?? "");
-      setVid((prefill.vendorId ?? "").slice(0, 4));
-      setPid((prefill.productId ?? "").slice(0, 4));
-      setSerialNumber(prefill.serialNumber ?? "");
-      setDeviceId(prefill.deviceId ?? "");
-      setDeviceClass(prefill.deviceClass ?? "");
-      void loadConnected(prefill.deviceId);
+      modeRef.current = "manual";
+      setName(initial.name ?? "");
+      setVid((initial.vendorId ?? "").slice(0, 4));
+      setPid((initial.productId ?? "").slice(0, 4));
+      setSerialNumber(initial.serialNumber ?? "");
+      setDeviceId(initial.deviceId ?? "");
+      setDeviceClass(initial.deviceClass ?? "");
+      setSelectedDeviceId(initial.deviceId ?? null);
+      selectedRef.current = initial.deviceId ?? null;
+      void loadConnected(initial.deviceId);
     } else {
       setMode("connected");
+      modeRef.current = "connected";
       setName("");
       setVid("");
       setPid("");
@@ -181,24 +228,72 @@ export function WhitelistDialog({
       setDeviceId("");
       setDeviceClass("");
       setSelectedDeviceId(null);
+      selectedRef.current = null;
       void loadConnected();
     }
-  }, [open, prefill, loadConnected]);
+  }, [open, loadConnected]);
 
+  // Segmented-control glider: measured after layout and re-measured whenever the
+  // switcher resizes (the native dialog is still display:none during the first
+  // layout effect, which used to leave the glider at width 0).
   useLayoutEffect(() => {
     if (!open) return;
     const container = switcherRef.current;
     const glider = gliderRef.current;
     if (!container || !glider) return;
-    const activeBtn = container.querySelector<HTMLButtonElement>(`[data-wl-mode="${mode}"]`);
-    if (!activeBtn || activeBtn.offsetWidth === 0) {
-      glider.style.opacity = "0";
-      return;
+    const sync = () => {
+      const activeBtn = container.querySelector<HTMLButtonElement>(`[data-wl-mode="${mode}"]`);
+      if (!activeBtn || activeBtn.offsetWidth === 0) {
+        glider.style.opacity = "0";
+        return;
+      }
+      glider.style.opacity = "1";
+      glider.style.width = `${activeBtn.offsetWidth}px`;
+      glider.style.transform = `translateX(${activeBtn.offsetLeft}px)`;
+    };
+    sync();
+    const frame = window.requestAnimationFrame(sync);
+    let observer: ResizeObserver | null = null;
+    if (typeof ResizeObserver !== "undefined") {
+      observer = new ResizeObserver(sync);
+      observer.observe(container);
     }
-    glider.style.opacity = "1";
-    glider.style.width = `${activeBtn.offsetWidth}px`;
-    glider.style.transform = `translateX(${activeBtn.offsetLeft}px)`;
+    return () => {
+      window.cancelAnimationFrame(frame);
+      observer?.disconnect();
+    };
   }, [mode, open]);
+
+  const selectMode = (next: "connected" | "manual") => {
+    setMode(next);
+    modeRef.current = next;
+    if (next === "connected") {
+      if (connectedList.length === 0) {
+        void loadConnected();
+      } else if (!dirtyRef.current) {
+        const chosen =
+          connectedList.find((d) => d.device_id === selectedDeviceId) ?? connectedList[0];
+        if (chosen) applyDevice(chosen);
+      }
+    }
+  };
+
+  const handleModeKeyDown = (event: React.KeyboardEvent<HTMLDivElement>) => {
+    const order: Array<"connected" | "manual"> = ["connected", "manual"];
+    const idx = order.indexOf(mode);
+    let next: "connected" | "manual" | null = null;
+    if (event.key === "ArrowRight" || event.key === "ArrowDown")
+      next = order[(idx + 1) % 2] ?? null;
+    else if (event.key === "ArrowLeft" || event.key === "ArrowUp")
+      next = order[(idx + 1) % 2] ?? null;
+    else if (event.key === "Home") next = "connected";
+    else if (event.key === "End") next = "manual";
+    if (next) {
+      event.preventDefault();
+      selectMode(next);
+      switcherRef.current?.querySelector<HTMLButtonElement>(`[data-wl-mode="${next}"]`)?.focus();
+    }
+  };
 
   const isOverlyBroad = !serialNumber.trim() && !deviceId.trim();
 
@@ -274,6 +369,7 @@ export function WhitelistDialog({
             className="audit-tab-switcher has-glider"
             role="tablist"
             aria-label="Device input mode"
+            onKeyDown={handleModeKeyDown}
           >
             <span ref={gliderRef} className="seg-glider" aria-hidden="true" />
             <button
@@ -282,17 +378,10 @@ export function WhitelistDialog({
               id="wl-mode-connected-btn"
               data-wl-mode="connected"
               aria-selected={mode === "connected"}
+              aria-controls="wl-connected-section"
+              tabIndex={mode === "connected" ? 0 : -1}
               className={`btn-audit-tab ${mode === "connected" ? "active" : ""}`.trim()}
-              onClick={() => {
-                setMode("connected");
-                if (connectedList.length === 0) {
-                  void loadConnected();
-                } else {
-                  const chosen =
-                    connectedList.find((d) => d.device_id === selectedDeviceId) ?? connectedList[0];
-                  if (chosen) applyDevice(chosen);
-                }
-              }}
+              onClick={() => selectMode("connected")}
             >
               Select Connected Device
             </button>
@@ -302,8 +391,9 @@ export function WhitelistDialog({
               id="wl-mode-manual-btn"
               data-wl-mode="manual"
               aria-selected={mode === "manual"}
+              tabIndex={mode === "manual" ? 0 : -1}
               className={`btn-audit-tab ${mode === "manual" ? "active" : ""}`.trim()}
-              onClick={() => setMode("manual")}
+              onClick={() => selectMode("manual")}
             >
               Enter Manually
             </button>
@@ -340,7 +430,7 @@ export function WhitelistDialog({
                   <button
                     type="button"
                     className="btn-secondary btn-sm"
-                    onClick={() => setMode("manual")}
+                    onClick={() => selectMode("manual")}
                   >
                     Switch to Manual Entry
                   </button>
@@ -423,7 +513,10 @@ export function WhitelistDialog({
               className="form-input"
               placeholder="e.g. SanDisk Ultra USB 3.0"
               value={name}
-              onChange={(e) => setName(e.target.value)}
+              onChange={(e) => {
+                markDirty();
+                setName(e.target.value);
+              }}
               required
             />
           </div>
@@ -441,7 +534,10 @@ export function WhitelistDialog({
                 maxLength={4}
                 readOnly={mode === "connected"}
                 value={vid}
-                onChange={(e) => setVid(e.target.value)}
+                onChange={(e) => {
+                  markDirty();
+                  setVid(e.target.value);
+                }}
               />
             </div>
 
@@ -457,7 +553,10 @@ export function WhitelistDialog({
                 maxLength={4}
                 readOnly={mode === "connected"}
                 value={pid}
-                onChange={(e) => setPid(e.target.value)}
+                onChange={(e) => {
+                  markDirty();
+                  setPid(e.target.value);
+                }}
               />
             </div>
           </div>
@@ -474,7 +573,10 @@ export function WhitelistDialog({
                 placeholder="e.g. 4C530001234567"
                 readOnly={mode === "connected"}
                 value={serialNumber}
-                onChange={(e) => setSerialNumber(e.target.value)}
+                onChange={(e) => {
+                  markDirty();
+                  setSerialNumber(e.target.value);
+                }}
               />
             </div>
 
@@ -488,7 +590,10 @@ export function WhitelistDialog({
                 className="form-input"
                 placeholder="e.g. USB Mass Storage Drive"
                 value={deviceClass}
-                onChange={(e) => setDeviceClass(e.target.value)}
+                onChange={(e) => {
+                  markDirty();
+                  setDeviceClass(e.target.value);
+                }}
               />
             </div>
           </div>
@@ -504,7 +609,10 @@ export function WhitelistDialog({
               placeholder="e.g. USB\\VID_0781&PID_5581\\4C530001234567"
               readOnly={mode === "connected"}
               value={deviceId}
-              onChange={(e) => setDeviceId(e.target.value)}
+              onChange={(e) => {
+                markDirty();
+                setDeviceId(e.target.value);
+              }}
             />
           </div>
 
@@ -518,7 +626,10 @@ export function WhitelistDialog({
               rows={2}
               placeholder="Optional justification (e.g. Personal backup flash drive)"
               value={notes}
-              onChange={(e) => setNotes(e.target.value)}
+              onChange={(e) => {
+                markDirty();
+                setNotes(e.target.value);
+              }}
             />
           </div>
         </div>

@@ -1,96 +1,199 @@
 import { useEffect, useRef, useState } from "react";
 import type { WsTelemetryFrame } from "../types/api";
 
+/** Close code the API uses when the session cookie/auth frame is invalid (contract C2). */
+export const WS_CLOSE_AUTH_FAILED = 4401;
+/** Close code the API uses when Origin/Host policy rejects the socket. */
+export const WS_CLOSE_POLICY_VIOLATION = 1008;
+
+export type TelemetrySocketState = "idle" | "connecting" | "open" | "reconnecting" | "stopped";
+export type TelemetryStopReason = "session_required" | "forbidden";
+
 interface UseTelemetryWebSocketOptions {
   enabled: boolean;
   onFrame: (frame: WsTelemetryFrame) => void;
+  /** Renews the browser session (POST /auth/session); resolves true on success. */
+  renewSession: () => Promise<boolean>;
+  /** Called after every successful reconnect so missed events are backfilled. */
+  onReconnected?: () => void;
+  /** Called once when reconnecting stops for good. */
+  onStopped?: (reason: TelemetryStopReason) => void;
+  /** Injection points for tests. */
+  createSocket?: (url: string) => WebSocket;
+  random?: () => number;
 }
 
-const INITIAL_RECONNECT_MS = 1000;
-const MAX_RECONNECT_MS = 15000;
+export const INITIAL_RECONNECT_MS = 1000;
+export const MAX_RECONNECT_MS = 30000;
 const KEEPALIVE_INTERVAL_MS = 20000;
 
-export function useTelemetryWebSocket({ enabled, onFrame }: UseTelemetryWebSocketOptions): {
+/** Exponential backoff with cap and "equal jitter" (50–100 % of the nominal delay). */
+export function computeReconnectDelay(attempt: number, random: () => number = Math.random): number {
+  const nominal = Math.min(MAX_RECONNECT_MS, INITIAL_RECONNECT_MS * 2 ** Math.max(0, attempt));
+  return Math.round(nominal / 2 + (nominal / 2) * random());
+}
+
+export function useTelemetryWebSocket({
+  enabled,
+  onFrame,
+  renewSession,
+  onReconnected,
+  onStopped,
+  createSocket,
+  random,
+}: UseTelemetryWebSocketOptions): {
   wsConnected: boolean;
+  wsState: TelemetrySocketState;
 } {
-  const [wsConnected, setWsConnected] = useState(false);
-  const onFrameRef = useRef(onFrame);
-  onFrameRef.current = onFrame;
+  const [wsState, setWsState] = useState<TelemetrySocketState>("idle");
+  const callbacks = useRef({
+    onFrame,
+    renewSession,
+    onReconnected,
+    onStopped,
+    createSocket,
+    random,
+  });
+  callbacks.current = { onFrame, renewSession, onReconnected, onStopped, createSocket, random };
 
   useEffect(() => {
-    if (!enabled) return;
+    if (!enabled) {
+      setWsState("idle");
+      return;
+    }
 
     let disposed = false;
     let ws: WebSocket | null = null;
-    let reconnectTimer: number | null = null;
-    let pingTimer: number | null = null;
-    let reconnectDelay = INITIAL_RECONNECT_MS;
+    let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+    let pingTimer: ReturnType<typeof setInterval> | null = null;
+    let attempt = 0;
+    let renewedSinceLastAuth = false;
+    let everAuthenticated = false;
 
     const clearTimers = () => {
       if (reconnectTimer !== null) {
-        window.clearTimeout(reconnectTimer);
+        clearTimeout(reconnectTimer);
         reconnectTimer = null;
       }
       if (pingTimer !== null) {
-        window.clearInterval(pingTimer);
+        clearInterval(pingTimer);
         pingTimer = null;
       }
+    };
+
+    const stop = (reason: TelemetryStopReason) => {
+      clearTimers();
+      setWsState("stopped");
+      callbacks.current.onStopped?.(reason);
     };
 
     const scheduleReconnect = () => {
       if (disposed) return;
       clearTimers();
-      const waitMs = reconnectDelay;
-      reconnectDelay = Math.min(reconnectDelay * 2, MAX_RECONNECT_MS);
-      reconnectTimer = window.setTimeout(connect, waitMs);
+      const waitMs = computeReconnectDelay(attempt, callbacks.current.random ?? Math.random);
+      attempt += 1;
+      setWsState("reconnecting");
+      reconnectTimer = setTimeout(connect, waitMs);
     };
 
     const connect = () => {
       if (disposed) return;
+      reconnectTimer = null;
       const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
       const wsUrl = `${proto}//${window.location.host}/api/v1/ws/telemetry`;
+      setWsState(everAuthenticated || attempt > 0 ? "reconnecting" : "connecting");
 
+      let socket: WebSocket;
       try {
-        ws = new WebSocket(wsUrl);
+        socket = callbacks.current.createSocket
+          ? callbacks.current.createSocket(wsUrl)
+          : new WebSocket(wsUrl);
       } catch {
-        setWsConnected(false);
         scheduleReconnect();
         return;
       }
+      ws = socket;
+      let authenticated = false;
 
-      ws.onopen = () => {
-        if (disposed) {
-          ws?.close();
+      socket.onopen = () => {
+        if (disposed || ws !== socket) {
+          socket.close();
           return;
         }
-        setWsConnected(true);
-        reconnectDelay = INITIAL_RECONNECT_MS;
-        pingTimer = window.setInterval(() => {
-          if (ws && ws.readyState === WebSocket.OPEN) {
-            ws.send("ping");
-          }
+        // The server accepts first and authenticates afterwards, so "open" is not yet
+        // "connected": the first frame (type "connected") proves authentication.
+        pingTimer = setInterval(() => {
+          if (socket.readyState === WebSocket.OPEN) socket.send("ping");
         }, KEEPALIVE_INTERVAL_MS);
       };
 
-      ws.onmessage = (event) => {
+      socket.onmessage = (event: MessageEvent) => {
+        if (disposed || ws !== socket) return;
+        if (!authenticated) {
+          authenticated = true;
+          renewedSinceLastAuth = false;
+          attempt = 0;
+          setWsState("open");
+          if (everAuthenticated) {
+            callbacks.current.onReconnected?.();
+          }
+          everAuthenticated = true;
+        }
         if (event.data === "pong") return;
         try {
           const parsed = JSON.parse(String(event.data)) as WsTelemetryFrame;
           if (parsed && typeof parsed.type === "string") {
-            onFrameRef.current(parsed);
+            callbacks.current.onFrame(parsed);
           }
         } catch {
           // Ignore malformed keepalive/text frames
         }
       };
 
-      ws.onclose = () => {
-        setWsConnected(false);
+      socket.onclose = (event: CloseEvent) => {
+        if (ws !== socket) return;
+        ws = null;
+        if (pingTimer !== null) {
+          clearInterval(pingTimer);
+          pingTimer = null;
+        }
+        if (disposed) return;
+        if (event.code === WS_CLOSE_POLICY_VIOLATION) {
+          stop("forbidden");
+          return;
+        }
+        if (event.code === WS_CLOSE_AUTH_FAILED) {
+          if (renewedSinceLastAuth) {
+            stop("session_required");
+            return;
+          }
+          renewedSinceLastAuth = true;
+          setWsState("reconnecting");
+          callbacks.current
+            .renewSession()
+            .then((ok) => {
+              if (disposed) return;
+              if (ok) {
+                connect();
+              } else {
+                stop("session_required");
+              }
+            })
+            .catch(() => {
+              if (!disposed) stop("session_required");
+            });
+          return;
+        }
         scheduleReconnect();
       };
 
-      ws.onerror = () => {
-        ws?.close();
+      socket.onerror = () => {
+        // onclose always follows; closing here just accelerates it.
+        try {
+          socket.close();
+        } catch {
+          // Already closing
+        }
       };
     };
 
@@ -98,13 +201,17 @@ export function useTelemetryWebSocket({ enabled, onFrame }: UseTelemetryWebSocke
 
     return () => {
       disposed = true;
-      setWsConnected(false);
       clearTimers();
-      if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) {
-        ws.close();
+      const current = ws;
+      ws = null;
+      if (
+        current &&
+        (current.readyState === WebSocket.OPEN || current.readyState === WebSocket.CONNECTING)
+      ) {
+        current.close();
       }
     };
   }, [enabled]);
 
-  return { wsConnected };
+  return { wsConnected: wsState === "open", wsState };
 }

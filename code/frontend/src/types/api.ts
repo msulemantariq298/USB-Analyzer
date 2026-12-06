@@ -406,6 +406,14 @@ export interface QuarantineRecord {
   status: QuarantineStatus;
   restored_at: string | null;
   deleted_at: string | null;
+  /** A2 additions (optional for older backends). */
+  restore_target?: string | null;
+  authorization?: string | Record<string, unknown> | null;
+  source_removed?: boolean | null;
+  last_error?: string | null;
+  state_changed_at?: string | null;
+  /** Present when the vault copy succeeded but the source could not be removed. */
+  warning?: string | null;
 }
 
 export interface QuarantineCreateRequest {
@@ -415,6 +423,9 @@ export interface QuarantineCreateRequest {
   classification?: string;
   confidence?: string;
   evidence?: Array<Record<string, unknown>>;
+  /** Lets the backend verify against the recorded analysis even when the device port is blocked. */
+  scan_id?: string;
+  file_analysis_id?: string;
 }
 
 export interface WhitelistEntry {
@@ -464,6 +475,10 @@ export interface DatabaseRestoreResponse {
   schema_version: number;
   integrity: string;
   event_count: number;
+  safety_backup?: string | null;
+  source_schema_version?: number | null;
+  migrated?: boolean | null;
+  quarantine_reconciliation?: Record<string, unknown> | null;
 }
 
 export interface RetentionPurgeResponse {
@@ -474,15 +489,29 @@ export interface RetentionPurgeResponse {
 
 export type ThemePreference = "system" | "light" | "dark";
 
+/** Response of POST /devices/block and POST /devices/allow (contract C1, A5 final). */
 export interface DeviceActionResponse {
   status: string;
   device_id: string;
+  /** True only for `blocked_active_port`. */
   blocked?: boolean;
+  /** True only for `unblocked_active_port`. */
   port_enabled?: boolean;
   summary: string;
   enforcement_status?: EnforcementStatus | string | null;
   enforcement_message?: string | null;
+  /** Target is an enrolled console keyboard/mouse (operator block still proceeds, with a warning). */
+  console_hid_protected?: boolean;
 }
+
+/** Policy-engine decision codes that can appear in event `action` / `action_taken`. */
+export const CONSOLE_POLICY_ACTIONS = [
+  "allow_console_baseline",
+  "allow_console_model",
+  "console_safeguard",
+  "alert_only",
+] as const;
+export type ConsolePolicyAction = (typeof CONSOLE_POLICY_ACTIONS)[number];
 
 export interface DeviceScanResponse {
   status: string;
@@ -501,6 +530,12 @@ export interface DeviceScanResponse {
 export interface PolicyStatusResponse {
   mode: PolicyMode;
   whitelist_count: number;
+  /** Device IDs the policy engine currently holds as blocked (shared persisted state). */
+  blocked_devices?: string[];
+  /** Number of enrolled (protected) console keyboard/mouse devices. */
+  protected_console_devices?: number;
+  /** Console HID self-protection: enrolled console input is never auto-blocked. */
+  console_hid_self_protect?: boolean;
 }
 
 export interface WsNotificationPayload {

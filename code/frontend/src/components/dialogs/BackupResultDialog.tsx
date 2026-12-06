@@ -1,7 +1,7 @@
-import { DatabaseBackup, ShieldCheck } from "lucide-react";
+import { AlertTriangle, DatabaseBackup, ShieldCheck } from "lucide-react";
 import type { DatabaseBackupResponse } from "../../types/api";
 import { formatBytes } from "../../utils/format";
-import { ModalDialog } from "../ModalDialog";
+import { ModalDialog, useRetainedValue } from "../ModalDialog";
 
 interface BackupResultDialogProps {
   open: boolean;
@@ -9,8 +9,21 @@ interface BackupResultDialogProps {
   onClose: () => void;
 }
 
-export function BackupResultDialog({ open, backup, onClose }: BackupResultDialogProps) {
+/** A backup is only "verified" when PRAGMA integrity_check returned exactly "ok". */
+export function isBackupIntegrityOk(backup: Pick<DatabaseBackupResponse, "integrity">): boolean {
+  return (
+    String(backup.integrity ?? "")
+      .trim()
+      .toLowerCase() === "ok"
+  );
+}
+
+export function BackupResultDialog({ open, backup: backupProp, onClose }: BackupResultDialogProps) {
+  const backup = useRetainedValue(backupProp);
   if (!backup) return null;
+
+  const integrityOk = isBackupIntegrityOk(backup);
+  const integrityText = String(backup.integrity ?? "not reported").toUpperCase();
 
   const footer = (
     <button type="button" className="btn-primary btn-sm" autoFocus onClick={onClose}>
@@ -22,17 +35,30 @@ export function BackupResultDialog({ open, backup, onClose }: BackupResultDialog
     <ModalDialog
       open={open}
       onClose={onClose}
-      title="Database Backup Verified"
+      title={integrityOk ? "Database Backup Verified" : "Database Backup Not Verified"}
       icon={<DatabaseBackup size={18} className="modal-icon-loden" aria-hidden="true" />}
       footer={footer}
     >
-      <output className="inline-safe-banner">
-        <ShieldCheck size={16} aria-hidden="true" />
-        <div className="inline-banner-copy">
-          <strong>Online SQLite Backup Created Successfully</strong>
-          <span>PRAGMA integrity_check returned: {backup.integrity.toUpperCase()}</span>
+      {integrityOk ? (
+        <output className="inline-safe-banner">
+          <ShieldCheck size={16} aria-hidden="true" />
+          <div className="inline-banner-copy">
+            <strong>Online SQLite Backup Created Successfully</strong>
+            <span>PRAGMA integrity_check returned: {integrityText}</span>
+          </div>
+        </output>
+      ) : (
+        <div className="inline-warning-banner" role="alert">
+          <AlertTriangle size={16} aria-hidden="true" />
+          <div className="inline-banner-copy">
+            <strong>Backup Integrity Not Confirmed</strong>
+            <span>
+              PRAGMA integrity_check returned: {integrityText}. Do not rely on this file for restore
+              until a backup with integrity OK is available.
+            </span>
+          </div>
         </div>
-      </output>
+      )}
 
       <div className="detail-meta-grid">
         <div className="detail-meta-cell">
@@ -42,7 +68,7 @@ export function BackupResultDialog({ open, backup, onClose }: BackupResultDialog
         <div className="detail-meta-cell">
           <div className="detail-label">INTEGRITY &amp; SCHEMA</div>
           <div className="detail-value tabular-num">
-            {backup.integrity.toUpperCase()} · Schema v{backup.schema_version}
+            {integrityText} · Schema v{backup.schema_version}
           </div>
           <span className="file-sub-meta tabular-num">{formatBytes(backup.size_bytes)}</span>
         </div>

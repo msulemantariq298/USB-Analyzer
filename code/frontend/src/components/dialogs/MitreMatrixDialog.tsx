@@ -6,6 +6,7 @@ import {
   normalizePolicyMode,
 } from "../../utils/format";
 import { ModalDialog } from "../ModalDialog";
+import { ScrollRegion } from "../ScrollRegion";
 
 interface MitreMatrixDialogProps {
   open: boolean;
@@ -92,7 +93,9 @@ export function MitreMatrixDialog({ open, capabilities, onClose }: MitreMatrixDi
       ]
     : [];
 
+  // Only techniques whose every required control is ACTIVE count as covered.
   const activeCount = rows.filter((r) => r.state === "ACTIVE").length;
+  const partialCount = rows.filter((r) => r.state === "DEGRADED").length;
   const policyMode = normalizePolicyMode(capabilities?.policy_mode);
 
   const footer = (
@@ -120,7 +123,9 @@ export function MitreMatrixDialog({ open, capabilities, onClose }: MitreMatrixDi
         <div className="mitre-summary-cell">
           <span className="mitre-summary-label">Covered Vectors</span>
           <strong className="mitre-summary-value tabular-num">
-            {rows.length} MITRE Techniques ({activeCount} Fully Active)
+            {capabilities
+              ? `${activeCount} of ${rows.length} Techniques Covered${partialCount > 0 ? ` (${partialCount} Partial)` : ""}`
+              : "Probing..."}
           </strong>
         </div>
         <div className="mitre-summary-cell">
@@ -137,7 +142,7 @@ export function MitreMatrixDialog({ open, capabilities, onClose }: MitreMatrixDi
         </div>
       </div>
 
-      <section className="table-responsive" aria-label="MITRE ATT&CK matrix">
+      <ScrollRegion label="MITRE ATT&CK matrix">
         <table className="audit-data-table mitre-matrix-table">
           <thead>
             <tr>
@@ -180,7 +185,13 @@ export function MitreMatrixDialog({ open, capabilities, onClose }: MitreMatrixDi
                   <td className="col-align-right">
                     <span className={`badge-status ${pres.badgeClass}`}>
                       <StatusIcon state={row.state} />
-                      <span>{pres.label}</span>
+                      <span>
+                        {row.state === "ACTIVE"
+                          ? "Covered"
+                          : row.state === "DEGRADED"
+                            ? "Partial"
+                            : `Not Covered · ${pres.label}`}
+                      </span>
                     </span>
                   </td>
                 </tr>
@@ -188,7 +199,7 @@ export function MitreMatrixDialog({ open, capabilities, onClose }: MitreMatrixDi
             })}
           </tbody>
         </table>
-      </section>
+      </ScrollRegion>
     </ModalDialog>
   );
 }
