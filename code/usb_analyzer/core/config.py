@@ -14,13 +14,48 @@ APP_VERSION = "0.2.0"
 VALID_POLICY_MODES = frozenset({"enforce", "balanced", "audit_only"})
 
 
-def get_repo_root() -> Path | None:
-    """Locate repository root checkout containing ``code/pyproject.toml``."""
+# Files written at the root of an installed application directory (``{app}`` / a Linux release).
+INSTALL_MARKER_FILES = ("usb_analyzer_layout.cmd", ".usb_analyzer_installed")
+# Present in a development checkout but never staged into an installed bundle.
+_SOURCE_CHECKOUT_MARKERS = (
+    Path(".git"),
+    Path("code") / "tests",
+    Path("code") / "frontend" / "package.json",
+)
+
+
+def get_app_root() -> Path | None:
+    """Locate the directory containing ``code/pyproject.toml`` (source checkout OR install)."""
     resolved = Path(__file__).resolve()
     for parent in resolved.parents:
         if (parent / "code" / "pyproject.toml").is_file():
             return parent
     return None
+
+
+def is_installed_layout(root: Path) -> bool:
+    """True when ``root`` is an installed application directory rather than a source checkout.
+
+    An installed ``{app}`` also contains ``code/pyproject.toml``, so that file alone cannot tell the
+    two apart. An explicit install marker wins; otherwise a tree with none of the
+    development-only markers (``.git``, ``code/tests``, ``code/frontend/package.json``) is treated as
+    installed. Source checkouts keep their documented ``<repo>/data`` defaults.
+    """
+    if any((root / marker).exists() for marker in INSTALL_MARKER_FILES):
+        return True
+    return not any((root / marker).exists() for marker in _SOURCE_CHECKOUT_MARKERS)
+
+
+def get_repo_root() -> Path | None:
+    """Locate the source checkout root, or ``None`` for an installed layout.
+
+    Defaults must never point into an installed (possibly read-only, ``Program Files``) tree;
+    installed layouts fall back to the per-user application data directory instead.
+    """
+    root = get_app_root()
+    if root is None or is_installed_layout(root):
+        return None
+    return root
 
 
 def _get_os_app_data_dir() -> Path:
@@ -178,6 +213,24 @@ class Settings(BaseSettings):
         return self
     # --- end storage scanner limits ---
     # --- remediation: process lifecycle / monitor heartbeat (owned by ops workstream) ---
+    # The monitor process writes ``monitor_heartbeat`` into policy_settings roughly every 5 s.
+    # A heartbeat older than this many seconds is "stale": capabilities degrade honestly and the
+    # service layer will not treat the monitor as running on the strength of that row alone.
+    monitor_heartbeat_max_age_seconds: float = 20.0
+    # How long ``start``/``open`` wait for the cross-process service lock (double-start guard).
+    service_lock_timeout_seconds: float = 20.0
+    # True when Scheduled Tasks / systemd units own the API and monitor processes: ``open`` then
+    # never spawns processes itself (same as ``usb-analyzer open --no-start``).
+    service_managed: bool = False
+    # Suppress in-app/desktop notification dispatch (formerly a raw os.environ read).
+    disable_notifications: bool = False
+
+    @field_validator("monitor_heartbeat_max_age_seconds", "service_lock_timeout_seconds")
+    @classmethod
+    def _validate_positive_lifecycle_float(cls, value: float) -> float:
+        if value <= 0:
+            raise ValueError("process lifecycle timeouts must be greater than zero")
+        return value
     # --- end process lifecycle ---
     max_event_retention_days: int = 90
     console_hid_self_protect: bool = True

@@ -417,6 +417,7 @@ def test_collect_system_capabilities_cross_platform_branches(
         log_dir=tmp_path / "cap_data" / "logs",
         spool_dir=tmp_path / "cap_data" / "spool",
         auth_token_path=tmp_path / "cap_data" / ".api_token",
+        enforcement_dry_run=False,
     )
 
     # Spool one offline event -> event_queue_health becomes DEGRADED with spooled_events == 1

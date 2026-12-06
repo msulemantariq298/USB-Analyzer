@@ -76,6 +76,7 @@ from usb_analyzer.core.config import Settings, clear_settings_cache, get_setting
 from usb_analyzer.core.database import DatabaseBackupManager, EventStore
 from usb_analyzer.core.events import DeviceEvent, EventSeverity
 from usb_analyzer.core.logging_config import close_managed_handlers, configure_logging
+from usb_analyzer.core.process_lifecycle import assess_monitor
 from usb_analyzer.core.windows_notifier import (
     clear_notification_handlers,
     register_notification_handler,
@@ -645,12 +646,20 @@ def create_app(
         store = _active_event_store(rt)
         schema_version = store.get_schema_version()
         integrity_ok, integrity_msg = store.integrity_check()
+        # Monitor liveness comes from the shared heartbeat (works with Scheduled Tasks/systemd,
+        # which leave no PID file). "status" stays about the API/database; consumers must read
+        # monitor_status before claiming the whole service is running.
+        monitor = assess_monitor(rt.settings)
         return HealthResponse(
             status="ok" if integrity_ok else "degraded",
             app_version=rt.settings.app_version,
             schema_version=schema_version,
             database_ok=integrity_ok,
             integrity=integrity_msg,
+            monitor_status=monitor.state,
+            monitor_heartbeat_age_seconds=(
+                round(monitor.heartbeat_age_seconds, 1) if monitor.heartbeat_age_seconds is not None else None
+            ),
         )
 
     def _reject_cross_site(request: Request) -> None:
@@ -751,6 +760,11 @@ def create_app(
         def _collect() -> SystemCapabilities:
             mode = _sync_policy_mode(rt)
             store = _active_event_store(rt)
+            inventory_status: dict[str, Any] | None = None
+            inventory_service = rt.inventory_service
+            last_result = getattr(inventory_service, "last_enumeration_result", None)
+            if last_result is not None and hasattr(last_result, "to_dict"):
+                inventory_status = last_result.to_dict()
             return collect_system_capabilities(
                 settings=rt.settings,
                 event_store=store,
@@ -758,6 +772,7 @@ def create_app(
                 signature_engine=rt.signature_engine,
                 websocket_client_count=len(rt.ws_manager.active_connections),
                 av_probe=rt.get_cached_av_probe(),
+                inventory_status=inventory_status,
             )
 
         return await asyncio.to_thread(_collect)
