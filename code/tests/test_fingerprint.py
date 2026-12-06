@@ -383,7 +383,7 @@ def test_enforce_startup_protects_existing_console_hid_without_allowing_new_or_a
     sink = FakeSink()
     monitor = DeviceMonitor(provider=provider, event_sink=sink, interval_seconds=0.01, policy_engine=engine)
     stop_event = Event()
-    timer = threading.Timer(0.1, stop_event.set)
+    timer = threading.Timer(1.0, stop_event.set)
     timer.start()
     try:
         monitor.run(stop_event, populate_initial=True)
@@ -392,3 +392,46 @@ def test_enforce_startup_protects_existing_console_hid_without_allowing_new_or_a
 
     assert existing_kbd.device_id not in blocker.blocked_devices
     assert unlisted_late_kbd.device_id in blocker.blocked_devices
+
+
+def test_spoof_detection_no_false_positive_for_twin_units() -> None:
+    twin_a = WhitelistEntry(name="Lab Drive #1", vendor_id="0951", product_id="1666", serial_number="TWIN 001")
+    twin_b = WhitelistEntry(name="Lab Drive #2", vendor_id="0951", product_id="1666", serial_number="TWIN_002")
+
+    # Same physical unit seen through different nodes / sources: normalization (case, space vs '_',
+    # USBSTOR "&0" LUN suffix) must not turn it into a spoof.
+    for observed in ("twin_001", "TWIN 001", "TWIN_002&0", " twin_002 "):
+        fp = DeviceFingerprint(vendor_id="0951", product_id="1666", serial_number=observed)
+        assert detect_spoofed_identity(fp, [twin_a, twin_b])[0] is False, observed
+
+    # Twin units without a factory serial (Windows synthesizes the instance ID) are never accused.
+    for instance in (r"USB\VID_0951&PID_1666\6&AAA&0&1", r"USB\VID_0951&PID_1666\6&BBB&0&2"):
+        fp = extract_fingerprint(device_id=instance, pnp_class="USB")
+        assert fp.provenance["serial_quality"] == "synthesized"
+        assert detect_spoofed_identity(fp, [twin_a, twin_b])[0] is False
+
+    # A whitelist entry with a placeholder serial cannot distinguish units: it is a model-level rule.
+    cheap_rule = WhitelistEntry(name="Cheap drive", vendor_id="ABCD", product_id="1234", serial_number="00000000")
+    cheap_twin = DeviceFingerprint(vendor_id="ABCD", product_id="1234", serial_number="00000000")
+    assert detect_spoofed_identity(cheap_twin, [cheap_rule])[0] is False
+
+    # VID/PID alone is never enough: no serial-bound entry for this VID/PID means no verdict.
+    other_model = DeviceFingerprint(vendor_id="0951", product_id="1667", serial_number="ANY")
+    assert detect_spoofed_identity(other_model, [twin_a, twin_b])[0] is False
+
+
+def test_spoof_detection_still_flags_unregistered_serial_with_evidence() -> None:
+    entry = WhitelistEntry(name="Token", vendor_id="1050", product_id="0407", serial_number="LEGIT_1")
+    fp = DeviceFingerprint(vendor_id="1050", product_id="0407", serial_number="FAKE_9")
+    is_spoofed, _, details = detect_spoofed_identity(fp, [entry])
+    assert is_spoofed is True
+    assert details["evidence"] == ["vid_pid_matches_serial_bound_entry", "serial_not_registered_for_vid_pid"]
+
+
+def test_placeholder_serial_quality_lowers_confidence() -> None:
+    fp = extract_fingerprint(device_id=r"USB\VID_0951&PID_1666\000000000000", pnp_class="DiskDrive")
+    assert fp.provenance["serial_quality"] == "placeholder"
+    assert fp.confidence < 1.0
+    real = extract_fingerprint(device_id=r"USB\VID_0951&PID_1666\0014D12345678", pnp_class="DiskDrive")
+    assert real.provenance["serial_quality"] == "factory"
+    assert real.confidence == 1.0

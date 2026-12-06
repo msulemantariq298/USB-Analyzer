@@ -421,9 +421,10 @@ class DeviceMonitor:
         self._sync_policy_mode_from_store()
         # Self-lockout guard: enroll the console keyboards/mice present at startup BEFORE
         # any spoofing / attack-hardware / whitelist / injection evaluation can block them.
-        self._enroll_console_baseline(initial)
 
         previous: dict[str, UsbDevice] = {}
+        self._baseline_trusted_list: list[Any] | None = None
+        self._enroll_console_baseline(initial)
         if populate_initial and initial:
             initial_events = diff_devices({}, initial)
             for event in initial_events:
@@ -509,6 +510,8 @@ class DeviceMonitor:
         except Exception as exc:  # noqa: BLE001 - enrollment must proceed even if whitelist read fails
             logger.warning("Whitelist unavailable during console enrollment: %s", exc)
             trusted_list = []
+        # Reused while the initial inventory is evaluated (same instant, avoids a re-read).
+        self._baseline_trusted_list = list(trusted_list)
         for device_id, device in initial.items():
             fp = self._fingerprint_for(device_id, device)
             dev_type = device.device_type or fp.device_type
@@ -629,12 +632,16 @@ class DeviceMonitor:
             )
             return
 
-        self._sync_policy_mode_from_store()
+        # Mode was synced at the top of this poll cycle (and by the engine, TTL-cached).
         audit_mode = self.policy_engine.mode == PolicyMode.AUDIT_ONLY
 
         # 1. Identity spoofing / 2. known attack hardware. Both route through block_threat,
         #    which never blocks an enrolled (protected) console device automatically.
-        trusted_list = self.policy_engine.store.list()
+        baseline_list = getattr(self, "_baseline_trusted_list", None)
+        if is_initial_inventory and baseline_list is not None:
+            trusted_list = baseline_list
+        else:
+            trusted_list = self.policy_engine.store.list()
         is_spoofed, spoof_reason, spoof_details = detect_spoofed_identity(fp, trusted_list)
         is_attacker, attacker_reason = (False, None) if is_spoofed else is_known_attacker_hardware(fp)
         if is_spoofed or is_attacker:

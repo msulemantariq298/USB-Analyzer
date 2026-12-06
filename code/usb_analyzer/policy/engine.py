@@ -172,12 +172,15 @@ class PolicyEngine:
         self._state_lock = threading.RLock()
         self._state_rev: int | None = None
         self._state_checked_at: float = float("-inf")
+        self._mode_checked_at: float = float("-inf")
         self._blocked: dict[str, dict[str, Any]] = {}
         self._console_devices: dict[str, str] = {}
         self._console_identities: dict[str, dict[str, Any]] = {}
         # Process-local fallback used only when the store cannot persist state.
-        self._local_only = not self._store_has("list_blocked_devices")
+        self._local_only = not self._store_has("load_shared_state")
         self.refresh_shared_state(force=True)
+        # The persisted mode is authoritative (shared by Monitor and API processes).
+        self.sync_mode_from_store(force=True)
 
     # ------------------------------------------------------------------
     # Shared state
@@ -196,12 +199,9 @@ class PolicyEngine:
                 return
             self._state_checked_at = now
             try:
-                rev = self.store.get_state_revision()
-                if not force and rev == self._state_rev:
+                if not force and self._state_rev is not None and self.store.get_state_revision() == self._state_rev:
                     return
-                blocked = self.store.list_blocked_devices()
-                identities = self.store.list_console_enrollments()
-                device_map = self.store.list_console_device_map()
+                rev, blocked, identities, device_map = self.store.load_shared_state()
             except Exception as exc:  # noqa: BLE001 - sqlite3/OS errors must not stop policy evaluation
                 logger.warning("Could not refresh shared policy state: %s", exc)
                 return
@@ -210,8 +210,15 @@ class PolicyEngine:
             self._console_identities = identities
             self._console_devices = device_map
 
-    def sync_mode_from_store(self) -> PolicyMode:
-        """Adopt the persisted policy mode (authoritative across Monitor/API processes)."""
+    def sync_mode_from_store(self, *, force: bool = False) -> PolicyMode:
+        """Adopt the persisted policy mode (authoritative across Monitor/API processes).
+
+        Cached for ``state_refresh_seconds`` so hot paths do not hit SQLite per call.
+        """
+        now = time.monotonic()
+        if not force and (now - self._mode_checked_at) < self.state_refresh_seconds:
+            return self.mode
+        self._mode_checked_at = now
         if self._store_has("get_policy_mode"):
             try:
                 persisted = self.store.get_policy_mode()
@@ -352,9 +359,8 @@ class PolicyEngine:
                 self._console_devices[dev.casefold()] = identity
         if not self._local_only:
             try:
-                self.store.upsert_console_enrollment(identity, record)
-                for dev in device_ids:
-                    self.store.map_console_device(dev, identity)
+                self.store.save_console_enrollment(identity, record, device_ids)
+                self._state_rev = None  # our own write bumped the revision; re-read lazily
             except Exception as exc:  # noqa: BLE001
                 logger.error("Failed to persist console HID enrollment %s: %s", identity, exc)
         logger.info(

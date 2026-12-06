@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import builtins
 import json
 import sqlite3
 from datetime import UTC, datetime, timedelta
@@ -399,7 +400,7 @@ class WhitelistStore:
             )
             self._bump_state_revision(connection)
 
-    def _delete_state(self, keys: list[str]) -> int:
+    def _delete_state(self, keys: builtins.list[str]) -> int:
         if not keys:
             return 0
         with sqlite_connection(self.database_path) as connection:
@@ -432,6 +433,56 @@ class WhitelistStore:
         """Persist a console HID enrollment keyed by its stable identity key."""
         payload = {**record, "identity_key": identity_key}
         self._put_state(CONSOLE_IDENTITY_PREFIX + identity_key, json.dumps(payload, sort_keys=True))
+
+    def save_console_enrollment(self, identity_key: str, record: dict[str, Any], device_ids: builtins.list[str]) -> None:
+        """Persist an enrollment and its device-id mappings in ONE transaction."""
+        payload = json.dumps({**record, "identity_key": identity_key}, sort_keys=True)
+        rows = [(CONSOLE_IDENTITY_PREFIX + identity_key, payload)]
+        rows.extend((CONSOLE_DEVICE_PREFIX + dev.strip().casefold(), identity_key) for dev in device_ids if dev)
+        with sqlite_connection(self.database_path) as connection:
+            connection.executemany(
+                """
+                INSERT INTO policy_settings (key, value) VALUES (?, ?)
+                ON CONFLICT(key) DO UPDATE SET value = excluded.value
+                """,
+                rows,
+            )
+            self._bump_state_revision(connection)
+
+    def load_shared_state(self) -> tuple[int, dict[str, dict[str, Any]], dict[str, dict[str, Any]], dict[str, str]]:
+        """Read revision, blocked devices, console identities and device map in one connection."""
+        with sqlite_connection(self.database_path) as connection:
+            rows = connection.execute(
+                """
+                SELECT key, value FROM policy_settings
+                WHERE key = ? OR substr(key, 1, ?) = ? OR substr(key, 1, ?) = ? OR substr(key, 1, ?) = ?
+                """,
+                (
+                    POLICY_STATE_REVISION_KEY,
+                    len(BLOCKED_DEVICE_PREFIX), BLOCKED_DEVICE_PREFIX,
+                    len(CONSOLE_IDENTITY_PREFIX), CONSOLE_IDENTITY_PREFIX,
+                    len(CONSOLE_DEVICE_PREFIX), CONSOLE_DEVICE_PREFIX,
+                ),
+            ).fetchall()
+        rev = 0
+        blocked: dict[str, dict[str, Any]] = {}
+        identities: dict[str, dict[str, Any]] = {}
+        device_map: dict[str, str] = {}
+        for row in rows:
+            key, value = str(row["key"]), str(row["value"])
+            if key == POLICY_STATE_REVISION_KEY:
+                try:
+                    rev = int(value)
+                except ValueError:
+                    rev = 0
+            elif key.startswith(BLOCKED_DEVICE_PREFIX):
+                suffix = key[len(BLOCKED_DEVICE_PREFIX):]
+                blocked[suffix] = _load_json_object(value, fallback_device_id=suffix)
+            elif key.startswith(CONSOLE_IDENTITY_PREFIX):
+                identities[key[len(CONSOLE_IDENTITY_PREFIX):]] = _load_json_object(value)
+            else:
+                device_map[key[len(CONSOLE_DEVICE_PREFIX):]] = value
+        return rev, blocked, identities, device_map
 
     def map_console_device(self, device_id: str, identity_key: str) -> None:
         """Associate a concrete device instance id with an enrolled console identity."""

@@ -289,7 +289,10 @@ def test_manual_block_and_allow_validation_and_audit() -> None:
     bdata = block_resp.json()
     assert bdata["status"] == "blocked"
     assert bdata["device_id"] == "USB\\VID_9999&PID_8888\\TEST_MANUAL"
-    assert "isolated" in bdata["summary"].lower()
+    # Tests run with enforcement_dry_run: the port is NOT disabled, so the API must not claim isolation.
+    assert bdata["enforcement_status"] == "unverified"
+    assert bdata["blocked"] is False
+    assert "isolated" not in bdata["summary"].lower()
 
     allow_id = "USB\\VID_9999&PID_8888\\TEST_ALLOW"
     allow_resp = client.post(

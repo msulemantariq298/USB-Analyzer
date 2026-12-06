@@ -11,7 +11,7 @@ import time
 from collections.abc import Callable, Iterable
 from concurrent.futures import ThreadPoolExecutor
 from ctypes import wintypes
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from enum import StrEnum
 from threading import Event, Lock, Thread
 from typing import Any, Protocol, TypeVar
@@ -524,6 +524,11 @@ class _NativeSetupApiBackend:
                 direct_parent, parent_inst = self._get_parent(devinst)
                 # USB device nodes only need their direct parent; children resolve their USB ancestor.
                 usb_ancestor = None if enumerator == "USB" else self._find_usb_ancestor(direct_parent, parent_inst)
+                # Drop non-USB SCSI/HID nodes before the (comparatively costly) registry property reads.
+                if not _filter_setupapi_entity(
+                    enumerator, _SetupApiEntity(DeviceID=inst_id, PNPDeviceID=inst_id, RootUsbAncestorID=usb_ancestor)
+                ):
+                    continue
 
                 friendly = _read_setupapi_reg_prop(setupapi, hdev, devinfo, _SPDRP_FRIENDLYNAME)
                 desc = None if friendly else _read_setupapi_reg_prop(setupapi, hdev, devinfo, _SPDRP_DEVICEDESC)
@@ -771,10 +776,9 @@ def collect_inventory_setupapi(backend: SetupApiBackend | None = None) -> Invent
             partial = True
 
     devices = _consolidate_usb_entities(entities, volume_paths, inventory_source="windows_setupapi")
+    status = InventoryStatus.COMPLETE if devices else InventoryStatus.NO_DEVICES
     if partial:
         status = InventoryStatus.PARTIAL
-    else:
-        status = InventoryStatus.COMPLETE if devices else InventoryStatus.NO_DEVICES
     return _done(devices, status, errors)
 
 

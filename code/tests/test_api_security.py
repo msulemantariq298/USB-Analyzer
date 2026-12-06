@@ -328,10 +328,20 @@ def test_tampered_and_legacy_cookies_rejected(client: TestClient) -> None:
     good = client.cookies[SESSION_COOKIE_NAME]
     parts = good.split(".")
     tampered = ".".join([parts[0], parts[1], parts[2], str(int(parts[3]) + 3600), parts[4]])
+    # cookies.set() would ADD a second same-name cookie (different jar domain) next to the
+    # valid server-set one, and the valid one would still be sent; replace the jar instead.
+    client.cookies.clear()
     client.cookies.set(SESSION_COOKIE_NAME, tampered)
+    assert [c.value for c in client.cookies.jar] == [tampered]
     assert client.get(f"{API}/audit", headers={CSRF_HEADER_NAME: csrf}).status_code == 401
-    client.cookies.set(SESSION_COOKIE_NAME, f"abc.{int(time.time()) + 999}.deadbeef")  # v1 format
+    legacy = f"abc.{int(time.time()) + 999}.deadbeef"  # v1 (pre-remediation) format
+    client.cookies.clear()
+    client.cookies.set(SESSION_COOKIE_NAME, legacy)
     assert client.get(f"{API}/audit", headers={CSRF_HEADER_NAME: csrf}).status_code == 401
+    # Sanity: the untampered cookie still works, so the 401s above are due to tampering
+    client.cookies.clear()
+    client.cookies.set(SESSION_COOKIE_NAME, good)
+    assert client.get(f"{API}/audit", headers={CSRF_HEADER_NAME: csrf}).status_code == 200
 
 
 # ---------------------------------------------------------------------------

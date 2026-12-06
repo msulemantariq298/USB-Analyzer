@@ -33,11 +33,11 @@ from usb_analyzer.api.schemas import (
     DeviceBlockRequest,
     EventsIntegrityResponse,
     HealthResponse,
+    LaunchTicketResponse,
     PolicyModeUpdateRequest,
     QuarantineCreateRequest,
     QuarantineRestoreRequest,
     RetentionPurgeRequest,
-    LaunchTicketResponse,
     RetentionPurgeResponse,
     SessionBootstrapResponse,
     SessionCreateRequest,
@@ -321,6 +321,8 @@ def _sync_policy_mode(runtime: ApiRuntime) -> PolicyMode:
         eng.mode = persisted
         if runtime.is_default_runtime:
             current_policy_mode = persisted
+    # Pick up blocked-device / console-enrollment changes written by the monitor process.
+    eng.refresh_shared_state()
     return runtime.current_policy_mode
 
 
@@ -1010,39 +1012,50 @@ def create_app(
 
         def _block_sync() -> tuple[PolicyMode, Any]:
             synced_mode = _sync_policy_mode(rt)
+            # Explicit operator action: may block a protected console HID device (with a
+            # warning in the event), but audit-only mode still records detection only.
             blk_decision, block_event = eng.block_threat(
                 device_id=req.device_id,
                 reason=req.reason,
                 threat_type="user_containment_action",
                 details={"action": "blocked_by_user"},
+                operator_action=True,
             )
-            if synced_mode == PolicyMode.AUDIT_ONLY or blk_decision.action == "audit_violation":
-                block_event.details["action_taken"] = "Logged (Audit Mode — Port Not Disabled)"
-            elif not blk_decision.blocked_successfully:
-                block_event.details["action_taken"] = "Block Failed (Administrator Privileges Required)"
-            else:
-                block_event.details["action_taken"] = "Isolated & Disabled"
-
+            # action_taken / blocked / enforcement_status come from the engine's
+            # EnforcementResult (contract C1): never claims isolation the OS did not confirm.
             store.add(block_event)
             store.log_audit_action(
                 actor=actor,
                 action="device.block",
                 target_type="device",
                 target_id=req.device_id,
-                status="ok" if blk_decision.blocked_successfully else ("audit_only" if synced_mode == PolicyMode.AUDIT_ONLY else "elevation_required"),
-                details={"reason": req.reason, "blocked": blk_decision.blocked_successfully, "mode": synced_mode.value},
+                status=str(blk_decision.enforcement_status or "detection_only"),
+                details={
+                    "reason": req.reason,
+                    "blocked": blk_decision.blocked_successfully,
+                    "enforcement_status": blk_decision.enforcement_status,
+                    "enforcement_message": blk_decision.enforcement_message,
+                    "mode": synced_mode.value,
+                },
             )
             return synced_mode, blk_decision
 
         mode, decision = await asyncio.to_thread(_block_sync)
+        enf_status = str(decision.enforcement_status or "detection_only")
         await rt.broadcast_telemetry(
             "device_blocked",
-            {"device_id": req.device_id, "reason": req.reason, "blocked": decision.blocked_successfully},
+            {
+                "device_id": req.device_id,
+                "reason": req.reason,
+                "blocked": decision.blocked_successfully,
+                "enforcement_status": enf_status,
+            },
         )
 
-        if mode == PolicyMode.AUDIT_ONLY:
+        console_warning = decision.details.get("warning") if decision.details.get("console_hid_protected") else None
+        if enf_status == "detection_only":
             summary = f"Audit-only mode active: recorded containment decision for {req.device_id} without disabling port."
-        elif decision.blocked_successfully:
+        elif enf_status == "blocked_active_port":
             send_desktop_notification(
                 "USB Analyzer — Device Blocked",
                 f"Action taken: Port disabled for {req.device_id}.",
@@ -1050,7 +1063,7 @@ def create_app(
                 device_id=req.device_id,
             )
             summary = f"Device {req.device_id} has been disabled and isolated at the hardware port."
-        else:
+        elif enf_status == "block_requires_elevation":
             send_desktop_notification(
                 "USB Analyzer — Block Failed (Admin Required)",
                 f"Could not disable {req.device_id}: Administrator privileges required.",
@@ -1058,11 +1071,33 @@ def create_app(
                 device_id=req.device_id,
             )
             summary = f"Device {req.device_id} could not be isolated at the port: Administrator privileges required."
+        elif enf_status == "block_requires_reboot":
+            summary = f"Block accepted for {req.device_id}; it takes effect after a restart (port not yet disabled)."
+        elif enf_status == "unverified":
+            summary = (
+                f"Block requested for {req.device_id}, but the port state could not be confirmed "
+                "(dry-run or unverifiable); the device may still be active."
+            )
+        elif enf_status == "unavailable":
+            summary = f"No enforcement backend can disable {req.device_id} on this system; the device remains active."
+        else:
+            send_desktop_notification(
+                "USB Analyzer — Block Failed",
+                f"Could not disable {req.device_id}: {decision.enforcement_message}",
+                severity="warning",
+                device_id=req.device_id,
+            )
+            summary = f"Device {req.device_id} could not be isolated at the port: {decision.enforcement_message}"
+        if console_warning:
+            summary += f" WARNING: this is a protected console input device. {console_warning}"
 
         return {
             "status": "audit_only" if mode == PolicyMode.AUDIT_ONLY else "blocked",
             "device_id": req.device_id,
             "blocked": decision.blocked_successfully,
+            "enforcement_status": enf_status,
+            "enforcement_message": decision.enforcement_message,
+            "console_hid_protected": bool(decision.details.get("console_hid_protected")),
             "summary": summary,
         }
 
@@ -1090,13 +1125,16 @@ def create_app(
                 detail=f"Refused: invalid or non-USB device_id '{req.device_id}'",
             )
 
-        def _allow_sync() -> bool:
+        def _allow_sync() -> Any:
             wl_store.allow_device_session(req.device_id)
-            enabled, enable_msg = eng.unblock_device(req.device_id, reason=req.reason)
+            # Recovery path: always attempt OS re-enable (works for previously blocked and
+            # protected console devices) and record the truthful EnforcementStatus.
+            result = eng.unblock_device_result(req.device_id, reason=req.reason)
+            enabled = result.status.value == "unblocked_active_port"
             allow_event = DeviceEvent(
                 device_id=req.device_id,
                 source="user-decision",
-                severity=EventSeverity.INFO,
+                severity=EventSeverity.INFO if enabled else EventSeverity.WARNING,
                 event_type="device.allowed",
                 details={
                     "action": "allowed_by_user",
@@ -1104,9 +1142,12 @@ def create_app(
                     "reason": req.reason,
                     "verdict": "SAFE",
                     "risk": "None (Authorized by User)",
-                    "action_taken": "Allowed & Active" if enabled else "Allowed in Policy (Admin Required to Re-enable Port)",
+                    "action_taken": "Allowed & Active" if enabled else "Allowed in Policy (Port Re-enable Not Confirmed)",
                     "port_enabled": enabled,
-                    "enforcement_message": enable_msg,
+                    "blocked": False if enabled else eng.is_device_blocked(req.device_id),
+                    "enforcement_status": result.status.value,
+                    "enforcement_message": result.message,
+                    "console_hid_protected": eng.is_protected_console_hid(req.device_id),
                     "summary": f"Device {req.device_id} was permitted to run by user.",
                 },
             )
@@ -1116,18 +1157,27 @@ def create_app(
                 action="device.allow",
                 target_type="device",
                 target_id=req.device_id,
-                status="ok",
-                details={"reason": req.reason, "port_enabled": enabled},
+                status=result.status.value,
+                details={"reason": req.reason, "port_enabled": enabled, "enforcement_message": result.message},
             )
-            return enabled
+            return result
 
-        port_enabled = await asyncio.to_thread(_allow_sync)
-        await rt.broadcast_telemetry("device_allowed", {"device_id": req.device_id, "reason": req.reason})
+        result = await asyncio.to_thread(_allow_sync)
+        port_enabled = result.status.value == "unblocked_active_port"
+        await rt.broadcast_telemetry(
+            "device_allowed",
+            {"device_id": req.device_id, "reason": req.reason, "enforcement_status": result.status.value},
+        )
+        summary = f"Device {req.device_id} was permitted to run by user."
+        if not port_enabled:
+            summary += f" Port re-enable not confirmed ({result.status.value}): {result.message}"
         return {
             "status": "allowed",
             "device_id": req.device_id,
             "port_enabled": port_enabled,
-            "summary": f"Device {req.device_id} was permitted to run by user.",
+            "enforcement_status": result.status.value,
+            "enforcement_message": result.message,
+            "summary": summary,
         }
 
     @fastapi_app.get(f"{prefix}/devices/connected")
@@ -1185,15 +1235,21 @@ def create_app(
 
     @fastapi_app.get(f"{prefix}/scanner/rules")
     def list_scanner_rules(_actor: AuthDep, rt: RuntimeDep) -> dict[str, Any]:
-        """Return active YARA-X rules and hash IOC database metadata."""
+        """Return active YARA-X rules (C4 metadata), hash IOC count and the effective scan limits."""
+        from usb_analyzer.storage_scanner.analyzer import ScanLimits
+
         engine = rt.signature_engine
+        rules = engine.get_rule_inventory()
         return {
             "engine_mode": "yara-x + heuristics" if engine.yara_x_active else "heuristics",
             "yara_x_active": engine.yara_x_active,
             "rule_set_version": engine.rule_set_version,
             "rules_dir": str(DEFAULT_RULES_DIR),
             "hash_ioc_count": len(engine.known_hashes),
-            "rules": engine.get_rule_inventory(),
+            "rule_count": len(rules),
+            "namespaces": sorted({str(r.get("namespace") or "builtin") for r in rules}),
+            "rules": rules,
+            "limits": ScanLimits.from_settings(rt.settings).to_public_dict(),
         }
 
     @fastapi_app.post(f"{prefix}/storage/scan", dependencies=[_RL_STORAGE_SCAN])
@@ -1245,6 +1301,17 @@ def create_app(
                         continue
                     targets.append((dev_id, str(vol_root)))
 
+            # One traversal per physical volume even if several device IDs map to the same root.
+            seen_roots: set[str] = set()
+            deduped: list[tuple[str, str]] = []
+            for dev_id, vol_path in targets:
+                key = os.path.normcase(vol_path)
+                if key in seen_roots:
+                    continue
+                seen_roots.add(key)
+                deduped.append((dev_id, vol_path))
+            targets = deduped
+
             scanned: list[dict[str, Any]] = []
             with rt.scan_mutex:
                 rt.scan_sink.clear_pending()
@@ -1271,9 +1338,22 @@ def create_app(
             await rt.broadcast_telemetry("event_added", ev.model_dump(mode="json"))
         _emit_post_scan_notifications(pending_events)
 
+        from usb_analyzer.core.contracts import worst_scan_classification
+
+        # Aggregate verdict: never "clean" when nothing was scanned or any volume was incomplete.
+        aggregate = (
+            worst_scan_classification([r.get("classification") or "error" for r in results]).value if results else None
+        )
         return {
             "status": "ok",
             "volumes_scanned": len(results),
+            "classification": aggregate,
+            "scan_complete": bool(results) and all(bool(r.get("scan_complete", False)) for r in results),
+            "cancelled": any(bool(r.get("cancelled")) for r in results),
+            "partially_scanned_count": sum(int(r.get("partially_scanned_count", 0)) for r in results),
+            "unable_to_scan_count": sum(int(r.get("unable_to_scan_count", 0)) for r in results),
+            "error_count": sum(int(r.get("error_count", 0)) for r in results),
+            "excluded_count": sum(int(r.get("excluded_count", 0)) for r in results),
             "files_scanned": sum(int(r.get("files_scanned", 0)) for r in results),
             "new_files_count": sum(int(r.get("new_files_count", 0)) + int(r.get("modified_files_count", 0)) for r in results),
             "flagged_count": sum(int(r.get("flagged_count", 0)) for r in results),
@@ -1292,17 +1372,33 @@ def create_app(
         files_limit: Annotated[int, Query(ge=1, le=2000)] = 200,
         offset: Annotated[int, Query(ge=0)] = 0,
     ) -> StorageResultsResponse:
+        from usb_analyzer.storage_scanner.scanner import normalize_file_classification
+
+        def _normalize(item: dict[str, Any]) -> dict[str, Any]:
+            # Legacy rows carry the old vocabulary (informational/high_suspicious/...); map them onto C1.
+            # coverage/scan_notes/absolute_path are persisted inside metadata_json; lift them (C4).
+            meta = item.get("metadata") if isinstance(item.get("metadata"), dict) else {}
+            out = dict(item)
+            out["classification"] = normalize_file_classification(item.get("classification"))
+            out.setdefault("coverage", meta.get("coverage"))
+            out.setdefault("scan_notes", list(meta.get("scan_notes") or []))
+            out.setdefault("absolute_path", meta.get("absolute_path"))
+            return out
+
         def _query() -> StorageResultsResponse:
             store = _active_event_store(rt)
             return StorageResultsResponse(
                 scans=store.list_file_scans(device_id=device_id, limit=scans_limit, offset=offset),
-                file_analyses=store.list_file_analyses(
-                    scan_id=scan_id,
-                    device_id=device_id,
-                    min_risk_score=min_risk_score,
-                    limit=files_limit,
-                    offset=offset,
-                ),
+                file_analyses=[
+                    _normalize(row)
+                    for row in store.list_file_analyses(
+                        scan_id=scan_id,
+                        device_id=device_id,
+                        min_risk_score=min_risk_score,
+                        limit=files_limit,
+                        offset=offset,
+                    )
+                ],
             )
 
         return await asyncio.to_thread(_query)
@@ -1330,10 +1426,12 @@ def create_app(
         if not is_enforceable_usb_device_id(req.device_id):
             raise HTTPException(status_code=400, detail=f"Invalid or non-USB device_id: '{req.device_id}'")
 
+        from usb_analyzer.storage_scanner.quarantine import QuarantineSourceChangedError, classify_quarantine_error
+
+        # Contract C5: a mounted, verified USB volume OR a recorded scan row (SHA-256 re-verified
+        # by the vault) authorizes the source, so quarantine still works after the port was blocked.
         mounted = await asyncio.to_thread(_resolve_mounted_volumes, rt)
         allowed_roots = [root for _, root in mounted]
-        if not allowed_roots:
-            raise HTTPException(status_code=403, detail="No mounted removable USB volumes detected to authorize quarantine")
 
         vault = _active_quarantine_vault(rt)
         store = _active_event_store(rt)
@@ -1349,18 +1447,17 @@ def create_app(
                 evidence=req.evidence,
                 policy_mode=mode,
                 actor=actor,
+                scan_id=req.scan_id,
+                file_analysis_id=req.file_analysis_id,
+                protected_dirs=[rt.settings.data_dir],
             )
-        except PermissionError as exc:
-            raise HTTPException(status_code=403, detail=str(exc)) from exc
-        except FileNotFoundError as exc:
-            raise HTTPException(status_code=404, detail=str(exc)) from exc
-        except QuarantineIntegrityError as exc:
-            raise HTTPException(status_code=500, detail=str(exc)) from exc
-        except ValueError as exc:
-            detail = str(exc)
-            low = detail.lower()
-            code = 403 if ("outside allowed" in low or "reparse" in low or "symlink" in low) else 400
-            raise HTTPException(status_code=code, detail=detail) from exc
+        except Exception as exc:
+            status_code, detail = classify_quarantine_error(exc)
+            if isinstance(exc, QuarantineIntegrityError) and not isinstance(exc, QuarantineSourceChangedError):
+                status_code = 500  # vault copy failed verification (pre-existing contract)
+            if status_code >= 500 and not isinstance(exc, QuarantineIntegrityError):
+                logger.exception("Quarantine of %s failed", req.source_path)
+            raise HTTPException(status_code=status_code, detail=detail) from exc
 
         ev = DeviceEvent(
             device_id=record.device_id,
@@ -1372,13 +1469,21 @@ def create_app(
                 "original_path": record.original_path,
                 "sha256": record.sha256,
                 "reason": record.reason,
+                "authorization": record.authorization,
+                "source_removed": record.source_removed,
                 "summary": f"Operator isolated '{record.original_filename}' to quarantine vault.",
                 "suppress_toast": True,
             },
         )
         await asyncio.to_thread(store.add, ev)
-        await rt.broadcast_telemetry("quarantine_updated", record.model_dump(mode="json"))
-        return record.model_dump(mode="json")
+        payload = record.model_dump(mode="json")
+        if record.source_removed is False:
+            payload["warning"] = (
+                "A verified copy is in the quarantine vault, but the original file was not removed: "
+                f"{record.last_error or 'unknown reason'}"
+            )
+        await rt.broadcast_telemetry("quarantine_updated", payload)
+        return payload
 
     @fastapi_app.post(f"{prefix}/quarantine/{{record_id}}/restore", dependencies=[_RL_QUARANTINE_RESTORE])
     async def restore_quarantined_file(
@@ -1387,10 +1492,13 @@ def create_app(
         rt: RuntimeDep,
         req: QuarantineRestoreRequest | None = None,
     ) -> dict[str, Any]:
+        from usb_analyzer.storage_scanner.quarantine import classify_quarantine_error
+
+        # Contract C5: the original path is used only when its volume is mounted and verified;
+        # otherwise an operator-selected target_dir (validated by the vault) is required. No
+        # mounted volume is not an error by itself when a valid target_dir is supplied.
         mounted = await asyncio.to_thread(_resolve_mounted_volumes, rt)
         allowed_roots = [root for _, root in mounted]
-        if not allowed_roots:
-            raise HTTPException(status_code=403, detail="No mounted removable USB volumes detected to authorize restore")
 
         vault = _active_quarantine_vault(rt)
         store = _active_event_store(rt)
@@ -1402,21 +1510,13 @@ def create_app(
                 allowed_roots=allowed_roots,
                 target_dir=target_dir,
                 actor=actor,
+                protected_dirs=[rt.settings.data_dir],
             )
-        except FileNotFoundError as exc:
-            raise HTTPException(status_code=404, detail=str(exc)) from exc
-        except FileExistsError as exc:
-            raise HTTPException(status_code=409, detail=str(exc)) from exc
-        except QuarantineIntegrityError as exc:
-            raise HTTPException(status_code=422, detail=str(exc)) from exc
-        except ValueError as exc:
-            detail = str(exc)
-            low = detail.lower()
-            if "not found" in low:
-                raise HTTPException(status_code=404, detail=detail) from exc
-            if "outside allowed" in low or "outside the configured" in low or "reparse" in low or "unsafe alternate" in low:
-                raise HTTPException(status_code=403, detail=detail) from exc
-            raise HTTPException(status_code=409 if "cannot be restored" in low else 400, detail=detail) from exc
+        except Exception as exc:
+            status_code, detail = classify_quarantine_error(exc)
+            if status_code >= 500:
+                logger.exception("Restore of quarantine record %s failed", record_id)
+            raise HTTPException(status_code=status_code, detail=detail) from exc
 
         ev = DeviceEvent(
             device_id=record.device_id,
@@ -1427,6 +1527,7 @@ def create_app(
                 "record_id": record.id,
                 "original_path": record.original_path,
                 "sha256": record.sha256,
+                "restore_target": record.restore_target,
                 "summary": f"Operator restored '{record.original_filename}' after SHA-256 verification.",
                 "suppress_toast": True,
             },
@@ -1445,14 +1546,13 @@ def create_app(
         store = _active_event_store(rt)
         try:
             record = await asyncio.to_thread(vault.delete_record, record_id, actor=actor)
-        except ValueError as exc:
-            detail = str(exc)
-            low = detail.lower()
-            if "not found" in low:
-                raise HTTPException(status_code=404, detail=detail) from exc
-            if "cannot delete restored" in low:
-                raise HTTPException(status_code=409, detail=detail) from exc
-            raise HTTPException(status_code=400, detail=detail) from exc
+        except Exception as exc:
+            from usb_analyzer.storage_scanner.quarantine import classify_quarantine_error
+
+            status_code, detail = classify_quarantine_error(exc)
+            if status_code >= 500:
+                logger.exception("Delete of quarantine record %s failed", record_id)
+            raise HTTPException(status_code=status_code, detail=detail) from exc
 
         ev = DeviceEvent(
             device_id=record.device_id,
@@ -1530,7 +1630,27 @@ def create_app(
             verify = mgr.verify_database(backup_path, read_only=True)
             return backup_path, verify
 
-        backup_path, verify = await asyncio.to_thread(_backup)
+        import sqlite3
+
+        try:
+            backup_path, verify = await asyncio.to_thread(_backup)
+        except (OSError, sqlite3.Error, ValueError) as exc:
+            from usb_analyzer.core.database import _is_disk_full
+
+            logger.exception("Database backup failed")
+            with suppress(OSError, sqlite3.Error):
+                await asyncio.to_thread(
+                    store.log_audit_action,
+                    actor=actor,
+                    action="database.backup",
+                    target_type="database",
+                    target_id=dest.name,
+                    status="failed",
+                    details={"error": type(exc).__name__},
+                )
+            if _is_disk_full(exc):
+                raise HTTPException(status_code=507, detail="Not enough disk space to create the backup") from exc
+            raise HTTPException(status_code=500, detail="Backup failed; no backup file was created") from exc
         await asyncio.to_thread(
             store.log_audit_action,
             actor=actor,
@@ -1565,33 +1685,68 @@ def create_app(
         if not source_path.is_file():
             raise HTTPException(status_code=404, detail=f"Backup file not found: {source_path.name}")
 
-        def _restore() -> tuple[dict[str, Any], int]:
+        import sqlite3
+
+        from usb_analyzer.core.database import DatabaseRestoreError, RestoreReport
+
+        def _restore() -> tuple[RestoreReport, dict[str, Any] | None]:
+            # Contract C6: validate read-only, stage + migrate a copy, safety backup, atomic replace.
             mgr = DatabaseBackupManager(store.database_path)
-            mgr.restore_backup(source_path)
-            verify_res = mgr.verify_database(store.database_path)
+            with store.write_lock():
+                report = mgr.restore_backup_detailed(source_path, safety_backup_dir=backups_dir)
             _sync_policy_mode(rt)
+            reconciliation: dict[str, Any] | None = None
+            try:
+                reconciliation = _active_quarantine_vault(rt).reconcile(actor=actor)
+            except (OSError, sqlite3.Error, ValueError) as rec_exc:
+                logger.error("Quarantine reconciliation after database restore failed: %s", rec_exc)
             store.log_audit_action(
                 actor=actor,
                 action="database.restore",
                 target_type="database",
                 target_id=source_path.name,
                 status="ok",
-                details=verify_res,
+                details={
+                    "schema_version": report.schema_version,
+                    "source_schema_version": report.source_schema_version,
+                    "migrated": report.migrated,
+                    "integrity": report.integrity,
+                    "safety_backup": report.safety_backup.name if report.safety_backup else None,
+                    "quarantine_reconciliation": reconciliation,
+                },
             )
-            return verify_res, store.count()
+            return report, reconciliation
 
         try:
-            verify, total_after_restore = await asyncio.to_thread(_restore)
-        except ValueError as exc:
-            raise HTTPException(status_code=422, detail=str(exc)) from exc
+            report, reconciliation = await asyncio.to_thread(_restore)
+        except DatabaseRestoreError as exc:
+            logger.warning("Database restore from %s refused/failed: %s", source_path.name, exc.code, exc_info=True)
+            with suppress(OSError, sqlite3.Error):
+                await asyncio.to_thread(
+                    store.log_audit_action,
+                    actor=actor,
+                    action="database.restore",
+                    target_type="database",
+                    target_id=source_path.name,
+                    status="failed",
+                    details={"code": exc.code},
+                )
+            raise HTTPException(status_code=exc.http_status, detail=exc.public_message) from exc
+        except (OSError, sqlite3.Error, RuntimeError, ValueError) as exc:
+            logger.exception("Unexpected database restore failure")
+            raise HTTPException(status_code=500, detail="Database restore failed") from exc
 
         await rt.broadcast_telemetry("telemetry_update", {"restored_from": source_path.name})
         return DatabaseRestoreResponse(
             status="ok",
             restored_from=source_path.name,
-            schema_version=int(verify["schema_version"]),
-            integrity=str(verify["integrity"]),
-            event_count=total_after_restore,
+            schema_version=report.schema_version,
+            integrity=report.integrity,
+            event_count=report.event_count,
+            source_schema_version=report.source_schema_version,
+            migrated=report.migrated,
+            safety_backup=report.safety_backup.name if report.safety_backup else None,
+            quarantine_reconciliation=reconciliation,
         )
 
     @fastapi_app.post(
@@ -1639,8 +1794,41 @@ def create_app(
         _actor: AuthDep,
         rt: RuntimeDep,
     ) -> WhitelistEntry:
-        added = await asyncio.to_thread(_active_whitelist_store(rt).add, entry)
-        await rt.broadcast_telemetry("whitelist_updated")
+        eng = _active_policy_engine(rt)
+        event_store = _active_event_store(rt)
+
+        def _add_and_reconcile() -> tuple[WhitelistEntry, list[dict[str, Any]]]:
+            stored = _active_whitelist_store(rt).add(entry)
+            # Whitelisting changes effective enforcement: re-enable devices this entry
+            # now authorizes that are still contained from an earlier block.
+            reenabled: list[dict[str, Any]] = []
+            for result in eng.reconcile_whitelist_entry(stored):
+                ok = result.status.value == "unblocked_active_port"
+                event_store.add(
+                    DeviceEvent(
+                        device_id=result.device_id,
+                        source="policy-engine",
+                        severity=EventSeverity.INFO if ok else EventSeverity.WARNING,
+                        event_type="device.allowed",
+                        details={
+                            "action": "whitelist_reenable",
+                            "whitelist_id": str(stored.id),
+                            "whitelist_name": stored.name,
+                            "port_enabled": ok,
+                            "blocked": not ok,
+                            "enforcement_status": result.status.value,
+                            "enforcement_message": result.message,
+                            "action_taken": "Re-enabled (Port Active)" if ok else "Re-enable Failed (Port May Still Be Disabled)",
+                            "verdict": "SAFE",
+                            "summary": f"Device {result.device_id} authorized by whitelist entry '{stored.name}'.",
+                        },
+                    )
+                )
+                reenabled.append({"device_id": result.device_id, "enforcement_status": result.status.value})
+            return stored, reenabled
+
+        added, reenabled = await asyncio.to_thread(_add_and_reconcile)
+        await rt.broadcast_telemetry("whitelist_updated", {"reenabled": reenabled} if reenabled else None)
         return added
 
     @fastapi_app.delete(
@@ -1663,9 +1851,14 @@ def create_app(
         def _status() -> dict[str, object]:
             mode = _sync_policy_mode(rt)
             entries = _active_whitelist_store(rt).list()
+            eng = _active_policy_engine(rt)
             return {
                 "mode": mode.value,
                 "whitelist_count": len(entries),
+                # Shared (SQLite-persisted) state, identical in Monitor and API processes.
+                "blocked_devices": sorted(eng.blocked_device_ids),
+                "protected_console_devices": len(eng.console_enrollments()),
+                "console_hid_self_protect": eng.protect_initial_console_hid,
             }
 
         return await asyncio.to_thread(_status)
@@ -1956,16 +2149,17 @@ _default_app_lock = threading.RLock()
 
 
 def _bind_default_runtime(runtime: ApiRuntime) -> None:
-    module_globals = globals()
-    module_globals["_default_runtime"] = runtime
-    module_globals["settings"] = runtime.settings
-    module_globals["event_store"] = runtime.event_store
-    module_globals["whitelist_store"] = runtime.whitelist_store
-    module_globals["current_policy_mode"] = runtime.current_policy_mode
-    module_globals["policy_engine"] = runtime.policy_engine
-    module_globals["quarantine_vault"] = runtime.quarantine_vault
-    module_globals["storage_scan_service"] = runtime.storage_scan_service
-    module_globals["ws_manager"] = runtime.ws_manager
+    global _default_runtime, settings, event_store, whitelist_store, current_policy_mode
+    global policy_engine, quarantine_vault, storage_scan_service, ws_manager
+    _default_runtime = runtime
+    settings = runtime.settings
+    event_store = runtime.event_store
+    whitelist_store = runtime.whitelist_store
+    current_policy_mode = runtime.current_policy_mode
+    policy_engine = runtime.policy_engine
+    quarantine_vault = runtime.quarantine_vault
+    storage_scan_service = runtime.storage_scan_service
+    ws_manager = runtime.ws_manager
 
 
 def _built_default_runtime() -> ApiRuntime | None:

@@ -76,6 +76,10 @@ class QuarantineCreateRequest(BaseModel):
     classification: str = "high_suspicious"
     confidence: str = "high"
     evidence: list[dict[str, Any]] = Field(default_factory=list)
+    # Contract C5: optional recorded-scan reference authorizing a source whose USB volume is
+    # no longer mounted (for example after the port was blocked). The SHA-256 is re-verified.
+    scan_id: str | None = None
+    file_analysis_id: str | None = None
 
 
 class SummaryDeviceItem(BaseModel):
@@ -128,6 +132,8 @@ class StorageResultsResponse(BaseModel):
 
 
 class QuarantineRestoreRequest(BaseModel):
+    # Required when the original location is not on a currently mounted, verified USB volume.
+    # Must be an existing absolute directory outside the vault, app data and system directories.
     target_dir: str | None = None
 
 
@@ -173,3 +179,7 @@ class DatabaseRestoreResponse(BaseModel):
     schema_version: int
     integrity: str
     event_count: int
+    source_schema_version: int | None = None
+    migrated: bool | None = None
+    safety_backup: str | None = None  # filename of the pre-restore safety backup in backups/
+    quarantine_reconciliation: dict[str, Any] | None = None

@@ -1,6 +1,8 @@
 from pathlib import Path
 from types import SimpleNamespace
 
+import pytest
+
 from usb_analyzer.core.events import DeviceEvent, EventSeverity
 from usb_analyzer.hid_detector.detector import (
     BadUsbDetector,
@@ -116,20 +118,51 @@ def test_badusb_detector_attributing_and_blocking(tmp_path: Path):
     badusb_id = "USB\\VID_16C0&PID_05DF\\DIGISPARK_ATTACKER_001"
     detector.register_hid_device(badusb_id, "Digispark BadUSB")
 
-    alert = _simulate_keystroke_burst(detector, payload="cmd /c powershell whoami", delay_per_char_seconds=0.004)
+    # Keystrokes carry the hardware attribution a real backend supplies (Raw Input hDevice /
+    # evdev phys). Unattributed input is covered separately below and must never block.
+    alert = _simulate_keystroke_burst(
+        detector,
+        payload="cmd /c powershell whoami",
+        delay_per_char_seconds=0.004,
+        device_id=badusb_id,
+    )
 
     assert alert is not None
-    assert len(sink.events) == 2
+    assert alert.confidence_level == "high"
     event_types = [e.event_type for e in sink.events]
     assert "hid.injection_detected" in event_types
     assert "device.blocked" in event_types
 
-    injection_event = next(e for e in sink.events if e.event_type == "hid.injection_detected")
-    assert injection_event.device_id == badusb_id
-    assert injection_event.severity == EventSeverity.CRITICAL
-    assert injection_event.details["evidence"]["distinct_key_transitions"] >= 6
-    assert "powershell" not in repr(injection_event.details)
+    high_event = next(
+        e for e in sink.events
+        if e.event_type == "hid.injection_detected" and e.details["confidence_level"] == "high"
+    )
+    assert high_event.device_id == badusb_id
+    assert high_event.severity == EventSeverity.CRITICAL
+    assert high_event.details["evidence"]["distinct_key_transitions"] >= 6
+    assert high_event.details["context"]["newly_attached"] is True
+    assert "powershell" not in repr([e.details for e in sink.events])
     assert badusb_id in blocker.blocked_devices
+    blocked_ev = next(e for e in sink.events if e.event_type == "device.blocked")
+    assert blocked_ev.details["enforcement_status"] == "blocked_active_port"
+    assert blocked_ev.details["blocked"] is True
+
+
+def test_unattributed_robotic_burst_never_blames_recent_device(tmp_path: Path):
+    """Input with no device attribution must not be pinned on the last registered keyboard."""
+    sink = FakeSink()
+    store = WhitelistStore(tmp_path / "unattr.db")
+    blocker = MockDeviceBlocker()
+    engine = PolicyEngine(store=store, blocker=blocker, mode=PolicyMode.ENFORCE)
+    detector = BadUsbDetector(event_sink=sink, policy_engine=engine, backend=NullHidBackend("test"))
+    detector.register_hid_device(r"USB\VID_046D&PID_C31C\REAL_KBD", "Real keyboard")
+
+    alert = _simulate_keystroke_burst(detector, payload="cmd /c powershell whoami", delay_per_char_seconds=0.004)
+    assert alert is not None and alert.confidence_level == "high"
+    assert blocker.blocked_devices == []
+    assert all(e.event_type == "hid.injection_detected" for e in sink.events)
+    assert all(e.device_id == r"USB\UNKNOWN_HID_DEVICE" for e in sink.events)
+    assert all(e.details["enforcement_status"] == "detection_only" for e in sink.events)
 
 
 def test_badusb_per_device_isolation_between_internal_and_usb_keyboard(tmp_path: Path):
@@ -348,10 +381,16 @@ def test_linux_evdev_backend_hotplug_discovery(tmp_path: Path):
 
 
 def test_windows_raw_input_backend_live_start_stop():
+    import os
     import sys
 
     if sys.platform != "win32":
-        return
+        pytest.skip("Windows Raw Input backend only exists on Windows")
+    if os.environ.get("USB_ANALYZER_LIVE_HID_TESTS") != "1":
+        pytest.skip(
+            "Live Raw Input test is opt-in (USB_ANALYZER_LIVE_HID_TESTS=1): it registers a sink on the "
+            "operator's real desktop keyboard (observe-only, RIDEV_INPUTSINK, never blocks input)"
+        )
     from usb_analyzer.hid_detector.detector import WindowsRawInputBackend
 
     backend = WindowsRawInputBackend()
@@ -362,3 +401,30 @@ def test_windows_raw_input_backend_live_start_stop():
     assert status["backend"] == "windows_raw_input"
     backend.stop()
     assert backend.get_status()["status"] == "INACTIVE"
+
+
+def test_linux_evdev_attribution_uses_inventory_device_id_resolver():
+    """evdev keystrokes must carry the inventory-form id (USB/1-1.2/VID&PID/serial), not a phys-derived one."""
+    inventory_id = "USB/1-1.2/VID_03EB&PID_2042/SERIAL01"
+    resolved_paths: list[str] = []
+
+    def resolver(path: str) -> str | None:
+        resolved_paths.append(path)
+        return inventory_id
+
+    sent: list[HidKeystrokeEvent] = []
+    backend = LinuxEvdevBackend(evdev_module=object(), device_id_resolver=resolver)
+    backend._on_event = sent.append
+    dev = SimpleNamespace(
+        path="/dev/input/event7",
+        phys="usb-xhci-hcd.0.auto-1.2/input0",  # hyphenated controller: phys parsing would break
+        uniq="HID_UNIQ_DIFFERS",
+        info=SimpleNamespace(vendor=0x03EB, product=0x2042),
+        name="kbd",
+    )
+    ecodes = SimpleNamespace(EV_KEY=1)
+    for code in (30, 31, 32):
+        backend._emit_evdev_event(SimpleNamespace(type=1, code=code, value=1), dev, ecodes)
+    assert [e.device_id for e in sent] == [inventory_id] * 3
+    assert resolved_paths == ["/dev/input/event7"]  # resolved once per node, cached
+    assert all("HID_UNIQ" not in (e.device_id or "") for e in sent)

@@ -184,10 +184,8 @@ def is_allowed_host(host_header: str | None, settings: Settings, *, scheme: str 
     if name not in LOOPBACK_HOST_NAMES:
         return False
 
-    if port_text is not None:
-        port = int(port_text)
-    else:
-        port = 443 if scheme.lower() in ("https", "wss") else 80
+    default_port = 443 if scheme.lower() in ("https", "wss") else 80
+    port = int(port_text) if port_text is not None else default_port
     return port in allowed_service_ports(settings)
 
 
