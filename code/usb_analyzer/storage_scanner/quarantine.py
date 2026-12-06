@@ -128,8 +128,32 @@ def _os_error_to_operation_error(exc: OSError, what: str) -> QuarantineOperation
     return QuarantineOperationError(f"{what}: I/O error ({type(exc).__name__})", code="io_error", http_status=500)
 
 
+_WIN_EXTENDED_PREFIX = "\\\\?\\"
+_WIN_DEVICE_PREFIX = "\\\\.\\"
+_WIN_EXTENDED_UNC_PREFIX = "\\\\?\\UNC\\"
+
+
+def _strip_win_namespace_prefix(text: str) -> str:
+    """Drop the ``\\\\?\\`` / ``\\\\.\\`` namespace prefix so one directory has one spelling.
+
+    ``\\\\?\\C:\\Windows`` and ``C:\\Windows`` name the same directory, but a plain prefix
+    comparison treats them as different, which let a restore target slip past the
+    protected-directory check.
+    """
+    if text[:8].upper() == _WIN_EXTENDED_UNC_PREFIX:
+        return "\\\\" + text[8:]
+    if text.startswith((_WIN_EXTENDED_PREFIX, _WIN_DEVICE_PREFIX)):
+        return text[4:]
+    return text
+
+
+def _is_non_local_windows_path(text: str) -> bool:
+    """True for UNC (network/admin-share), extended-length and device paths on Windows."""
+    return os.name == "nt" and text.startswith("\\\\")
+
+
 def _normcase(path: Path | str) -> str:
-    return os.path.normcase(os.path.normpath(str(path)))
+    return os.path.normcase(os.path.normpath(_strip_win_namespace_prefix(str(path))))
 
 
 def _is_within(path: Path, parent: Path) -> bool:
@@ -149,6 +173,13 @@ def _system_protected_dirs() -> list[Path]:
         dirs.append(Path(r"C:\Windows"))
         dirs.append(Path(r"C:\Program Files"))
         dirs.append(Path(r"C:\Program Files (x86)"))
+        # Startup folders run whatever is placed in them at logon: restoring a quarantined file
+        # there would turn "restore" into a persistence mechanism.
+        startup = Path("Microsoft") / "Windows" / "Start Menu" / "Programs" / "Startup"
+        for var in ("APPDATA", "ProgramData"):
+            value = os.environ.get(var)
+            if value:
+                dirs.append(Path(value) / startup)
     else:
         dirs.extend(
             Path(p)
@@ -491,7 +522,9 @@ class QuarantineVault:
             with self._connect() as conn:
                 conn.execute("BEGIN IMMEDIATE")
                 cursor = conn.execute(
-                    f"UPDATE quarantine_records SET {assignments} WHERE id = ? AND status IN ({placeholders})",  # noqa: S608
+                    # Column names were validated against _UPDATABLE_FIELDS above (unknown names raise);
+                    # the status list is a run of "?" placeholders; every value is bound, never interpolated.
+                    f"UPDATE quarantine_records SET {assignments} WHERE id = ? AND status IN ({placeholders})",  # noqa: S608  # nosec B608
                     (*updates.values(), record_id, *allowed),
                 )
                 if cursor.rowcount != 1:
@@ -583,6 +616,7 @@ class QuarantineVault:
             return None
         suffix_params = sorted(suffixes)
         in_clause = ", ".join("?" for _ in suffix_params)
+        # Only a run of "?" placeholders is interpolated into this statement; every value is bound.
         query = f"""
             SELECT fa.id AS analysis_id, fa.scan_id AS scan_id, fa.path AS path, fa.sha256 AS sha256,
                    fs.volume_path AS volume_path
@@ -594,7 +628,7 @@ class QuarantineVault:
               AND (? IS NULL OR fa.id = ?)
               AND LOWER(REPLACE(fa.path, '\\', '/')) IN ({in_clause})
             ORDER BY fa.scanned_at DESC, fa.rowid DESC
-        """  # noqa: S608 - placeholders only
+        """  # noqa: S608  # nosec B608
         with self._connect() as conn:
             rows = conn.execute(
                 query,
@@ -839,6 +873,15 @@ class QuarantineVault:
 
     # ------------------------------------------------------------------ restore
     def _validate_restore_dir(self, target_dir: Path | str, protected_dirs: Iterable[Path | str]) -> Path:
+        if _is_non_local_windows_path(str(target_dir)):
+            # UNC, admin-share (\\localhost\C$), extended-length (\\?\) and device (\\.\) spellings can
+            # name a protected local directory in a form the prefix comparison does not recognise, and a
+            # network share is not a place a restored threat should be written. Require a local drive path.
+            raise RestoreTargetError(
+                "Restore directory must be a local drive path; UNC, network, extended-length and device "
+                "paths are not allowed",
+                code="target_dir_not_local",
+            )
         raw = Path(target_dir)
         if ".." in raw.parts:
             raise ValueError(f"Unsafe alternate restore directory: {target_dir}")

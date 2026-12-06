@@ -361,7 +361,7 @@ def flag_file(name: str, risky_extensions: frozenset[str] = RISKY_EXTENSIONS) ->
         flags.append(FLAG_AUTORUN)
     if Path(lowered).suffix in normalized:
         flags.append(FLAG_RISKY_EXTENSION)
-    if "‮" in name:
+    if "\N{RIGHT-TO-LEFT OVERRIDE}" in name:  # RLO spoof check; a named escape keeps bidi controls out of the source
         flags.append(FLAG_RTLO_SPOOF)
     parts = lowered.split(".")
     if len(parts) >= 3 and f".{parts[-1]}" in normalized:
