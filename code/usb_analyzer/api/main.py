@@ -220,6 +220,9 @@ class ApiRuntime:
         self.auth_rate_limiter = SlidingWindowRateLimiter(max_requests=30, window_seconds=60.0)
         self.launch_tickets = LaunchTicketStore()
         self.inventory_service: Any = None
+        # Last failed Windows inventory enumeration (InventoryResult.to_dict()), kept so
+        # /capabilities can report it instead of the failure reading as "no devices".
+        self.last_inventory_error: dict[str, Any] | None = None
         self.main_event_loop: asyncio.AbstractEventLoop | None = None
         self._cached_av_probe: tuple[float, dict[str, Any]] | None = None
         if os.name == "nt" and importlib.util.find_spec("wmi") is not None:
@@ -331,12 +334,27 @@ def get_connected_usb_devices(runtime: ApiRuntime | None = None) -> dict[str, Us
     """Return live physically connected USB devices via COM-safe STA (Windows) or udev/sysfs (Linux)."""
     if os.name == "nt":
         try:
-            from usb_analyzer.device_monitor.windows import WindowsDeviceInventoryService
+            from usb_analyzer.device_monitor.windows import (
+                InventoryEnumerationError,
+                WindowsDeviceInventoryService,
+            )
 
-            if runtime is not None and runtime.inventory_service is not None:
-                return runtime.inventory_service.list_devices()
-            with WindowsDeviceInventoryService(persistent=False) as svc:
-                return svc.list_devices()
+            try:
+                if runtime is not None and runtime.inventory_service is not None:
+                    devices = runtime.inventory_service.list_devices()
+                else:
+                    with WindowsDeviceInventoryService(persistent=False) as svc:
+                        devices = svc.list_devices()
+            except InventoryEnumerationError as exc:
+                # A failed enumeration is not "no devices": keep the status so /capabilities
+                # reports it, and return an empty mapping only for this best-effort caller.
+                logger.warning("Windows USB inventory enumeration failed: %s", exc)
+                if runtime is not None:
+                    runtime.last_inventory_error = exc.result.to_dict()
+                return {}
+            if runtime is not None:
+                runtime.last_inventory_error = None
+            return devices
         except (OSError, RuntimeError, ValueError, ImportError) as exc:
             logger.warning("Could not list connected Windows USB devices: %s", exc)
             return {}
@@ -765,6 +783,8 @@ def create_app(
             last_result = getattr(inventory_service, "last_enumeration_result", None)
             if last_result is not None and hasattr(last_result, "to_dict"):
                 inventory_status = last_result.to_dict()
+            if rt.last_inventory_error is not None:
+                inventory_status = rt.last_inventory_error
             return collect_system_capabilities(
                 settings=rt.settings,
                 event_store=store,

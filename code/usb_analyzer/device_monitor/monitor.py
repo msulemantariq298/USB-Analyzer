@@ -28,6 +28,16 @@ from usb_analyzer.policy.models import PolicyDecision, PolicyMode, is_console_hi
 
 logger = logging.getLogger(__name__)
 
+
+def _monitor_is_admin() -> bool:
+    """Whether this process can change device state; False if it cannot be determined."""
+    try:
+        from usb_analyzer.core.capabilities import is_process_admin
+
+        return bool(is_process_admin())
+    except (ImportError, OSError, RuntimeError):
+        return False
+
 _USB_DEVICE_ID_PREFIXES = ("USB\\", "USBSTOR\\", "USB/", "SCSI\\DISK")
 
 
@@ -257,6 +267,10 @@ class DeviceMonitor:
             "updated_at": datetime.now(UTC).isoformat(),
             "policy_mode": self.policy_engine.mode.value,
             "hid": hid_status,
+            # Lets /capabilities report whether this monitor can really block ports, instead of
+            # inferring it from the API process (which may have different privileges).
+            "is_admin": _monitor_is_admin(),
+            "enforcement_dry_run": bool(getattr(getattr(self.policy_engine, "blocker", None), "dry_run", False)),
         }
         with suppress(sqlite3.Error, OSError, ValueError, RuntimeError):
             store.set_setting("monitor_heartbeat", json.dumps(payload, sort_keys=True))
