@@ -52,7 +52,7 @@ This document describes the implemented software architecture of **USB Analyzer*
 |                   FastAPI Server (usb_analyzer.api.main)                    |
 |  Uvicorn ASGI (127.0.0.1:8000, asyncio.to_thread offload for blocking I/O)  |
 |  - Strict Loopback Origin / Port / Fetch-Metadata Guard (api/security.py)   |
-|  - HMAC TTL Session Cookie (HttpOnly; SameSite=Lax) + X-CSRF-Token / API    |
+|  - HMAC TTL Session Cookie (HttpOnly; SameSite=Strict) + X-CSRF-Token / API |
 |  - All 16 sensitive GET + 12 POST + 3 DELETE + WS routes authenticated      |
 |  - QuarantineVault (O_EXCL + fsync + SHA-256 + cross-drive target_dir)      |
 |  - Report Builders (CSV formula-safe export, JSON, Vector PDF-1.4)          |
@@ -124,7 +124,9 @@ All connections open with `PRAGMA foreign_keys = ON`, `PRAGMA journal_mode = WAL
 | :--- | :--- | :--- |
 | `GET /`, `/favicon.ico`, `/assets/*` | Origin/Fetch guard | Serves offline Vite bundle + local WOFF2 fonts |
 | `GET /api/v1/health` | Unauthenticated liveness | Returns `status`, `app_version`, `schema_version`, `database_ok`, `integrity` |
-| `GET /api/v1/auth/session` | Same-origin / non-cross-site | Mints HMAC TTL-bound `HttpOnly; SameSite=Lax` cookie + `csrf_token` |
+| `GET /api/v1/auth/session` | Same-origin / non-cross-site | Read-only probe of the current session; never sets a cookie |
+| `POST /api/v1/auth/launch-ticket` | API token | Mints a one-time launch ticket (default TTL 120 s) used to open the dashboard |
+| `POST /api/v1/auth/session` | Launch ticket or valid session | Redeems the ticket (single use) or renews the session; sets the HMAC TTL-bound `HttpOnly; SameSite=Strict` cookie + `csrf_token` |
 | `GET /api/v1/capabilities` | Required (`AuthDep`) | Live `SystemCapabilities` (uses cached `SignatureEngine` & 15s AV probe + `monitor_heartbeat`) |
 | `GET /api/v1/summary`, `/analytics/activity` | Required (`AuthDep`) | Full-DB telemetry summary (`store.get_summary_counts()`) + chart buckets |
 | `GET /api/v1/events`, `/events/integrity` | Required (`AuthDep`) | Paginated filtered events (`limit <= 2000`, case-insensitive `LIKE %search%` matching across device ID/type/details) + hash chain check |
