@@ -6,6 +6,7 @@ hardware by these tests.
 
 from __future__ import annotations
 
+import contextlib
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -491,10 +492,8 @@ def test_wait_for_change_debounces_event_burst(tmp_path: Path) -> None:
                 if queue:
                     return queue.pop(0)
                 left.setblocking(False)
-                try:
+                with contextlib.suppress(BlockingIOError):
                     left.recv(64)  # consume the readiness byte like libudev consumes the datagram
-                except BlockingIOError:
-                    pass
                 return None
 
         provider = LinuxUdevProvider(sysfs_root=tmp_path)

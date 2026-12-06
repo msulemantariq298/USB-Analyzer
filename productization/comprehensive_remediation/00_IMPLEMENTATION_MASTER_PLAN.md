@@ -157,3 +157,29 @@ Orchestrator actions during recovery:
 Standing rule reaffirmed for the failing pre-existing tests: where a test encodes superseded
 vocabulary or the old unsafe behaviour it is rewritten to the agreed contract and listed in the
 owner's report; assertions are never loosened merely to go green.
+
+### Carried into wave 2 — A12 (capabilities truth), raised by A4
+
+* Report Linux discovery truthfully via `linux.probe_linux_discovery_capability()` and
+  `LinuxUdevProvider.get_discovery_status()` (both return `ACTIVE` / `DEGRADED` /
+  `UNAVAILABLE` matching `CapabilityState`): the capability must read DEGRADED when the mount
+  table or `/dev/input/event*` nodes are unreadable, or when pyudev is absent.
+* Linux evdev capability status must use the probe's readable-node counts, not the mere
+  presence of code.
+* The enforcement mechanism text describes Linux blocking as "pre-driver". That is inaccurate
+  unless `authorized_default=0` is set on the root hub (writing `authorized` only de-authorizes
+  a device after enumeration and driver bind). A8 owns the rules/docs wording; A12 owns the
+  capability string. Both must agree and must not overclaim.
+* When sysfs `authorized` cannot be read, device status is now reported as `"Unknown"` rather
+  than `"Authorized"` — keep that honesty when surfacing it.
+
+### Accepted design notes (orchestrator review)
+
+* `device_monitor/linux.py` carries an explicit module-level test seam, `_COLON_ESCAPE`
+  (default `None`), because Windows test runners cannot store `:` in fixture filenames. Reviewed
+  and accepted: it only decodes fixture *filenames*, defaults to off, and alters no security or
+  enforcement decision — unlike the implicit `PYTEST_CURRENT_TEST` bypasses that were removed.
+  It must never gain production behaviour.
+* Blocker dry-run deliberately keeps the legacy `(bool, str)` return as `True` for backward
+  compatibility while the contract result reports `unverified`, so no caller can read a dry run
+  as a confirmed block.

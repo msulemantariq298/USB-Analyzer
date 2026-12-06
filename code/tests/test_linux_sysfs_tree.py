@@ -140,10 +140,7 @@ class SysfsTree:
     ) -> str:
         bus = int(port.split("-", 1)[0])
         root_vpath = self.usb_paths.get(f"usb{bus}") or self.root_hub(bus, controller)
-        if "." in port:
-            parent = self.usb_paths[port.rsplit(".", 1)[0]]
-        else:
-            parent = root_vpath
+        parent = self.usb_paths[port.rsplit(".", 1)[0]] if "." in port else root_vpath
         vpath = f"{parent}/{port}"
         self.write(
             vpath,
