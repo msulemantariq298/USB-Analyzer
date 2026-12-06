@@ -123,3 +123,37 @@ Per scan: `files_total_seen`, `files_scanned`, `files_analysis_truncated` (bool)
 ### C7. Blocker result type
 
 `core.contracts.EnforcementResult(status, message, device_id)` with `.succeeded` and `.as_legacy_tuple()`. Blockers (A3 Windows, A4/A3 Linux in `policy/enforcement.py`) add `disable_device_result()` / `enable_device_result()`; legacy `(bool, str)` methods stay as wrappers. The policy engine (A5) prefers the `*_result` methods and falls back to `enforcement_result_from_legacy()`.
+
+## Wave 1 interruption and recovery (2026-12-06)
+
+All eight wave-1 agents were terminated mid-edit by an API usage limit. No work was lost:
+their partial edits were committed as WIP checkpoint `8321f48`.
+
+Orchestrator actions during recovery:
+
+1. **Unblocked the build.** A6's in-progress rule edits referenced two YARA globals it had
+   documented at the top of `rules/usb_malware.yar` but not yet declared, so rule compilation
+   failed and *every* consumer of `SignatureEngine` (including API startup and test collection)
+   raised `CompileError`. Completed that contract in `signatures.py`: declared
+   `scan_window_offset` (int) and `file_is_pe` (bool) on the compiler, threaded
+   `window_offset` / `file_is_pe` through `scan_content_detailed` and `scan_content`, and
+   derived `file_is_pe` via the existing `analyzer.header_is_pe` when the caller passes a whole
+   buffer at offset 0. Sliding-window callers must pass the file-level `file_is_pe` explicitly,
+   because a mid-file window does not contain the header. Verified: 23 rules compile, EICAR
+   matches, a benign mid-file window matches nothing.
+2. **Measured the real state:** backend suite 237 passed / 12 failed / 6 skipped. All 12
+   failures were unfinished-rewrite boundaries inside a single owner's area (A1 1, A2 1, A4 2,
+   A5 1, A6 7); none were cross-workstream integration breaks.
+3. **Reviewed the unreviewed work** for injected instructions and destructive behaviour. New
+   outbound URLs were npm-registry entries from the Vitest/testing-library install only.
+   `DatabaseBackupManager._rollback(None)` deleting the live database was examined closely and
+   is correct: the safety backup is only skipped when no live database existed, so that branch
+   restores the prior state (no database) rather than destroying user data.
+4. **Confirmed feature preservation** against the `b86a4d9` baseline: all 36 routes present
+   (plus `POST /auth/launch-ticket` and `POST /auth/session` per contract C2), all 8 tables
+   present (plus `event_chain_anchors` for retention/hash-chain anchoring).
+5. **Resumed all eight agents** with their transcripts intact and the specific remaining work.
+
+Standing rule reaffirmed for the failing pre-existing tests: where a test encodes superseded
+vocabulary or the old unsafe behaviour it is rewritten to the agreed contract and listed in the
+owner's report; assertions are never loosened merely to go green.
