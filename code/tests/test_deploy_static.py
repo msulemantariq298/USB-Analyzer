@@ -26,8 +26,9 @@ LINUX = DEPLOY / "linux"
 WINDOWS = DEPLOY / "windows"
 ENV_EXAMPLE = REPO_ROOT / "code" / ".env.example"
 SETTINGS_ENV_KEYS = {f"USB_ANALYZER_{name.upper()}" for name in Settings.model_fields}
-# Read via os.environ by product code, not (yet) Settings fields; documented as process-env only.
-PROCESS_ENV_ONLY = {"USB_ANALYZER_DISABLE_NOTIFICATIONS"}
+# Variables read via os.environ by product code rather than Settings fields (none remain:
+# USB_ANALYZER_DISABLE_NOTIFICATIONS became Settings.disable_notifications).
+PROCESS_ENV_ONLY: set[str] = set()
 TEMPLATE_PLACEHOLDERS = {
     "@INSTALL_DIR@", "@DATA_DIR@", "@LOG_DIR@", "@CONFIG_DIR@",
     "@SERVICE_USER@", "@SERVICE_GROUP@", "@API_PORT@", "@POLICY_MODE@",

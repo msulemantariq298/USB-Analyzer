@@ -25,8 +25,15 @@ from urllib.parse import urlparse
 import httpx
 import psutil
 
-from usb_analyzer.core.config import Settings, get_repo_root, get_settings, restrict_path_permissions
+from usb_analyzer.core.config import Settings, get_app_root, get_settings, restrict_path_permissions
 from usb_analyzer.core.logging_config import rotate_log_if_needed
+from usb_analyzer.core.process_lifecycle import (
+    MonitorLiveness,
+    assess_monitor,
+    create_time_matches,
+    process_create_time,
+    service_lock,
+)
 
 PYTHON_EXE = sys.executable
 
@@ -260,6 +267,37 @@ def get_stored_pids(pid_file: Path | None = None) -> dict[str, int]:
     return {}
 
 
+def get_stored_create_times(pid_file: Path | None = None) -> dict[str, float]:
+    """Load the process create-times recorded next to the PIDs (identity guard against PID reuse)."""
+    target = pid_file or get_pid_file()
+    try:
+        data = json.loads(target.read_text(encoding="utf-8"))
+    except (OSError, ValueError, TypeError):
+        return {}
+    raw = data.get("create_times") if isinstance(data, dict) else None
+    if not isinstance(raw, dict):
+        return {}
+    parsed: dict[str, float] = {}
+    for key, val in raw.items():
+        if isinstance(val, (int, float)) and not isinstance(val, bool) and val > 0:
+            parsed[str(key)] = float(val)
+    return parsed
+
+
+def _write_pid_file(pid_file: Path, pids: dict[str, int]) -> None:
+    """Atomically persist PIDs plus their create-times (PID-reuse identity)."""
+    payload: dict[str, Any] = dict(pids)
+    create_times = {
+        name: ct for name, pid in pids.items() if (ct := process_create_time(pid)) is not None
+    }
+    if create_times:
+        payload["create_times"] = create_times
+    pid_file.parent.mkdir(parents=True, exist_ok=True)
+    tmp = pid_file.with_name(f".{pid_file.name}.{os.getpid()}.tmp")
+    tmp.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    os.replace(tmp, pid_file)
+
+
 def _parse_tasklist_csv_has_pid(stdout: str, pid: int) -> bool:
     """Parse ``tasklist /FO CSV /NH`` output for an exact PID column match."""
     target = str(pid)
@@ -300,7 +338,7 @@ def is_pid_running(pid: int) -> bool:
 
 def _build_child_env(settings: Settings) -> dict[str, str]:
     env = os.environ.copy()
-    repo_root = get_repo_root()
+    repo_root = get_app_root()
     if repo_root is not None:
         code_dir = str((repo_root / "code").resolve())
         existing_pp = env.get("PYTHONPATH", "").strip()
@@ -364,8 +402,12 @@ def _spawn_detached(cmd: list[str], log_path: Path, cwd: Path, env: dict[str, st
         )
 
 
-def _is_verified_usb_analyzer_pid(pid: int) -> bool:
-    """Confirm PID belongs to USB Analyzer (fail closed on AccessDenied to prevent PID-reuse kills)."""
+def _is_verified_usb_analyzer_pid(pid: int, expected_create_time: float | None = None) -> bool:
+    """Confirm PID is the USB Analyzer process we started (never a recycled, unrelated PID).
+
+    Fails closed on AccessDenied. When ``expected_create_time`` (recorded at spawn) is known it
+    must also match, so a PID reused by an unrelated python/uvicorn process is rejected.
+    """
     try:
         proc = psutil.Process(pid)
         cmdline = proc.cmdline()
@@ -376,7 +418,24 @@ def _is_verified_usb_analyzer_pid(pid: int) -> bool:
         return False
     if not cmdline:
         return False
-    return _is_usb_analyzer_service_process(cmdline)
+    if not _is_usb_analyzer_service_process(cmdline):
+        return False
+    return create_time_matches(pid, expected_create_time)
+
+
+def _tracked_pid_alive(pid: int | None, create_time: float | None) -> bool:
+    """True when ``pid`` is alive AND is verifiably the tracked USB Analyzer process."""
+    return bool(pid and is_pid_running(pid) and _is_verified_usb_analyzer_pid(pid, create_time))
+
+
+def _assess_monitor(cfg: Settings, stored: dict[str, int], times: dict[str, float]) -> MonitorLiveness:
+    mon_pid = stored.get("monitor_pid")
+    return assess_monitor(
+        cfg,
+        tracked_pid=mon_pid,
+        tracked_pid_alive=_tracked_pid_alive(mon_pid, times.get("monitor_pid")),
+        pid_alive=is_pid_running,
+    )
 
 
 def start_service(
@@ -385,8 +444,25 @@ def start_service(
     monitor_platform: str | None = None,
     settings: Settings | None = None,
 ) -> dict[str, int]:
-    """Start detached API and hardware monitor processes with bootstrapped auth token."""
+    """Start detached API and hardware monitor processes with bootstrapped auth token.
+
+    Serialised by a cross-process lock so two launchers cannot both decide nothing is running.
+    The monitor counts as running when a verified tracked PID is alive OR a fresh
+    ``monitor_heartbeat`` exists - the latter is the only signal when Scheduled Tasks/systemd own
+    the process (no PID file), and prevents spawning a second, unelevated monitor.
+    """
     cfg = settings or get_settings()
+    with service_lock(
+        cfg.data_dir / "service.lock", timeout_seconds=float(cfg.service_lock_timeout_seconds)
+    ):
+        return _start_service_locked(
+            cfg, open_browser=open_browser, monitor_platform=monitor_platform
+        )
+
+
+def _start_service_locked(
+    cfg: Settings, *, open_browser: bool, monitor_platform: str | None
+) -> dict[str, int]:
     pid_file = get_pid_file(cfg)
     dashboard_url = get_dashboard_url(cfg)
 
@@ -396,31 +472,36 @@ def start_service(
 
     api_active = is_api_running(cfg)
     stored = get_stored_pids(pid_file)
+    times = get_stored_create_times(pid_file)
     api_pid_stored = stored.get("api_pid")
-    mon_pid_stored = stored.get("monitor_pid")
-    monitor_running = bool(
-        mon_pid_stored and is_pid_running(mon_pid_stored) and _is_verified_usb_analyzer_pid(mon_pid_stored)
-    )
+    liveness = _assess_monitor(cfg, stored, times)
+    monitor_present = liveness.state in ("running", "stalled")
 
-    if api_active and monitor_running:
+    if liveness.state == "stalled":
+        print(f"[!] {liveness.detail}")
+        print("    Not starting a second monitor; run `usb-analyzer stop` to clear it first.")
+
+    pids: dict[str, int] = dict(stored)
+    if liveness.pid is not None and monitor_present:
+        pids["monitor_pid"] = liveness.pid
+
+    if api_active and monitor_present:
         print("[!] USB Analyzer is ALREADY active and running in the background.")
         print(f"    - Web Dashboard: {dashboard_url}")
-        print(f"    - Stored PIDs:   {stored}")
+        print(f"    - Monitor:       {liveness.state} (via {liveness.source}, PID {liveness.pid})")
         if open_browser:
             open_dashboard_in_browser(cfg)
-        return stored
+        return pids
 
     ensure_api_token(cfg.auth_token_path)
     cfg.log_dir.mkdir(parents=True, exist_ok=True)
     env = _build_child_env(cfg)
-    work_dir = get_repo_root() or cfg.data_dir
+    work_dir = get_app_root() or cfg.data_dir
 
-    api_pid: int | None = (
-        api_pid_stored
-        if api_active and api_pid_stored and is_pid_running(api_pid_stored) and _is_verified_usb_analyzer_pid(api_pid_stored)
-        else None
-    )
+    new_pids: dict[str, int] = {}
     if api_active:
+        if api_pid_stored and _tracked_pid_alive(api_pid_stored, times.get("api_pid")):
+            new_pids["api_pid"] = api_pid_stored
         print("[*] Reusing active API server instance; repairing missing hardware device monitor...")
     else:
         api_cmd = [
@@ -436,7 +517,9 @@ def start_service(
         print(f"[*] Launching API Server on {cfg.api_base_url} (detached)...")
         # Route stdout/stderr to boot log so configure_logging exclusively owns usb-analyzer-api.log
         api_proc = _spawn_detached(api_cmd, cfg.log_dir / "api.boot.log", work_dir, env)
-        api_pid = api_proc.pid
+        new_pids["api_pid"] = api_proc.pid
+        # Persist immediately so a later failure can never orphan an untracked API process.
+        _write_pid_file(pid_file, dict(new_pids))
 
         ready = False
         for _ in range(15):
@@ -450,17 +533,26 @@ def start_service(
         else:
             print("    [+] API Server is online and healthy.")
 
-    monitor_module = get_monitor_module(monitor_platform)
-    print(f"[*] Launching Hardware Device Monitor ({monitor_module}, detached)...")
-    # Route detached child boot stdout/stderr to monitor.boot.log to prevent WinError 32 contention on monitor.log
-    monitor_proc = _spawn_detached([PYTHON_EXE, "-m", monitor_module], cfg.log_dir / "monitor.boot.log", work_dir, env)
-    print(f"    [+] Device Monitor started (PID: {monitor_proc.pid}).")
+    if monitor_present:
+        # A (possibly stalled) monitor already exists, e.g. managed by a Scheduled Task/systemd.
+        print(f"[*] Hardware Device Monitor already {liveness.state}; not spawning another.")
+    else:
+        monitor_module = get_monitor_module(monitor_platform)
+        print(f"[*] Launching Hardware Device Monitor ({monitor_module}, detached)...")
+        # Route detached child boot stdout/stderr to monitor.boot.log to prevent WinError 32 contention on monitor.log
+        monitor_proc = _spawn_detached(
+            [PYTHON_EXE, "-m", monitor_module], cfg.log_dir / "monitor.boot.log", work_dir, env
+        )
+        print(f"    [+] Device Monitor started (PID: {monitor_proc.pid}).")
+        new_pids["monitor_pid"] = monitor_proc.pid
 
-    pids: dict[str, int] = {"monitor_pid": monitor_proc.pid}
-    if api_pid is not None:
-        pids["api_pid"] = api_pid
-    pid_file.parent.mkdir(parents=True, exist_ok=True)
-    pid_file.write_text(json.dumps(pids, indent=2), encoding="utf-8")
+    result: dict[str, int] = {}
+    if "api_pid" in new_pids:
+        result["api_pid"] = new_pids["api_pid"]
+    monitor_pid = new_pids.get("monitor_pid", pids.get("monitor_pid") if monitor_present else None)
+    if monitor_pid is not None:
+        result["monitor_pid"] = monitor_pid
+    _write_pid_file(pid_file, result)
 
     if open_browser:
         open_dashboard_in_browser(cfg)
@@ -470,7 +562,7 @@ def start_service(
     print(f"  - Dashboard URL:     {dashboard_url}")
     print("  - To stop service:   Run `stop_usb_analyzer.bat` or `usb-analyzer stop`")
     print("=" * 72)
-    return pids
+    return result
 
 
 def _terminate_pid_tree(target_pid: int, timeout_seconds: float = 3.0) -> bool:
@@ -504,18 +596,31 @@ def _terminate_pid_tree(target_pid: int, timeout_seconds: float = 3.0) -> bool:
     return terminated
 
 
+_MONITOR_MODULES = frozenset({"usb_analyzer.device_monitor.windows", "usb_analyzer.device_monitor.linux"})
+_API_TARGET_PREFIX = "usb_analyzer.api.main"
+
+
 def _is_usb_analyzer_service_process(cmdline: list[str] | None) -> bool:
+    """True only for ``python -m <monitor module>`` / ``python -m uvicorn usb_analyzer.api.main:app``.
+
+    A bare substring match would also hit an editor, ``grep`` or a pytest run that merely
+    mentions the module name; require the module as an actual ``-m`` target / uvicorn app arg.
+    """
     if not cmdline:
         return False
-    joined = " ".join(cmdline).lower()
-    return any(
-        marker in joined
-        for marker in (
-            "usb_analyzer.api.main",
-            "usb_analyzer.device_monitor.windows",
-            "usb_analyzer.device_monitor.linux",
-        )
-    )
+    args = [str(a) for a in cmdline]
+    lowered = [a.lower() for a in args]
+    for idx, arg in enumerate(lowered[:-1]):
+        if arg != "-m":
+            continue
+        target = lowered[idx + 1]
+        if target in _MONITOR_MODULES:
+            return True
+        if target == "uvicorn" and any(
+            a == _API_TARGET_PREFIX or a.startswith(_API_TARGET_PREFIX + ":") for a in lowered[idx + 2 :]
+        ):
+            return True
+    return False
 
 
 def stop_service(*, settings: Settings | None = None) -> int:
@@ -528,12 +633,14 @@ def stop_service(*, settings: Settings | None = None) -> int:
     print("=" * 72)
 
     stored = get_stored_pids(pid_file)
+    times = get_stored_create_times(pid_file)
     killed = 0
     seen_pids: set[int] = set()
 
-    # 1. Terminate verified stored PIDs (never kill recycled PIDs belonging to unrelated apps)
+    # 1. Terminate verified stored PIDs (never kill recycled PIDs belonging to unrelated apps:
+    #    command line AND the create-time recorded at spawn must match)
     for proc_name, proc_pid in stored.items():
-        if is_pid_running(proc_pid) and _is_verified_usb_analyzer_pid(proc_pid):
+        if is_pid_running(proc_pid) and _is_verified_usb_analyzer_pid(proc_pid, times.get(proc_name)):
             print(f"[*] Terminating {proc_name} (PID {proc_pid})...")
             if _terminate_pid_tree(proc_pid):
                 killed += 1
@@ -578,6 +685,14 @@ def stop_service(*, settings: Settings | None = None) -> int:
         with suppress(OSError):
             pid_file.unlink()
 
+    survivor = assess_monitor(cfg, pid_alive=is_pid_running)
+    if survivor.running:
+        print(
+            f"[!] A monitor (PID {survivor.pid}) is still running and could not be stopped from this "
+            "session (elevated, or managed by a Scheduled Task/systemd unit). Stop it with that "
+            "manager or from an elevated shell."
+        )
+
     print("\n" + "=" * 72)
     print("  [STOPPED] USB Analyzer background service has been shut down.")
     print("=" * 72)
@@ -585,18 +700,25 @@ def stop_service(*, settings: Settings | None = None) -> int:
 
 
 def get_service_status(*, settings: Settings | None = None) -> dict[str, Any]:
-    """Collect real service health, active PID state, and configuration paths."""
+    """Collect real service health, active PID state, and configuration paths.
+
+    ``running`` requires the API to answer AND the monitor to be alive per a verified PID or a
+    fresh ``monitor_heartbeat`` (the only signal under Scheduled Tasks/systemd). A stale
+    heartbeat or a dead monitor makes the overall state ``degraded``, never ``running``.
+    """
     cfg = settings or get_settings()
     pid_file = get_pid_file(cfg)
     stored = get_stored_pids(pid_file)
+    times = get_stored_create_times(pid_file)
     running_pids = {name: is_pid_running(pid) for name, pid in stored.items()}
     api_health = fetch_api_health(cfg)
     api_active = api_health is not None
-    monitor_active = running_pids.get("monitor_pid", False)
+    liveness = _assess_monitor(cfg, stored, times)
+    monitor_active = liveness.running
 
-    if api_active and (monitor_active or not stored):
-        overall_status = "running" if monitor_active else "degraded"
-    elif api_active or any(running_pids.values()):
+    if api_active and monitor_active:
+        overall_status = "running"
+    elif api_active or monitor_active or any(running_pids.values()):
         overall_status = "degraded"
     else:
         overall_status = "stopped"
@@ -605,6 +727,7 @@ def get_service_status(*, settings: Settings | None = None) -> dict[str, Any]:
         "status": overall_status,
         "api_active": api_active,
         "monitor_active": monitor_active,
+        "monitor": liveness.to_dict(),
         "api_health": api_health,
         "health_url": get_health_url(cfg),
         "dashboard_url": get_dashboard_url(cfg),
@@ -615,16 +738,35 @@ def get_service_status(*, settings: Settings | None = None) -> dict[str, Any]:
     }
 
 
-def open_dashboard(*, settings: Settings | None = None) -> None:
-    """Start background service if offline and open the web dashboard."""
+def open_dashboard(*, settings: Settings | None = None, no_start: bool = False) -> int:
+    """Open the web dashboard; start the background service only if it is offline.
+
+    With ``no_start`` (or ``service_managed``) this never spawns a process: when Scheduled Tasks
+    or systemd units own the API/monitor, a second unelevated copy must not be launched. Returns
+    a process exit code (0 on success).
+    """
     cfg = settings or get_settings()
+    managed = no_start or bool(cfg.service_managed)
     if not is_api_running(cfg):
+        if managed:
+            print(
+                "[X] The USB Analyzer API is not running and service start is disabled "
+                "(--no-start / service_managed). Start the Scheduled Task or systemd unit that "
+                "manages it, then retry.",
+                file=sys.stderr,
+            )
+            return 1
         print("[*] USB Analyzer is not currently running. Starting it now...")
         start_service(open_browser=False, settings=cfg)
+
+    liveness = _assess_monitor(cfg, get_stored_pids(get_pid_file(cfg)), get_stored_create_times(get_pid_file(cfg)))
+    if not liveness.running:
+        print(f"[!] Hardware device monitor is not confirmed running ({liveness.state}): {liveness.detail}")
 
     dashboard_url = get_dashboard_url(cfg)
     print(f"[*] Opening USB Analyzer Dashboard at {dashboard_url} ...")
     open_dashboard_in_browser(cfg)
+    return 0
 
 
 def print_launch_url(*, settings: Settings | None = None) -> int:
@@ -660,6 +802,14 @@ def main(argv: list[str] | None = None) -> None:
         help="Do not automatically open the web dashboard on start",
     )
     parser.add_argument(
+        "--no-start",
+        action="store_true",
+        help=(
+            "For 'open': never start the API/monitor (use when Scheduled Tasks or systemd units "
+            "manage them); fail if the API is not already running"
+        ),
+    )
+    parser.add_argument(
         "--monitor",
         choices=["windows", "linux"],
         default=None,
@@ -679,7 +829,9 @@ def main(argv: list[str] | None = None) -> None:
     elif cmd == "stop":
         stop_service()
     elif cmd in ("open", "open_dashboard", "dashboard"):
-        open_dashboard()
+        exit_code = open_dashboard(no_start=args.no_start)
+        if exit_code:
+            raise SystemExit(exit_code)
     elif cmd == "launch-url":
         exit_code = print_launch_url()
         if exit_code:
@@ -691,7 +843,7 @@ def main(argv: list[str] | None = None) -> None:
         else:
             print(f"USB Analyzer Status:     {status_info['status'].upper()}")
             print(f"API Active:              {status_info['api_active']}")
-            print(f"Monitor Active:          {status_info['monitor_active']}")
+            print(f"Monitor Active:          {status_info['monitor_active']} ({status_info['monitor']['state']})")
             print(f"Tracked PIDs:            {status_info['tracked_pids']}")
             print(f"Running PIDs:            {status_info['running_pids']}")
             print(f"API Health:              {status_info['api_health']}")

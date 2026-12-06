@@ -76,6 +76,7 @@ from usb_analyzer.core.config import Settings, clear_settings_cache, get_setting
 from usb_analyzer.core.database import DatabaseBackupManager, EventStore
 from usb_analyzer.core.events import DeviceEvent, EventSeverity
 from usb_analyzer.core.logging_config import close_managed_handlers, configure_logging
+from usb_analyzer.core.process_lifecycle import assess_monitor
 from usb_analyzer.core.windows_notifier import (
     clear_notification_handlers,
     register_notification_handler,
@@ -83,7 +84,11 @@ from usb_analyzer.core.windows_notifier import (
     unregister_notification_handler,
 )
 from usb_analyzer.device_monitor.monitor import UsbDevice, _event_for
-from usb_analyzer.policy.enforcement import get_platform_blocker, is_enforceable_usb_device_id
+from usb_analyzer.policy.enforcement import (
+    canonicalize_usb_parent_id,
+    get_platform_blocker,
+    is_enforceable_usb_device_id,
+)
 from usb_analyzer.policy.engine import PolicyEngine
 from usb_analyzer.policy.models import PolicyMode, WhitelistEntry
 from usb_analyzer.policy.store import WhitelistStore
@@ -219,6 +224,9 @@ class ApiRuntime:
         self.auth_rate_limiter = SlidingWindowRateLimiter(max_requests=30, window_seconds=60.0)
         self.launch_tickets = LaunchTicketStore()
         self.inventory_service: Any = None
+        # Last failed Windows inventory enumeration (InventoryResult.to_dict()), kept so
+        # /capabilities can report it instead of the failure reading as "no devices".
+        self.last_inventory_error: dict[str, Any] | None = None
         self.main_event_loop: asyncio.AbstractEventLoop | None = None
         self._cached_av_probe: tuple[float, dict[str, Any]] | None = None
         if os.name == "nt" and importlib.util.find_spec("wmi") is not None:
@@ -330,12 +338,27 @@ def get_connected_usb_devices(runtime: ApiRuntime | None = None) -> dict[str, Us
     """Return live physically connected USB devices via COM-safe STA (Windows) or udev/sysfs (Linux)."""
     if os.name == "nt":
         try:
-            from usb_analyzer.device_monitor.windows import WindowsDeviceInventoryService
+            from usb_analyzer.device_monitor.windows import (
+                InventoryEnumerationError,
+                WindowsDeviceInventoryService,
+            )
 
-            if runtime is not None and runtime.inventory_service is not None:
-                return runtime.inventory_service.list_devices()
-            with WindowsDeviceInventoryService(persistent=False) as svc:
-                return svc.list_devices()
+            try:
+                if runtime is not None and runtime.inventory_service is not None:
+                    devices = runtime.inventory_service.list_devices()
+                else:
+                    with WindowsDeviceInventoryService(persistent=False) as svc:
+                        devices = svc.list_devices()
+            except InventoryEnumerationError as exc:
+                # A failed enumeration is not "no devices": keep the status so /capabilities
+                # reports it, and return an empty mapping only for this best-effort caller.
+                logger.warning("Windows USB inventory enumeration failed: %s", exc)
+                if runtime is not None:
+                    runtime.last_inventory_error = exc.result.to_dict()
+                return {}
+            if runtime is not None:
+                runtime.last_inventory_error = None
+            return devices
         except (OSError, RuntimeError, ValueError, ImportError) as exc:
             logger.warning("Could not list connected Windows USB devices: %s", exc)
             return {}
@@ -376,6 +399,28 @@ def get_mounted_usb_volumes(runtime: ApiRuntime | None = None) -> list[tuple[str
                 mounted.append((dev.device_id, resolved))
 
     return mounted
+
+
+async def _ensure_enforceable_device_id(req: Any, rt: ApiRuntime) -> bool:
+    """Make ``req.device_id`` an enforceable USB identity, canonicalizing child nodes first.
+
+    A UASP storage device surfaces as ``SCSI\\DISK...`` and a composite function or HID node
+    under its own id; neither is enforceable, so the same physical device was accepted over
+    USB Mass Storage but refused (HTTP 400) over UASP. Ids that are already enforceable are left
+    untouched so existing behaviour is unchanged. Otherwise the id is mapped to its physical
+    USB parent through the live inventory (``canonicalize_usb_parent_id`` never guesses from
+    VID/PID alone); when that is not determinable the caller still rejects the request.
+    """
+    raw = str(req.device_id)
+    if is_enforceable_usb_device_id(raw):
+        return True
+    inventory = await asyncio.to_thread(get_connected_usb_devices, rt)
+    canonical = canonicalize_usb_parent_id(raw, inventory=inventory)
+    if canonical and is_enforceable_usb_device_id(canonical):
+        logger.info("Canonicalized device id %r to physical USB parent %r", raw, canonical)
+        req.device_id = canonical
+        return True
+    return False
 
 
 def _resolve_mounted_volumes(rt: ApiRuntime) -> list[tuple[str, Path]]:
@@ -645,12 +690,20 @@ def create_app(
         store = _active_event_store(rt)
         schema_version = store.get_schema_version()
         integrity_ok, integrity_msg = store.integrity_check()
+        # Monitor liveness comes from the shared heartbeat (works with Scheduled Tasks/systemd,
+        # which leave no PID file). "status" stays about the API/database; consumers must read
+        # monitor_status before claiming the whole service is running.
+        monitor = assess_monitor(rt.settings)
         return HealthResponse(
             status="ok" if integrity_ok else "degraded",
             app_version=rt.settings.app_version,
             schema_version=schema_version,
             database_ok=integrity_ok,
             integrity=integrity_msg,
+            monitor_status=monitor.state,
+            monitor_heartbeat_age_seconds=(
+                round(monitor.heartbeat_age_seconds, 1) if monitor.heartbeat_age_seconds is not None else None
+            ),
         )
 
     def _reject_cross_site(request: Request) -> None:
@@ -751,6 +804,13 @@ def create_app(
         def _collect() -> SystemCapabilities:
             mode = _sync_policy_mode(rt)
             store = _active_event_store(rt)
+            inventory_status: dict[str, Any] | None = None
+            inventory_service = rt.inventory_service
+            last_result = getattr(inventory_service, "last_enumeration_result", None)
+            if last_result is not None and hasattr(last_result, "to_dict"):
+                inventory_status = last_result.to_dict()
+            if rt.last_inventory_error is not None:
+                inventory_status = rt.last_inventory_error
             return collect_system_capabilities(
                 settings=rt.settings,
                 event_store=store,
@@ -758,6 +818,7 @@ def create_app(
                 signature_engine=rt.signature_engine,
                 websocket_client_count=len(rt.ws_manager.active_connections),
                 av_probe=rt.get_cached_av_probe(),
+                inventory_status=inventory_status,
             )
 
         return await asyncio.to_thread(_collect)
@@ -995,7 +1056,7 @@ def create_app(
     ) -> dict[str, Any]:
         store = _active_event_store(rt)
         eng = _active_policy_engine(rt)
-        if not is_enforceable_usb_device_id(req.device_id):
+        if not await _ensure_enforceable_device_id(req, rt):
             await asyncio.to_thread(
                 store.log_audit_action,
                 actor=actor,
@@ -1110,7 +1171,7 @@ def create_app(
         store = _active_event_store(rt)
         wl_store = _active_whitelist_store(rt)
         eng = _active_policy_engine(rt)
-        if not is_enforceable_usb_device_id(req.device_id):
+        if not await _ensure_enforceable_device_id(req, rt):
             await asyncio.to_thread(
                 store.log_audit_action,
                 actor=actor,
@@ -1424,7 +1485,7 @@ def create_app(
         mode = _sync_policy_mode(rt)
         if mode == PolicyMode.AUDIT_ONLY:
             raise HTTPException(status_code=403, detail="Quarantine operations are prohibited in audit_only policy mode")
-        if not is_enforceable_usb_device_id(req.device_id):
+        if not await _ensure_enforceable_device_id(req, rt):
             raise HTTPException(status_code=400, detail=f"Invalid or non-USB device_id: '{req.device_id}'")
 
         from usb_analyzer.storage_scanner.quarantine import QuarantineSourceChangedError, classify_quarantine_error

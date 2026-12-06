@@ -41,7 +41,7 @@ def test_storage_scan_aggregates_classification_and_dedupes_roots(
     monkeypatch.setattr(
         api_main,
         "get_mounted_usb_volumes",
-        lambda: [("USBSTOR\DISK\A", vol), ("USBSTOR\DISK\B", vol)],  # same root, two IDs
+        lambda: [(r"USBSTOR\DISK\A", vol), (r"USBSTOR\DISK\B", vol)],  # same root, two IDs
     )
     data = client.post("/api/v1/storage/scan", json={}, headers=_headers()).json()
     assert data["volumes_scanned"] == 1

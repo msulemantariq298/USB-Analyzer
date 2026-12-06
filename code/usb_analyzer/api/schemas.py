@@ -48,6 +48,10 @@ class HealthResponse(BaseModel):
     schema_version: int
     database_ok: bool
     integrity: str
+    # Additive (process-lifecycle truth): "running" | "stalled" | "stopped" | "absent" per the
+    # shared monitor heartbeat. ``status`` above describes the API/database only.
+    monitor_status: str | None = None
+    monitor_heartbeat_age_seconds: float | None = None
 
 
 class PolicyModeUpdateRequest(BaseModel):

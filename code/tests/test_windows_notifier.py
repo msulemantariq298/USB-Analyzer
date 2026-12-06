@@ -3,6 +3,7 @@ from typing import Any
 import pytest
 
 from usb_analyzer.core import windows_notifier
+from usb_analyzer.core.config import clear_settings_cache
 
 
 def test_legacy_powershell_toast_xml_builders_removed() -> None:
@@ -12,6 +13,7 @@ def test_legacy_powershell_toast_xml_builders_removed() -> None:
 
 def test_notification_pub_sub_lifecycle(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("USB_ANALYZER_DISABLE_NOTIFICATIONS", raising=False)
+    clear_settings_cache()  # disable_notifications is a cached Settings field
     windows_notifier.clear_notification_handlers()
 
     received: list[dict[str, Any]] = []
@@ -61,11 +63,13 @@ def test_notification_handler_failure_isolated_and_disable_flag_respected(
 
     # Disabled via env flag (default in pytest)
     monkeypatch.setenv("USB_ANALYZER_DISABLE_NOTIFICATIONS", "1")
+    clear_settings_cache()  # disable_notifications is a cached Settings field
     windows_notifier.send_desktop_notification("Suppressed", "Should not dispatch")
     assert delivered == []
 
     # Enabled -> broken handler does not prevent healthy handler from receiving
     monkeypatch.setenv("USB_ANALYZER_DISABLE_NOTIFICATIONS", "0")
+    clear_settings_cache()  # disable_notifications is a cached Settings field
     windows_notifier.send_desktop_notification("Delivered", "Should reach healthy handler")
     assert delivered == ["Delivered"]
 

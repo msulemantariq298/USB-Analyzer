@@ -22,6 +22,7 @@ import httpx
 import psutil
 import pytest
 from playwright.sync_api import Download, Page, expect, sync_playwright
+from playwright.sync_api import Error as PlaywrightError
 
 from usb_analyzer.core.config import get_repo_root
 from usb_analyzer.core.database import EventStore
@@ -112,9 +113,10 @@ def isolated_e2e_server(tmp_path: Path) -> Iterator[dict[str, Any]]:
         pytest.fail(f"Built frontend dist missing at {DIST_INDEX}")
 
     repo_root = get_repo_root()
-    real_db = (repo_root / "data" / "usb_analyzer.db") if repo_root is not None else None
-    real_db_existed = bool(real_db and real_db.exists())
-    real_db_mtime = real_db.stat().st_mtime_ns if real_db and real_db_existed else None
+    real_dbs = [CODE_DIR / "data" / "usb_analyzer.db"]
+    if repo_root is not None:
+        real_dbs.append(repo_root / "data" / "usb_analyzer.db")
+    real_db_state = {p: (p.stat().st_mtime_ns if p.exists() else None) for p in real_dbs}
 
     runtime_dir = tmp_path / "runtime"
     db_path = runtime_dir / "usb_analyzer.db"
@@ -166,7 +168,15 @@ def isolated_e2e_server(tmp_path: Path) -> Iterator[dict[str, Any]]:
     env["USB_ANALYZER_DISABLE_NOTIFICATIONS"] = "1"
     env["USB_ANALYZER_E2E_USB_ROOT"] = str(mock_usb_root)
     env["USB_ANALYZER_E2E_USB_DEVICE_ID"] = MOCK_USB_DEVICE_ID
-    env["PYTEST_CURRENT_TEST"] = "test_e2e_browser"
+    # Explicit, test-only safety switches (product code has no implicit pytest detection):
+    # dry-run guarantees the server can never disable a real keyboard/mouse/USB port.
+    env["USB_ANALYZER_ENFORCEMENT_DRY_RUN"] = "1"
+    env.pop("USB_ANALYZER_ALLOW_DEV_ORIGINS", None)
+    env.pop("USB_ANALYZER_ALLOW_TESTSERVER_ORIGIN", None)
+    # Never inherit a developer .env pointing elsewhere: every path is pinned to tmp_path above.
+    for key in ("USB_ANALYZER_DATA_DIR", "USB_ANALYZER_DATABASE_PATH", "USB_ANALYZER_QUARANTINE_DIR",
+                "USB_ANALYZER_LOG_DIR", "USB_ANALYZER_SPOOL_DIR", "USB_ANALYZER_AUTH_TOKEN_PATH"):
+        assert Path(env[key]).resolve().is_relative_to(tmp_path.resolve()), f"{key} escapes tmp_path"
 
     uvicorn_log = log_dir / "uvicorn_e2e.log"
     with open(uvicorn_log, "wb") as log_handle:
@@ -229,11 +239,46 @@ def isolated_e2e_server(tmp_path: Path) -> Iterator[dict[str, Any]]:
         assert proc.poll() is not None
         assert not psutil.pid_exists(proc.pid)
 
-        if real_db is not None:
-            if real_db_existed:
-                assert real_db.stat().st_mtime_ns == real_db_mtime
+        for real_db, mtime in real_db_state.items():
+            if mtime is not None:
+                assert real_db.stat().st_mtime_ns == mtime, f"E2E modified real database {real_db}"
             else:
-                assert not real_db.exists()
+                assert not real_db.exists(), f"E2E created real database {real_db}"
+
+
+def _launch_chromium(pw: Any) -> Any:
+    """Launch headless Chromium, or skip explicitly when the browser binary is not installed.
+
+    Set USB_ANALYZER_E2E_REQUIRE_BROWSER=1 (CI does) to turn a missing browser into a failure.
+    Set USB_ANALYZER_E2E_CHROMIUM_EXECUTABLE to use an already-installed Chromium build.
+    """
+    kwargs: dict[str, Any] = {"headless": True}
+    exe = os.environ.get("USB_ANALYZER_E2E_CHROMIUM_EXECUTABLE", "").strip()
+    if exe:
+        kwargs["executable_path"] = exe
+    try:
+        return pw.chromium.launch(**kwargs)
+    except PlaywrightError as exc:
+        if "Executable doesn't exist" not in str(exc):
+            raise
+        if os.environ.get("USB_ANALYZER_E2E_REQUIRE_BROWSER") == "1":
+            raise
+        pytest.skip(
+            "Playwright Chromium build required by the installed playwright package is not installed "
+            "(run `playwright install chromium`); E2E browser test NOT executed."
+        )
+
+
+def _open_dashboard_with_ticket(page: Page, base_url: str, token: str) -> None:
+    """Open the dashboard the way launchers do: one-time launch ticket in the URL fragment."""
+    with httpx.Client(base_url=base_url, timeout=10.0) as api_http:
+        unauth = api_http.post("/api/v1/auth/launch-ticket")
+        assert unauth.status_code in (401, 403), "launch ticket must require the API token"
+        resp = api_http.post("/api/v1/auth/launch-ticket", headers={"X-API-Token": token})
+        assert resp.status_code == 200, resp.text
+        body = resp.json()
+    assert body["dashboard_url"].startswith(f"{base_url}/#launch=")
+    page.goto(body["dashboard_url"], wait_until="networkidle")
 
 
 def _expect_download(page: Page, trigger: Any) -> tuple[str, bytes]:
@@ -261,7 +306,7 @@ def test_e2e_browser_full_workflow(isolated_e2e_server: dict[str, Any]) -> None:
     http_4xx: list[tuple[int, str]] = []
 
     with sync_playwright() as pw:
-        browser = pw.chromium.launch(headless=True)
+        browser = _launch_chromium(pw)
         context = browser.new_context(
             viewport={"width": 1440, "height": 900},
             accept_downloads=True,
@@ -286,7 +331,7 @@ def test_e2e_browser_full_workflow(isolated_e2e_server: dict[str, Any]) -> None:
 
         try:
             # 1. Initial boot: Bento palette, local Montserrat font, Live WebSocket, zero external requests/errors
-            page.goto(base_url, wait_until="networkidle")
+            _open_dashboard_with_ticket(page, base_url, token)
             expect(page.locator("#api-status")).to_have_text("Live WebSocket", timeout=10000)
             expect(page.locator("#total-events")).to_have_text("0")
 
@@ -508,16 +553,17 @@ def test_e2e_browser_full_workflow(isolated_e2e_server: dict[str, Any]) -> None:
             assert "Audit Only Mode" in summary_strip_text
             assert "Enforced" not in summary_strip_text
             t1052_row = mitre_dialog.locator("tbody tr", has_text="T1052.001")
-            expect(t1052_row).to_contain_text("Degraded")
+            expect(t1052_row).to_contain_text("Partial")
             t1091_row = mitre_dialog.locator("tbody tr", has_text="T1091")
-            expect(t1091_row).to_contain_text("Degraded")
+            expect(t1091_row).to_contain_text("Partial")
             mitre_dialog.get_by_role("button", name="Close Matrix").click()
             expect(mitre_dialog).to_be_hidden()
 
             # 3d. Settings dialog updates policy mode, sound preference, and Light/Dark/System theme
             page.locator("#nav-security-settings").click()
             settings_dialog = page.locator("dialog[open]")
-            expect(settings_dialog.locator(".modal-title")).to_have_text("Settings")
+            # Settings embeds a closed nested confirm <dialog>; its title is in the DOM, so take the first (outer) heading.
+            expect(settings_dialog.locator(".modal-title").first).to_have_text("Settings")
             expect(settings_dialog).to_contain_text("Port Enforcement")
             settings_dialog.locator("#theme-opt-dark").click()
             assert page.evaluate("() => document.documentElement.dataset.theme") == "dark"

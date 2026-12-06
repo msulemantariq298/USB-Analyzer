@@ -117,7 +117,10 @@ rem 3. Verify /api/v1/health (database_ok) and a fresh monitor heartbeat; prints
 "%PYTHON_EXE%" "%UA_ROOT%deploy\common\launcher_check.py" --expect-running --timeout 30
 if errorlevel 1 goto :show_logs_fail
 
-if "%OPEN_DASHBOARD%"=="1" "%PYTHON_EXE%" -m usb_analyzer.service open
+rem Under Scheduled Tasks the tasks own the processes, so `open` must never spawn its own.
+set "OPEN_ARGS="
+if /i "%USB_ANALYZER_LAYOUT_MODE%"=="scheduled-tasks" set "OPEN_ARGS=--no-start"
+if "%OPEN_DASHBOARD%"=="1" "%PYTHON_EXE%" -m usb_analyzer.service open %OPEN_ARGS%
 exit /b %errorlevel%
 
 :show_logs_fail

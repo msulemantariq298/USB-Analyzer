@@ -56,7 +56,7 @@ def test_block_outcome_text_matches_enforcement_status(tmp_path: Path, status: E
     sink = _Sink()
     service = StorageScanService(sink, policy_engine=_FakePolicyEngine(status), max_workers=1)  # type: ignore[arg-type]
     try:
-        service.scan_volume_now("USBSTOR\DISK\T", str(tmp_path))
+        service.scan_volume_now(r"USBSTOR\DISK\T", str(tmp_path))
     finally:
         service.close()
     block = next(e for e in sink.events if e.event_type == "policy.threat_blocked")

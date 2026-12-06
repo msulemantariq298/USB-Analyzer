@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import logging
-import os
 import threading
 from collections.abc import Callable
 from typing import Any
+
+from usb_analyzer.core.config import get_settings
 
 logger = logging.getLogger(__name__)
 
@@ -47,7 +48,7 @@ def send_desktop_notification(
 ) -> None:
     """Dispatch an in-app notification payload to registered handlers."""
     del dashboard_url
-    if os.environ.get("USB_ANALYZER_DISABLE_NOTIFICATIONS") == "1":
+    if get_settings().disable_notifications:
         return
 
     payload: dict[str, Any] = {
