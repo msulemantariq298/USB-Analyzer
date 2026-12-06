@@ -84,7 +84,11 @@ from usb_analyzer.core.windows_notifier import (
     unregister_notification_handler,
 )
 from usb_analyzer.device_monitor.monitor import UsbDevice, _event_for
-from usb_analyzer.policy.enforcement import get_platform_blocker, is_enforceable_usb_device_id
+from usb_analyzer.policy.enforcement import (
+    canonicalize_usb_parent_id,
+    get_platform_blocker,
+    is_enforceable_usb_device_id,
+)
 from usb_analyzer.policy.engine import PolicyEngine
 from usb_analyzer.policy.models import PolicyMode, WhitelistEntry
 from usb_analyzer.policy.store import WhitelistStore
@@ -395,6 +399,28 @@ def get_mounted_usb_volumes(runtime: ApiRuntime | None = None) -> list[tuple[str
                 mounted.append((dev.device_id, resolved))
 
     return mounted
+
+
+async def _ensure_enforceable_device_id(req: Any, rt: ApiRuntime) -> bool:
+    """Make ``req.device_id`` an enforceable USB identity, canonicalizing child nodes first.
+
+    A UASP storage device surfaces as ``SCSI\\DISK...`` and a composite function or HID node
+    under its own id; neither is enforceable, so the same physical device was accepted over
+    USB Mass Storage but refused (HTTP 400) over UASP. Ids that are already enforceable are left
+    untouched so existing behaviour is unchanged. Otherwise the id is mapped to its physical
+    USB parent through the live inventory (``canonicalize_usb_parent_id`` never guesses from
+    VID/PID alone); when that is not determinable the caller still rejects the request.
+    """
+    raw = str(req.device_id)
+    if is_enforceable_usb_device_id(raw):
+        return True
+    inventory = await asyncio.to_thread(get_connected_usb_devices, rt)
+    canonical = canonicalize_usb_parent_id(raw, inventory=inventory)
+    if canonical and is_enforceable_usb_device_id(canonical):
+        logger.info("Canonicalized device id %r to physical USB parent %r", raw, canonical)
+        req.device_id = canonical
+        return True
+    return False
 
 
 def _resolve_mounted_volumes(rt: ApiRuntime) -> list[tuple[str, Path]]:
@@ -1030,7 +1056,7 @@ def create_app(
     ) -> dict[str, Any]:
         store = _active_event_store(rt)
         eng = _active_policy_engine(rt)
-        if not is_enforceable_usb_device_id(req.device_id):
+        if not await _ensure_enforceable_device_id(req, rt):
             await asyncio.to_thread(
                 store.log_audit_action,
                 actor=actor,
@@ -1145,7 +1171,7 @@ def create_app(
         store = _active_event_store(rt)
         wl_store = _active_whitelist_store(rt)
         eng = _active_policy_engine(rt)
-        if not is_enforceable_usb_device_id(req.device_id):
+        if not await _ensure_enforceable_device_id(req, rt):
             await asyncio.to_thread(
                 store.log_audit_action,
                 actor=actor,
@@ -1459,7 +1485,7 @@ def create_app(
         mode = _sync_policy_mode(rt)
         if mode == PolicyMode.AUDIT_ONLY:
             raise HTTPException(status_code=403, detail="Quarantine operations are prohibited in audit_only policy mode")
-        if not is_enforceable_usb_device_id(req.device_id):
+        if not await _ensure_enforceable_device_id(req, rt):
             raise HTTPException(status_code=400, detail=f"Invalid or non-USB device_id: '{req.device_id}'")
 
         from usb_analyzer.storage_scanner.quarantine import QuarantineSourceChangedError, classify_quarantine_error
