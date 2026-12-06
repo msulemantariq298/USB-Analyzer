@@ -29,6 +29,7 @@ from usb_analyzer.storage_scanner.analyzer import (
     FLAG_UNSUPPORTED_ARCHIVE,
     FLAG_ZIP_BOMB,
     FLAG_ZIP_SLIP,
+    header_is_pe,
 )
 
 EICAR_SHA256 = "275a021bbfb6489e54d471899f7db9d1663fc695ec2fe2a2c4538aabf651fd0f"
@@ -183,6 +184,14 @@ def _compile_rule_bundle(target_dir: Path) -> _CompiledRuleBundle:
 
     compiler = yara_x.Compiler()
     compiler.define_global("filename", "")
+    # Absolute file offset of the window being scanned (0 == start of file). Rules that
+    # anchor on file-header structures (uint32(0) etc.) must guard on
+    # ``scan_window_offset == 0`` so they do not fire on a mid-file sliding window.
+    compiler.define_global("scan_window_offset", 0)
+    # True when the *file* being scanned starts with a valid MZ/PE header. PE rules use this
+    # file-level fact instead of matching "MZ" anywhere in the buffer, which would otherwise
+    # fire on any embedded or quoted MZ string.
+    compiler.define_global("file_is_pe", False)
 
     if target_dir.is_dir():
         for hash_file in sorted(target_dir.glob("*hashes*.txt")):
@@ -308,13 +317,31 @@ class SignatureEngine:
         self,
         content: bytes,
         filename: str = "",
+        window_offset: int = 0,
+        file_is_pe: bool | None = None,
     ) -> list[dict[str, Any]]:
-        """Scan bytes with YARA-X and custom rules, returning rich match evidence dicts."""
+        """Scan bytes with YARA-X and custom rules, returning rich match evidence dicts.
+
+        ``window_offset`` is the absolute file offset of ``content`` when the caller is
+        streaming a large file in sliding windows; it is exposed to rules as the
+        ``scan_window_offset`` global so header-anchored rules only fire on the first
+        window. Callers scanning a whole buffer leave it at 0.
+
+        ``file_is_pe`` states whether the *file* starts with a valid MZ/PE header. A
+        sliding-window caller must pass the file-level value, because a mid-file window
+        does not contain the header. When ``None`` it is derived from ``content``, which
+        is correct for callers that pass a whole buffer starting at offset 0.
+        """
         matches: list[dict[str, Any]] = []
         seen_rules: set[str] = set()
 
+        if file_is_pe is None:
+            file_is_pe = header_is_pe(content[:4096]) if window_offset == 0 else False
+
         scanner = yara_x.Scanner(self._compiled_rules)
         scanner.set_global("filename", filename)
+        scanner.set_global("scan_window_offset", int(window_offset))
+        scanner.set_global("file_is_pe", bool(file_is_pe))
         scan_results = scanner.scan(content)
 
         for rule in scan_results.matching_rules:
@@ -363,11 +390,18 @@ class SignatureEngine:
         self,
         content: bytes,
         filename: str = "",
+        window_offset: int = 0,
+        file_is_pe: bool | None = None,
     ) -> list[tuple[str, str, str]]:
         """Scan file bytes against loaded YARA rules, returning (rule_name, severity, description)."""
         return [
             (str(m["rule"]), str(m["severity"]), str(m["description"]))
-            for m in self.scan_content_detailed(content, filename=filename)
+            for m in self.scan_content_detailed(
+                content,
+                filename=filename,
+                window_offset=window_offset,
+                file_is_pe=file_is_pe,
+            )
         ]
 
     def _scan_zip_stream(

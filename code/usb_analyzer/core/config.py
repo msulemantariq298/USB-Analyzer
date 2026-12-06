@@ -99,6 +99,83 @@ class Settings(BaseSettings):
     # Replaces the former implicit PYTEST_CURRENT_TEST detection.
     enforcement_dry_run: bool = False
     # --- remediation: storage scanner limits (owned by scanner workstream) ---
+    # Content is streamed in windows of scan_window_bytes; consecutive windows overlap by
+    # scan_window_overlap_bytes (>= the longest signature literal) so boundary-straddling
+    # patterns are still matched. Files <= scan_full_buffer_bytes are scanned as one buffer.
+    scan_window_bytes: int = 1024 * 1024
+    scan_window_overlap_bytes: int = 64 * 1024
+    scan_full_buffer_bytes: int = 16 * 1024 * 1024
+    # Per-file content+hash cap and wall-clock budget. Hitting either yields
+    # classification "partially_scanned" with an explicit coverage gap (never "clean").
+    scan_max_file_bytes: int = 1024 * 1024 * 1024
+    scan_file_time_budget_seconds: float = 300.0
+    yara_scan_timeout_seconds: int = 30
+    # Per-scan file cap (traversal stops; scan reported incomplete) and how many per-file
+    # analyses are embedded in the scan event (was a silent hard-coded 100).
+    scan_max_files: int = 100_000
+    scan_analysis_limit: int = 1000
+    # Archive inspection budgets (applied before decompression where headers allow).
+    archive_max_members: int = 512
+    archive_max_total_bytes: int = 128 * 1024 * 1024
+    archive_max_member_bytes: int = 32 * 1024 * 1024
+    archive_max_ratio: float = 100.0
+    archive_max_depth: int = 3
+    archive_max_central_directory_entries: int = 65_535
+    # Office macro (vbaProject.bin / OLE) parsing budget.
+    office_max_container_bytes: int = 64 * 1024 * 1024
+    # NTFS alternate data streams scanned per file (Windows only).
+    scan_ads_max_streams: int = 16
+    # Offline Authenticode (WinVerifyTrust, no network revocation) for PE files on Windows.
+    scan_authenticode_check: bool = True
+    # Concurrency / queueing for background volume scans.
+    scan_max_workers: int = 2
+    scan_max_queued: int = 16
+    host_av_timeout_seconds: float = 60.0
+
+    @field_validator(
+        "scan_window_bytes",
+        "scan_window_overlap_bytes",
+        "scan_full_buffer_bytes",
+        "scan_max_file_bytes",
+        "yara_scan_timeout_seconds",
+        "scan_max_files",
+        "scan_analysis_limit",
+        "archive_max_members",
+        "archive_max_total_bytes",
+        "archive_max_member_bytes",
+        "archive_max_depth",
+        "archive_max_central_directory_entries",
+        "office_max_container_bytes",
+        "scan_max_workers",
+        "scan_max_queued",
+    )
+    @classmethod
+    def _validate_positive_scan_int(cls, value: int) -> int:
+        if value <= 0:
+            raise ValueError("storage scanner limits must be greater than zero")
+        return value
+
+    @field_validator("scan_file_time_budget_seconds", "archive_max_ratio", "host_av_timeout_seconds")
+    @classmethod
+    def _validate_positive_scan_float(cls, value: float) -> float:
+        if value <= 0:
+            raise ValueError("storage scanner limits must be greater than zero")
+        return value
+
+    @field_validator("scan_ads_max_streams")
+    @classmethod
+    def _validate_ads_streams(cls, value: int) -> int:
+        if value < 0:
+            raise ValueError("scan_ads_max_streams must be zero or positive")
+        return value
+
+    @model_validator(mode="after")
+    def _validate_scan_windows(self) -> Settings:
+        if self.scan_window_bytes < 64 * 1024:
+            raise ValueError("scan_window_bytes must be at least 65536")
+        if not (4096 <= self.scan_window_overlap_bytes < self.scan_window_bytes):
+            raise ValueError("scan_window_overlap_bytes must be >= 4096 and smaller than scan_window_bytes")
+        return self
     # --- end storage scanner limits ---
     # --- remediation: process lifecycle / monitor heartbeat (owned by ops workstream) ---
     # --- end process lifecycle ---

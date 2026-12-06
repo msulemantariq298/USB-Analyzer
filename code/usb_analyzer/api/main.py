@@ -37,21 +37,37 @@ from usb_analyzer.api.schemas import (
     QuarantineCreateRequest,
     QuarantineRestoreRequest,
     RetentionPurgeRequest,
+    LaunchTicketResponse,
     RetentionPurgeResponse,
     SessionBootstrapResponse,
+    SessionCreateRequest,
+    SessionStatusResponse,
     StorageResultsResponse,
     StorageScanRequest,
     SummaryDeviceItem,
     SummaryResponse,
 )
 from usb_analyzer.api.security import (
+    DEFAULT_CONTENT_SECURITY_POLICY,
     SESSION_COOKIE_NAME,
+    WS_CLOSE_POLICY_VIOLATION,
+    HostValidationMiddleware,
+    LaunchTicketStore,
     SlidingWindowRateLimiter,
+    api_token_fingerprint,
     attach_security_headers,
     authenticate_http_request,
     authenticate_websocket_connection,
-    create_session_tokens,
+    build_content_security_policy,
+    close_websocket_at_session_expiry,
+    compute_inline_script_hashes,
+    decode_session_cookie,
+    is_allowed_origin,
+    issue_session,
     load_api_token,
+    renew_session,
+    request_has_valid_api_token,
+    set_session_cookie,
     validate_request_origin_and_fetch_metadata,
     validate_websocket_origin,
 )
@@ -90,10 +106,21 @@ logger = logging.getLogger(__name__)
 
 
 class ConnectionManager:
-    """Manages active authenticated WebSocket telemetry streaming clients."""
+    """Manages active authenticated WebSocket telemetry streaming clients.
 
-    def __init__(self) -> None:
+    ``broadcast`` sends to all clients concurrently with a per-send timeout, so one slow or
+    stalled client can never block delivery to the others; clients that time out or error are
+    dropped and closed in the background.
+    """
+
+    SEND_TIMEOUT_SECONDS = 2.0
+
+    def __init__(self, *, send_timeout_seconds: float | None = None) -> None:
         self.active_connections: list[WebSocket] = []
+        self.send_timeout_seconds = (
+            float(send_timeout_seconds) if send_timeout_seconds is not None else self.SEND_TIMEOUT_SECONDS
+        )
+        self._background_closers: set[asyncio.Task[None]] = set()
 
     def register(self, websocket: WebSocket) -> None:
         if websocket not in self.active_connections:
@@ -110,12 +137,28 @@ class ConnectionManager:
     def clear(self) -> None:
         self.active_connections.clear()
 
+    async def _send_one(self, connection: WebSocket, message: dict[str, Any]) -> None:
+        await asyncio.wait_for(connection.send_json(message), timeout=self.send_timeout_seconds)
+
+    async def _close_dropped(self, connection: WebSocket) -> None:
+        with suppress(Exception):
+            await asyncio.wait_for(connection.close(code=1011, reason="Client too slow"), timeout=1.0)
+
     async def broadcast(self, message: dict[str, Any]) -> None:
-        for connection in list(self.active_connections):
-            try:
-                await connection.send_json(message)
-            except (WebSocketDisconnect, RuntimeError, OSError, ValueError):
+        targets = list(self.active_connections)
+        if not targets:
+            return
+        results = await asyncio.gather(
+            *(self._send_one(connection, message) for connection in targets),
+            return_exceptions=True,
+        )
+        for connection, result in zip(targets, results, strict=True):
+            if isinstance(result, BaseException):
                 self.disconnect(connection)
+                if isinstance(result, TimeoutError):
+                    closer = asyncio.ensure_future(self._close_dropped(connection))
+                    self._background_closers.add(closer)
+                    closer.add_done_callback(self._background_closers.discard)
 
 
 class _ApiScanEventSink:
@@ -157,7 +200,7 @@ class ApiRuntime:
         self.current_policy_mode = self.whitelist_store.get_policy_mode() or PolicyMode(settings.policy_mode)
         self.policy_engine = PolicyEngine(
             store=self.whitelist_store,
-            blocker=get_platform_blocker(dry_run=bool(os.environ.get("PYTEST_CURRENT_TEST"))),
+            blocker=get_platform_blocker(dry_run=bool(settings.enforcement_dry_run)),
             mode=self.current_policy_mode,
             protect_initial_console_hid=settings.console_hid_self_protect,
         )
@@ -172,6 +215,9 @@ class ApiRuntime:
         )
         self.ws_manager = ConnectionManager()
         self.rate_limiter = SlidingWindowRateLimiter(max_requests=60, window_seconds=60.0)
+        # Separate budget for /auth/* so auth traffic cannot starve (or be starved by) other buckets.
+        self.auth_rate_limiter = SlidingWindowRateLimiter(max_requests=30, window_seconds=60.0)
+        self.launch_tickets = LaunchTicketStore()
         self.inventory_service: Any = None
         self.main_event_loop: asyncio.AbstractEventLoop | None = None
         self._cached_av_probe: tuple[float, dict[str, Any]] | None = None
@@ -306,7 +352,7 @@ def get_connected_usb_devices(runtime: ApiRuntime | None = None) -> dict[str, Us
 
 def get_mounted_usb_volumes(runtime: ApiRuntime | None = None) -> list[tuple[str, Path]]:
     """Independently discover mounted removable USB storage volume paths from OS hardware inventory."""
-    active_rt = runtime if runtime is not None else getattr(app.state, "runtime", None)
+    active_rt = runtime if runtime is not None else _built_default_runtime()
     devs = get_connected_usb_devices(active_rt)
     mounted: list[tuple[str, Path]] = []
     seen_paths: set[Path] = set()
@@ -455,9 +501,15 @@ _RL_POLICY_MODE = _rate_limit("policy.mode")
 def create_app(
     custom_settings: Settings | None = None,
     *,
+    console_logging: bool = True,
     _is_default_runtime: bool = False,
 ) -> FastAPI:
-    """Create and configure a FastAPI application instance with lifecycle & security controls."""
+    """Create and configure a FastAPI application instance with lifecycle & security controls.
+
+    Usable as an ASGI factory: ``uvicorn --factory usb_analyzer.api.main:create_app``.
+    ``console_logging`` controls whether the lifespan also logs to stderr (explicit argument;
+    there is no implicit test-environment detection).
+    """
     resolved_settings = custom_settings or get_settings()
     runtime = ApiRuntime(resolved_settings, is_default_runtime=_is_default_runtime)
     register_notification_handler(runtime.dispatch_in_app_notification)
@@ -469,7 +521,7 @@ def create_app(
             "usb-analyzer-api",
             log_dir=rt.settings.log_dir,
             level=rt.settings.log_level,
-            console=not bool(os.environ.get("PYTEST_CURRENT_TEST")),
+            console=bool(getattr(fastapi_app.state, "console_logging", True)),
         )
         load_api_token(rt.settings)
 
@@ -520,19 +572,47 @@ def create_app(
         lifespan=lifespan,
     )
     fastapi_app.state.runtime = runtime
-
-    @fastapi_app.middleware("http")
-    async def security_headers_and_origin_guard(request: Request, call_next: Any) -> Response:
-        origin_error = validate_request_origin_and_fetch_metadata(request, settings=resolved_settings)
-        if origin_error is not None:
-            denied = JSONResponse({"detail": origin_error}, status_code=403)
-            return attach_security_headers(denied)
-
-        response: Response = await call_next(request)
-        return attach_security_headers(response)
+    fastapi_app.state.console_logging = console_logging
 
     dist_directory = Path(__file__).parent / "static" / "dist"
     assets_directory = dist_directory / "assets"
+    dist_index_path = dist_directory / "index.html"
+    csp_cache: dict[str, Any] = {"key": None, "value": DEFAULT_CONTENT_SECURITY_POLICY}
+
+    def _current_settings() -> Settings:
+        # Read through the live runtime so reconfiguration (tests) is honored.
+        return cast(ApiRuntime, fastapi_app.state.runtime).settings
+
+    def _content_security_policy() -> str:
+        """CSP allowing the built SPA's inline bootstrap script(s) by SHA-256 hash only."""
+        try:
+            st = dist_index_path.stat()
+        except OSError:
+            return DEFAULT_CONTENT_SECURITY_POLICY
+        key = (st.st_mtime_ns, st.st_size)
+        if csp_cache["key"] != key:
+            try:
+                html = dist_index_path.read_text(encoding="utf-8")
+            except OSError:
+                return DEFAULT_CONTENT_SECURITY_POLICY
+            csp_cache["value"] = build_content_security_policy(compute_inline_script_hashes(html))
+            csp_cache["key"] = key
+        return str(csp_cache["value"])
+
+    @fastapi_app.middleware("http")
+    async def security_headers_and_origin_guard(request: Request, call_next: Any) -> Response:
+        csp = _content_security_policy()
+        origin_error = validate_request_origin_and_fetch_metadata(request, settings=_current_settings())
+        if origin_error is not None:
+            denied = JSONResponse({"detail": origin_error}, status_code=403)
+            return attach_security_headers(denied, content_security_policy=csp)
+
+        response: Response = await call_next(request)
+        return attach_security_headers(response, content_security_policy=csp)
+
+    # Added last => outermost: exact Host validation (DNS rebinding) runs before anything else,
+    # for HTTP (421) and WebSocket (close 1008) alike.
+    fastapi_app.add_middleware(HostValidationMiddleware, settings_provider=_current_settings)
 
     if assets_directory.is_dir():
         fastapi_app.mount("/assets", StaticFiles(directory=assets_directory), name="assets")
@@ -571,29 +651,97 @@ def create_app(
             integrity=integrity_msg,
         )
 
-    @fastapi_app.get(f"{prefix}/auth/session", response_model=SessionBootstrapResponse)
-    def bootstrap_auth_session(
+    def _reject_cross_site(request: Request) -> None:
+        if request.headers.get("sec-fetch-site", "").strip().lower() == "cross-site":
+            raise HTTPException(status_code=403, detail="Cross-site session requests are forbidden")
+
+    session_required_detail = (
+        "Session required: open USB Analyzer from its launcher (or run `usb-analyzer open`)."
+    )
+
+    @fastapi_app.post(f"{prefix}/auth/launch-ticket", response_model=LaunchTicketResponse)
+    def create_launch_ticket(request: Request, rt: RuntimeDep) -> LaunchTicketResponse:
+        """Mint a single-use dashboard launch ticket. Requires the local API token (never a cookie)."""
+        _reject_cross_site(request)
+        rt.auth_rate_limiter.check("auth.launch_ticket", _client_key(request))
+        cfg = rt.settings
+        if cfg.auth_enabled and not request_has_valid_api_token(request, cfg):
+            raise HTTPException(
+                status_code=401,
+                detail="Unauthorized: launch tickets require X-API-Token or Authorization Bearer token.",
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+        ticket, expires_in = rt.launch_tickets.issue(
+            ttl_seconds=int(cfg.launch_ticket_ttl_seconds),
+            binding=api_token_fingerprint(cfg),
+        )
+        return LaunchTicketResponse(
+            ticket=ticket,
+            expires_in=expires_in,
+            dashboard_url=f"http://127.0.0.1:{cfg.api_port}/#launch={ticket}",
+        )
+
+    @fastapi_app.post(f"{prefix}/auth/session", response_model=SessionBootstrapResponse)
+    def create_auth_session(
         request: Request,
         response: Response,
         rt: RuntimeDep,
+        payload: SessionCreateRequest | None = None,
     ) -> SessionBootstrapResponse:
-        sec_fetch_site = request.headers.get("sec-fetch-site", "").strip().lower()
-        if sec_fetch_site == "cross-site":
-            raise HTTPException(status_code=403, detail="Cross-site session bootstrap forbidden")
-        cookie_val, csrf_token = create_session_tokens(rt.settings)
-        ttl_seconds = max(60, int(getattr(rt.settings, "session_token_ttl_seconds", 3600)))
-        response.set_cookie(
-            key=SESSION_COOKIE_NAME,
-            value=cookie_val,
-            httponly=True,
-            samesite="lax",
-            path="/",
-            max_age=ttl_seconds,
-            secure=False,
-        )
+        """Issue (or renew) a browser session per contract C2.
+
+        Accepted proofs, in order: a launch ticket (if one is presented it must be valid — no
+        fallback), the API token, or a valid unexpired session cookie with an allowed ``Origin``
+        (renewal: new session id, original issue time, bounded by the absolute lifetime).
+        """
+        _reject_cross_site(request)
+        rt.auth_rate_limiter.check("auth.session", _client_key(request))
+        cfg = rt.settings
+
+        issued = None
+        if not cfg.auth_enabled:
+            issued = issue_session(cfg)
+        elif payload is not None and payload.launch_ticket is not None:
+            if not rt.launch_tickets.consume(payload.launch_ticket, binding=api_token_fingerprint(cfg)):
+                raise HTTPException(
+                    status_code=401,
+                    detail="Launch ticket is invalid, expired, or already used. " + session_required_detail,
+                )
+            issued = issue_session(cfg)
+        elif request_has_valid_api_token(request, cfg):
+            issued = issue_session(cfg)
+        else:
+            claims = decode_session_cookie(request.cookies.get(SESSION_COOKIE_NAME), cfg)
+            origin = request.headers.get("origin")
+            if claims is not None and origin is not None and is_allowed_origin(origin, settings=cfg):
+                issued = renew_session(claims, cfg)
+
+        if issued is None:
+            raise HTTPException(status_code=401, detail=session_required_detail)
+
+        set_session_cookie(response, issued)
         return SessionBootstrapResponse(
-            csrf_token=csrf_token,
-            auth_enabled=rt.settings.auth_enabled,
+            csrf_token=issued.csrf_token,
+            auth_enabled=cfg.auth_enabled,
+            expires_at=issued.expires_at,
+            absolute_expires_at=issued.absolute_expires_at,
+        )
+
+    @fastapi_app.get(f"{prefix}/auth/session", response_model=SessionStatusResponse)
+    def get_auth_session_status(request: Request, rt: RuntimeDep) -> SessionStatusResponse:
+        """Read-only session probe. Never mints or returns credentials (fix for NEW-01)."""
+        _reject_cross_site(request)
+        cfg = rt.settings
+        if not cfg.auth_enabled:
+            return SessionStatusResponse(authenticated=True, auth_enabled=False)
+        claims = decode_session_cookie(request.cookies.get(SESSION_COOKIE_NAME), cfg)
+        if claims is None:
+            return SessionStatusResponse(authenticated=False, auth_enabled=True)
+        return SessionStatusResponse(
+            authenticated=True,
+            auth_enabled=True,
+            expires_at=claims.expires_at,
+            absolute_expires_at=claims.absolute_expires_at,
         )
 
     @fastapi_app.get(f"{prefix}/capabilities", response_model=SystemCapabilities)
@@ -675,13 +823,23 @@ def create_app(
     @fastapi_app.websocket(f"{prefix}/ws/telemetry")
     async def websocket_telemetry_endpoint(websocket: WebSocket) -> None:
         rt: ApiRuntime = websocket.app.state.runtime
+        # Host + Origin + Fetch Metadata policy failure => 1008 (contract C2), before accept().
         if not validate_websocket_origin(websocket, settings=rt.settings):
-            await websocket.close(code=1008, reason="Origin rejected")
+            await websocket.close(code=WS_CLOSE_POLICY_VIOLATION, reason="Origin or Host rejected")
             return
 
         await websocket.accept()
-        if not await authenticate_websocket_connection(websocket, rt.settings):
+        # Authentication failure => 4401 (closed inside authenticate_websocket_connection).
+        principal = await authenticate_websocket_connection(websocket, rt.settings)
+        if principal is None:
             return
+
+        expiry_watchdog: asyncio.Task[None] | None = None
+        if principal.expires_at is not None:
+            # Cookie sessions must not outlive their expiry on a long-lived socket.
+            expiry_watchdog = asyncio.create_task(
+                close_websocket_at_session_expiry(websocket, principal.expires_at)
+            )
 
         rt.main_event_loop = asyncio.get_running_loop()
         rt.ws_manager.register(websocket)
@@ -697,10 +855,14 @@ def create_app(
                 data = await websocket.receive_text()
                 if data == "ping":
                     await websocket.send_text("pong")
-        except (WebSocketDisconnect, RuntimeError, OSError):
+        except (WebSocketDisconnect, RuntimeError, OSError, KeyError):
             pass
         finally:
             rt.ws_manager.disconnect(websocket)
+            if expiry_watchdog is not None:
+                expiry_watchdog.cancel()
+                with suppress(asyncio.CancelledError, Exception):
+                    await expiry_watchdog
 
     @fastapi_app.get(f"{prefix}/events", response_model=list[DeviceEvent])
     async def list_events(
@@ -1754,16 +1916,83 @@ def create_app(
     return fastapi_app
 
 
-app = create_app(_is_default_runtime=True)
-_default_runtime: ApiRuntime = app.state.runtime
-settings = _default_runtime.settings
-event_store = _default_runtime.event_store
-whitelist_store = _default_runtime.whitelist_store
-current_policy_mode = _default_runtime.current_policy_mode
-policy_engine = _default_runtime.policy_engine
-quarantine_vault = _default_runtime.quarantine_vault
-storage_scan_service = _default_runtime.storage_scan_service
-ws_manager = _default_runtime.ws_manager
+# ---------------------------------------------------------------------------
+# Default application (lazy)
+# ---------------------------------------------------------------------------
+# Importing this module has no side effects: the default app/runtime (database handles, token
+# bootstrap) is built on first access of ``app`` (or any of the module-level runtime aliases
+# below) via PEP 562 ``__getattr__``. Supported entry points:
+#   uvicorn usb_analyzer.api.main:app                       (default app, built on first access)
+#   uvicorn --factory usb_analyzer.api.main:create_app      (fresh, independent app per call)
+# The module-level aliases (``settings``, ``event_store``, ...) are kept for tests and for the
+# ``_active_*`` helpers so monkeypatching them keeps working; ``reconfigure_for_tests`` rebinds
+# them to isolated per-test paths.
+app: FastAPI
+_default_runtime: ApiRuntime
+settings: Settings
+event_store: EventStore
+whitelist_store: WhitelistStore
+current_policy_mode: PolicyMode
+policy_engine: PolicyEngine
+quarantine_vault: QuarantineVault
+storage_scan_service: StorageScanService
+ws_manager: ConnectionManager
+
+_LAZY_DEFAULT_EXPORTS = frozenset(
+    {
+        "app",
+        "_default_runtime",
+        "settings",
+        "event_store",
+        "whitelist_store",
+        "current_policy_mode",
+        "policy_engine",
+        "quarantine_vault",
+        "storage_scan_service",
+        "ws_manager",
+    }
+)
+_default_app_lock = threading.RLock()
+
+
+def _bind_default_runtime(runtime: ApiRuntime) -> None:
+    module_globals = globals()
+    module_globals["_default_runtime"] = runtime
+    module_globals["settings"] = runtime.settings
+    module_globals["event_store"] = runtime.event_store
+    module_globals["whitelist_store"] = runtime.whitelist_store
+    module_globals["current_policy_mode"] = runtime.current_policy_mode
+    module_globals["policy_engine"] = runtime.policy_engine
+    module_globals["quarantine_vault"] = runtime.quarantine_vault
+    module_globals["storage_scan_service"] = runtime.storage_scan_service
+    module_globals["ws_manager"] = runtime.ws_manager
+
+
+def _built_default_runtime() -> ApiRuntime | None:
+    """Return the default runtime if the default app has been built, without building it."""
+    return cast("ApiRuntime | None", globals().get("_default_runtime"))
+
+
+def get_default_app() -> FastAPI:
+    """Return the process-wide default app, building it (once, thread-safely) on first use."""
+    module_globals = globals()
+    existing = module_globals.get("app")
+    if existing is not None:
+        return cast(FastAPI, existing)
+    with _default_app_lock:
+        existing = module_globals.get("app")
+        if existing is None:
+            existing = create_app(_is_default_runtime=True)
+            _bind_default_runtime(existing.state.runtime)
+            module_globals["app"] = existing
+    return cast(FastAPI, existing)
+
+
+def __getattr__(name: str) -> Any:
+    if name in _LAZY_DEFAULT_EXPORTS:
+        get_default_app()
+        return globals()[name]
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def reconfigure_for_tests(
@@ -1772,16 +2001,10 @@ def reconfigure_for_tests(
     token_path: Path | str,
 ) -> None:
     """Re-bind the module-level FastAPI app and stores cleanly to isolated per-test paths."""
-    global settings, event_store, whitelist_store, current_policy_mode
-    global policy_engine, quarantine_vault, storage_scan_service, ws_manager, _default_runtime
-
     clear_settings_cache()
     resolved_data_dir = Path(data_dir)
     resolved_db_path = Path(db_path)
     resolved_token_path = Path(token_path)
-
-    _default_runtime.close()
-    clear_notification_handlers()
 
     new_settings = Settings(
         data_dir=resolved_data_dir,
@@ -1791,16 +2014,21 @@ def reconfigure_for_tests(
         spool_dir=resolved_data_dir / "spool",
         auth_token_path=resolved_token_path,
     )
-    new_runtime = ApiRuntime(new_settings, is_default_runtime=True)
-    app.state.runtime = new_runtime
-    _default_runtime = new_runtime
 
-    settings = new_runtime.settings
-    event_store = new_runtime.event_store
-    whitelist_store = new_runtime.whitelist_store
-    current_policy_mode = new_runtime.current_policy_mode
-    policy_engine = new_runtime.policy_engine
-    quarantine_vault = new_runtime.quarantine_vault
-    storage_scan_service = new_runtime.storage_scan_service
-    ws_manager = new_runtime.ws_manager
-    register_notification_handler(new_runtime.dispatch_in_app_notification)
+    with _default_app_lock:
+        module_globals = globals()
+        previous = _built_default_runtime()
+        if previous is not None:
+            previous.close()
+        clear_notification_handlers()
+
+        if module_globals.get("app") is None:
+            built = create_app(new_settings, _is_default_runtime=True)
+            module_globals["app"] = built
+            _bind_default_runtime(built.state.runtime)
+            return
+
+        new_runtime = ApiRuntime(new_settings, is_default_runtime=True)
+        module_globals["app"].state.runtime = new_runtime
+        _bind_default_runtime(new_runtime)
+        register_notification_handler(new_runtime.dispatch_in_app_notification)

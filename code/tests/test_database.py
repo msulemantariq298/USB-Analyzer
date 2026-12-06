@@ -392,7 +392,7 @@ def test_schema_v3_downgrade_guard_clean_backup_and_batch_ingest(tmp_path: Path)
 
     db_path = tmp_path / "v3.db"
     store = EventStore(db_path)
-    assert store.get_schema_version() == 3
+    assert store.get_schema_version() == SCHEMA_VERSION
 
     batch = [
         DeviceEvent(

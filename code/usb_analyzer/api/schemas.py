@@ -11,8 +11,35 @@ from usb_analyzer.policy.models import PolicyMode
 
 
 class SessionBootstrapResponse(BaseModel):
+    """Returned by ``POST /auth/session`` when a session cookie is issued or renewed."""
+
     csrf_token: str
     auth_enabled: bool
+    expires_at: int | None = None
+    absolute_expires_at: int | None = None
+
+
+class SessionCreateRequest(BaseModel):
+    """Body of ``POST /auth/session``; ``launch_ticket`` comes from the ``#launch=`` fragment."""
+
+    launch_ticket: str | None = Field(default=None, max_length=512)
+
+
+class SessionStatusResponse(BaseModel):
+    """Read-only ``GET /auth/session`` probe. Never carries credentials."""
+
+    authenticated: bool
+    auth_enabled: bool
+    expires_at: int | None = None
+    absolute_expires_at: int | None = None
+
+
+class LaunchTicketResponse(BaseModel):
+    """Single-use dashboard launch ticket minted with the local API token."""
+
+    ticket: str
+    expires_in: int
+    dashboard_url: str
 
 
 class HealthResponse(BaseModel):

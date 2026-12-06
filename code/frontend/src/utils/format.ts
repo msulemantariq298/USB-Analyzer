@@ -182,9 +182,25 @@ export function formatEventReason(ev: DeviceEvent): string {
     return String(det.error ?? det.summary ?? "Storage scan failed");
   }
   if (ev.event_type === "device.connected" && ev.severity === "info" && !det.reason) {
-    return "Standard peripheral verified";
+    return NO_ANOMALY_REASON;
   }
-  return String(det.reason ?? det.summary ?? det.threat_type ?? "Standard peripheral verified");
+  return String(det.reason ?? det.summary ?? det.threat_type ?? NO_ANOMALY_REASON);
+}
+
+/** No verification step proves a peripheral is "verified"; only that nothing was detected. */
+export const NO_ANOMALY_REASON = "Standard peripheral — no anomalies detected";
+
+/** Same text the legacy backend summary emits for devices with no findings. */
+export function formatDeviceReason(reason: string): string {
+  return reason === "Standard peripheral verified" ? NO_ANOMALY_REASON : reason;
+}
+
+export function prefersReducedMotion(): boolean {
+  try {
+    return window.matchMedia?.("(prefers-reduced-motion: reduce)").matches ?? false;
+  } catch {
+    return false;
+  }
 }
 
 export function getCapabilityPresentation(status: CapabilityState): {

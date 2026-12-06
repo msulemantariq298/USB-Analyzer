@@ -20,6 +20,20 @@ def _auth_headers() -> dict[str, str]:
     return {"X-API-Token": load_api_token(api_main.settings)}
 
 
+def _bootstrap_browser_session(client: TestClient) -> dict[str, Any]:
+    """Contract C2: mint a launch ticket with the API token, then redeem it for a session."""
+    ticket_resp = client.post("/api/v1/auth/launch-ticket", headers=_auth_headers())
+    assert ticket_resp.status_code == 200
+    ticket = ticket_resp.json()["ticket"]
+    sess_resp = client.post(
+        "/api/v1/auth/session",
+        json={"launch_ticket": ticket},
+        headers={"Origin": "http://testserver"},
+    )
+    assert sess_resp.status_code == 200
+    return {"response": sess_resp, "data": sess_resp.json()}
+
+
 def test_health_security_headers_and_favicon() -> None:
     client = TestClient(api_main.app)
 
@@ -84,9 +98,12 @@ def test_origin_and_fetch_metadata_validation() -> None:
         == 403
     )
 
-    for good_origin in ("http://127.0.0.1:8000", "http://localhost:5173", "http://testserver"):
+    for good_origin in ("http://127.0.0.1:8000", "http://testserver"):
         ok_resp = client.get("/api/v1/health", headers={"Origin": good_origin})
         assert ok_resp.status_code == 200
+
+    # Vite dev origins are no longer implicitly trusted (only with allow_dev_origins=True)
+    assert client.get("/api/v1/health", headers={"Origin": "http://localhost:5173"}).status_code == 403
 
 
 def test_authentication_enforced_across_mutating_and_sensitive_routes() -> None:
@@ -134,17 +151,26 @@ def test_authentication_enforced_across_mutating_and_sensitive_routes() -> None:
     for resp in unauth_calls:
         assert resp.status_code == 401
 
-    # Session bootstrap sets HttpOnly SameSite=Lax cookie + returns CSRF token
-    sess_resp = client.get("/api/v1/auth/session", headers={"Origin": "http://testserver"})
-    assert sess_resp.status_code == 200
-    sess_data = sess_resp.json()
+    # Anonymous GET /auth/session is a read-only probe: no cookie, no CSRF token (NEW-01)
+    probe = client.get("/api/v1/auth/session", headers={"Origin": "http://testserver"})
+    assert probe.status_code == 200
+    assert probe.json()["authenticated"] is False
+    assert "csrf_token" not in probe.json()
+    assert "set-cookie" not in probe.headers
+    assert client.post("/api/v1/auth/session", headers={"Origin": "http://testserver"}).status_code == 401
+
+    # Launch-ticket bootstrap sets HttpOnly SameSite=Strict cookie + returns CSRF token
+    boot = _bootstrap_browser_session(client)
+    sess_resp = boot["response"]
+    sess_data = boot["data"]
     assert sess_data["auth_enabled"] is True
     csrf_token = sess_data["csrf_token"]
     assert len(csrf_token) >= 32
     assert SESSION_COOKIE_NAME in sess_resp.cookies
     set_cookie_header = sess_resp.headers["set-cookie"].lower()
     assert "httponly" in set_cookie_header
-    assert "samesite=lax" in set_cookie_header
+    assert "samesite=strict" in set_cookie_header
+    assert "path=/" in set_cookie_header
     assert "max-age=" in set_cookie_header
 
     # Cookie alone without X-CSRF-Token is rejected
@@ -316,7 +342,7 @@ def test_websocket_telemetry_security_and_streaming() -> None:
         ws.send_json({"type": "auth", "token": "wrong-token"})
         with pytest.raises(WebSocketDisconnect) as exc_info:
             ws.receive_text()
-        assert exc_info.value.code == 1008
+        assert exc_info.value.code == 4401
 
     # 4. First-frame JSON auth succeeds
     with client.websocket_connect(
@@ -330,9 +356,8 @@ def test_websocket_telemetry_security_and_streaming() -> None:
         ws.send_text("ping")
         assert ws.receive_text() == "pong"
 
-    # 5. Session cookie from /auth/session authenticates WebSocket cleanly
-    sess = client.get("/api/v1/auth/session", headers={"Origin": "http://testserver"})
-    assert sess.status_code == 200
+    # 5. Session cookie from the launch-ticket bootstrap authenticates WebSocket cleanly
+    _bootstrap_browser_session(client)
     with client.websocket_connect(
         "/api/v1/ws/telemetry",
         headers={"origin": "http://testserver"},
@@ -731,7 +756,8 @@ def test_origin_port_gating_testserver_production_flag_and_session_expiry(
     assert is_allowed_origin("http://127.0.0.1", server_port=8000) is False
     assert is_allowed_origin("https://localhost", server_port=8000) is False
     assert is_allowed_origin("http://127.0.0.1:31337", server_port=8000) is False
-    assert is_allowed_origin("http://localhost:5173", server_port=8000) is True
+    assert is_allowed_origin("http://localhost:5173", server_port=8000) is False
+    assert is_allowed_origin("http://localhost:5173", server_port=8000, allow_dev_origins=True) is True
 
     short_settings = Settings(
         data_dir=api_main.settings.data_dir,

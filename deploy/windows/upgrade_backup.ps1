@@ -1,11 +1,18 @@
 <#
 .SYNOPSIS
-    Create and verify an online SQLite backup before running schema migrations or upgrades.
+    Create and verify a consistent SQLite backup before running schema migrations or upgrades.
 
 .DESCRIPTION
-    Uses usb_analyzer.core.database.DatabaseBackupManager (sqlite3.Connection.backup())
-    to safely snapshot a live WAL-mode SQLite database, prints PRAGMA integrity_check and
-    PRAGMA user_version before and after backup, and optionally runs schema migrations.
+    Order of operations (safe upgrade):
+      1. (-StopServices) stop the Scheduled Tasks and all USB Analyzer processes - no writers.
+      2. WAL checkpoint + sqlite3 backup API into <DataDir>\backups\usb_analyzer_pre_upgrade_<UTC>.db,
+         then PRAGMA integrity_check / user_version on the copy (deploy\common\deploy_helpers.py,
+         stdlib only, independent of the application version being replaced).
+      3. (-RunMigrations) open the live database with the installed code so schema migrations run,
+         and verify integrity + the event hash chain.
+
+    -UseLocalAppData resolves the interactive user's %LOCALAPPDATA%\USBAnalyzer, not the elevated
+    administrator's profile (UAC account mismatch).
 #>
 
 [CmdletBinding()]
@@ -14,155 +21,119 @@ param(
     [string]$PythonPath,
     [string]$DataDir,
     [switch]$UseLocalAppData,
+    [string]$TaskUser,
     [string]$DatabasePath,
     [string]$BackupDir,
     [switch]$RunMigrations,
-    [switch]$AllowMissing
+    [switch]$AllowMissing,
+    [switch]$StopServices,
+    [string]$LogPath
 )
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
-
-function Resolve-PythonExecutable {
-    param(
-        [string]$ExplicitPath,
-        [string]$RootPath
-    )
-    if ($ExplicitPath) {
-        if (-not (Test-Path -LiteralPath $ExplicitPath -PathType Leaf)) {
-            throw "Specified -PythonPath does not exist: $ExplicitPath"
-        }
-        return (Resolve-Path -LiteralPath $ExplicitPath).Path
-    }
-
-    $candidates = @(
-        (Join-Path $RootPath "code\.venv\Scripts\python.exe"),
-        (Join-Path $RootPath "venv\Scripts\python.exe"),
-        (Join-Path $RootPath ".venv\Scripts\python.exe")
-    )
-    foreach ($candidate in $candidates) {
-        if (Test-Path -LiteralPath $candidate -PathType Leaf) {
-            return (Resolve-Path -LiteralPath $candidate).Path
-        }
-    }
-    throw "No virtual environment python.exe found. Checked: $($candidates -join ', ')"
-}
+Import-Module (Join-Path $PSScriptRoot "UsbAnalyzerDeploy.psm1") -Force
 
 $scriptRepoRoot = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
-$resolvedRepoRoot = if ($RepoRoot) {
-    (Resolve-Path -LiteralPath $RepoRoot).Path
-} else {
-    (Resolve-Path -LiteralPath $scriptRepoRoot).Path
-}
-
-$codeDir = Join-Path $resolvedRepoRoot "code"
-if (-not (Test-Path -LiteralPath (Join-Path $codeDir "pyproject.toml") -PathType Leaf)) {
+$resolvedRepoRoot = if ($RepoRoot) { (Resolve-Path -LiteralPath $RepoRoot).Path } else { (Resolve-Path -LiteralPath $scriptRepoRoot).Path }
+$layout = Get-UALayout -AppDir $resolvedRepoRoot
+if (-not (Test-Path -LiteralPath $layout.Pyproject -PathType Leaf)) {
     Write-Error "Invalid repository root '$resolvedRepoRoot': missing code\pyproject.toml."
     exit 1
 }
 
-$resolvedPython = Resolve-PythonExecutable -ExplicitPath $PythonPath -RootPath $resolvedRepoRoot
-
-$env:PYTHONPATH = $codeDir
-if ($DataDir) {
-    $env:USB_ANALYZER_DATA_DIR = [System.IO.Path]::GetFullPath($DataDir)
-} elseif ($UseLocalAppData) {
-    $localApp = if ($env:LOCALAPPDATA) { $env:LOCALAPPDATA } else { Join-Path $env:USERPROFILE "AppData\Local" }
-    $env:USB_ANALYZER_DATA_DIR = [System.IO.Path]::GetFullPath((Join-Path $localApp "USBAnalyzer"))
+$candidates = @()
+if ($PythonPath) { $candidates += $PythonPath }
+$candidates += @($layout.VenvPython, (Join-Path $layout.AppDir "venv\Scripts\python.exe"), (Join-Path $layout.AppDir ".venv\Scripts\python.exe"))
+$resolvedPython = $candidates | Where-Object { $_ -and (Test-Path -LiteralPath $_ -PathType Leaf) } | Select-Object -First 1
+if (-not $resolvedPython) {
+    Write-Error "No virtual environment python.exe found. Checked: $($candidates -join ', ')"
+    exit 1
 }
-if ($DatabasePath) {
-    $env:USB_ANALYZER_DATABASE_PATH = [System.IO.Path]::GetFullPath($DatabasePath)
+
+$target = $null
+if ($UseLocalAppData -and -not $DataDir) {
+    $target = Resolve-UATargetUser -TaskUser $TaskUser -LogPath $LogPath
+}
+$resolvedDataDir = if ($DataDir -or $UseLocalAppData) {
+    Resolve-UADataDir -AppDir $layout.AppDir -DataDir $DataDir -UseLocalAppData:$UseLocalAppData -Target $target
+} else {
+    # Same resolution the application uses (USB_ANALYZER_DATA_DIR, .env files, defaults).
+    $env:PYTHONPATH = $layout.CodeDir
+    $previous = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    $resolvedFromApp = & $resolvedPython -c "from usb_analyzer.core.config import get_settings; print(get_settings().data_dir)" 2>$null
+    $ErrorActionPreference = $previous
+    if ($LASTEXITCODE -ne 0 -or -not $resolvedFromApp) { throw "Could not resolve the data directory from application settings." }
+    ([string]($resolvedFromApp | Select-Object -Last 1)).Trim()
+}
+$paths = Get-UADataPaths -DataDir $resolvedDataDir
+$dbPath = if ($DatabasePath) { [System.IO.Path]::GetFullPath($DatabasePath) } else { $paths.DatabasePath }
+$resolvedBackupDir = if ($BackupDir) { [System.IO.Path]::GetFullPath($BackupDir) } else { $paths.BackupsDir }
+
+if ($StopServices) {
+    if (-not (Test-UAIsAdministrator)) {
+        Write-Error "-StopServices requires an elevated prompt (Scheduled Tasks run elevated)."
+        exit 1
+    }
+    Stop-UARuntime -AppDir $layout.AppDir -LogPath $LogPath | Out-Null
 }
 
 $timestamp = (Get-Date).ToUniversalTime().ToString("yyyyMMdd_HHmmss")
-$resolvedBackupDir = if ($BackupDir) { [System.IO.Path]::GetFullPath($BackupDir) } else { "" }
+$dest = Join-Path $resolvedBackupDir "usb_analyzer_pre_upgrade_$timestamp.db"
+$backupArgs = @("backup-db", "--db", $dbPath, "--dest", $dest)
+if ($AllowMissing) { $backupArgs += "--allow-missing" }
+$backup = Invoke-UAHelper -Python $resolvedPython -Helper $layout.Helper -Arguments $backupArgs
+Write-UALog -LogPath $LogPath -Message "[BACKUP] $($backup.Raw)"
+if ($backup.ExitCode -ne 0) {
+    Write-Error "Pre-upgrade backup failed (exit $($backup.ExitCode)); nothing was migrated."
+    exit $backup.ExitCode
+}
+if ($target -and -not $target.IsCurrent) {
+    Grant-UATargetUserAccess -Path $resolvedBackupDir -Target $target -LogPath $LogPath
+}
 
-$backupScript = @'
+if ($RunMigrations -and (Test-Path -LiteralPath $dbPath -PathType Leaf)) {
+    Set-UAProcessEnvironment -Paths $paths -CodeDir $layout.CodeDir
+    $env:USB_ANALYZER_DATABASE_PATH = $dbPath
+    $migrateScript = @'
 import json
-import os
 import sys
-from pathlib import Path
 
 from usb_analyzer.core.config import clear_settings_cache, get_settings
-from usb_analyzer.core.database import DatabaseBackupManager, EventStore
+from usb_analyzer.core.database import EventStore
 
 clear_settings_cache()
 cfg = get_settings()
-db_path = cfg.database_path
-allow_missing = os.environ.get("USB_ANALYZER_BACKUP_ALLOW_MISSING") == "1"
-run_migrations = os.environ.get("USB_ANALYZER_BACKUP_RUN_MIGRATIONS") == "1"
-custom_backup_dir = os.environ.get("USB_ANALYZER_BACKUP_DIR", "").strip()
-stamp = os.environ.get("USB_ANALYZER_BACKUP_STAMP", "manual")
-
-if not db_path.exists():
-    msg = f"Source SQLite database does not exist: {db_path}"
-    if allow_missing:
-        print(f"[INFO] {msg} (-AllowMissing set; skipping backup).")
-        sys.exit(0)
-    print(f"[ERROR] {msg}", file=sys.stderr)
-    sys.exit(1)
-
-mgr = DatabaseBackupManager(db_path)
-pre_check = mgr.verify_database()
-print("[PRE-BACKUP] ", json.dumps({
-    "path": pre_check["path"],
-    "PRAGMA integrity_check": pre_check["integrity"],
-    "PRAGMA user_version": pre_check["schema_version"],
-    "ok": pre_check["ok"],
+store = EventStore(cfg.database_path)
+ok, integrity = store.integrity_check()
+version = store.get_schema_version()
+chain = store.verify_chain()
+print("[MIGRATED]   ", json.dumps({
+    "path": str(cfg.database_path),
+    "PRAGMA integrity_check": integrity,
+    "PRAGMA user_version": version,
+    "hash_chain_valid": chain["valid"],
+    "checked_events": chain["checked_count"],
+    "ok": ok and chain["valid"],
 }))
-if not pre_check["ok"]:
-    print(f"[ERROR] Source database failed integrity_check: {pre_check['integrity']}", file=sys.stderr)
-    sys.exit(2)
-
-backups_dir = Path(custom_backup_dir) if custom_backup_dir else (cfg.data_dir / "backups")
-dest = backups_dir / f"usb_analyzer_pre_upgrade_{stamp}.db"
-created = mgr.create_backup(dest)
-post_backup_check = mgr.verify_database(created)
-print("[BACKUP-OK]  ", json.dumps({
-    "backup_path": str(created),
-    "size_bytes": created.stat().st_size,
-    "PRAGMA integrity_check": post_backup_check["integrity"],
-    "PRAGMA user_version": post_backup_check["schema_version"],
-    "ok": post_backup_check["ok"],
-}))
-if not post_backup_check["ok"]:
-    print(f"[ERROR] Created backup failed integrity_check: {post_backup_check['integrity']}", file=sys.stderr)
-    sys.exit(3)
-
-if run_migrations:
-    store = EventStore(db_path)
-    ok, integrity = store.integrity_check()
-    version = store.get_schema_version()
-    chain = store.verify_chain()
-    print("[MIGRATED]   ", json.dumps({
-        "path": str(db_path),
-        "PRAGMA integrity_check": integrity,
-        "PRAGMA user_version": version,
-        "hash_chain_valid": chain["valid"],
-        "checked_events": chain["checked_count"],
-        "ok": ok and chain["valid"],
-    }))
-    if not ok:
-        print(f"[ERROR] Post-migration integrity_check failed: {integrity}", file=sys.stderr)
-        sys.exit(4)
+if not ok:
+    print(f"[ERROR] Post-migration integrity_check failed: {integrity}", file=sys.stderr)
+    sys.exit(4)
 '@
-
-$env:USB_ANALYZER_BACKUP_ALLOW_MISSING = if ($AllowMissing) { "1" } else { "0" }
-$env:USB_ANALYZER_BACKUP_RUN_MIGRATIONS = if ($RunMigrations) { "1" } else { "0" }
-$env:USB_ANALYZER_BACKUP_DIR = $resolvedBackupDir
-$env:USB_ANALYZER_BACKUP_STAMP = $timestamp
-
-$backupScript | & $resolvedPython -
-$exitCode = $LASTEXITCODE
-
-Remove-Item Env:USB_ANALYZER_BACKUP_ALLOW_MISSING -ErrorAction SilentlyContinue
-Remove-Item Env:USB_ANALYZER_BACKUP_RUN_MIGRATIONS -ErrorAction SilentlyContinue
-Remove-Item Env:USB_ANALYZER_BACKUP_DIR -ErrorAction SilentlyContinue
-Remove-Item Env:USB_ANALYZER_BACKUP_STAMP -ErrorAction SilentlyContinue
-
-if ($exitCode -ne 0) {
-    Write-Error "Upgrade backup script failed with exit code $exitCode."
-    exit $exitCode
+    $previous = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    $output = $migrateScript | & $resolvedPython - 2>&1 | ForEach-Object { "$_" }
+    $exitCode = $LASTEXITCODE
+    $ErrorActionPreference = $previous
+    foreach ($line in @($output)) { Write-UALog -LogPath $LogPath -Message $line }
+    if ($exitCode -ne 0) {
+        Write-Error "Migration verification failed (exit $exitCode). Restore with: python deploy\common\deploy_helpers.py restore-db --db `"$dbPath`" --backup `"$dest`""
+        exit $exitCode
+    }
+    if ($target -and -not $target.IsCurrent) {
+        Grant-UATargetUserAccess -Path $paths.DataDir -Target $target -LogPath $LogPath
+    }
 }
 
 exit 0

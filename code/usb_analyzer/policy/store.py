@@ -283,28 +283,40 @@ class WhitelistStore:
         return resolved
 
     def allow_device_session(self, device_id: str) -> None:
-        """Record an operator 'Let It Run' override for an active device."""
+        """Record an operator 'Let It Run' override for an active device.
+
+        Device instance ids are compared case-insensitively (Windows PnP ids are
+        case-insensitive and different APIs report different casing), so any
+        case-variant row for the same device is replaced.
+        """
+        cleaned = device_id.strip()
         with sqlite_connection(self.database_path) as connection:
             connection.execute(
-                """
-                INSERT INTO session_allows (device_id, granted_at) VALUES (?, ?)
-                ON CONFLICT(device_id) DO UPDATE SET granted_at = excluded.granted_at
-                """,
-                (device_id, datetime.now(UTC).isoformat()),
+                "DELETE FROM session_allows WHERE LOWER(device_id) = LOWER(?)",
+                (cleaned,),
+            )
+            connection.execute(
+                "INSERT INTO session_allows (device_id, granted_at) VALUES (?, ?)",
+                (cleaned, datetime.now(UTC).isoformat()),
             )
         self.record_audit_action(
             actor="policy-store",
             action="session.allow",
             target_type="device",
-            target_id=device_id,
+            target_id=cleaned,
         )
 
     def is_device_allowed_session(self, device_id: str) -> bool:
-        """Return True if operator granted a non-expired 'Let It Run' for this device."""
+        """Return True if operator granted a non-expired 'Let It Run' for this device (case-insensitive)."""
         with sqlite_connection(self.database_path) as connection:
             row = connection.execute(
-                "SELECT granted_at FROM session_allows WHERE device_id = ?",
-                (device_id,),
+                """
+                SELECT granted_at FROM session_allows
+                WHERE LOWER(device_id) = LOWER(?)
+                ORDER BY granted_at DESC
+                LIMIT 1
+                """,
+                (device_id.strip(),),
             ).fetchone()
         if row is None:
             return False
@@ -318,11 +330,11 @@ class WhitelistStore:
         return True
 
     def clear_device_session(self, device_id: str) -> None:
-        """Clear a temporary 'Let It Run' override (e.g. on disconnect)."""
+        """Clear a temporary 'Let It Run' override (e.g. on disconnect), case-insensitively."""
         with sqlite_connection(self.database_path) as connection:
             cursor = connection.execute(
-                "DELETE FROM session_allows WHERE device_id = ?",
-                (device_id,),
+                "DELETE FROM session_allows WHERE LOWER(device_id) = LOWER(?)",
+                (device_id.strip(),),
             )
             deleted = cursor.rowcount > 0
         if deleted:
@@ -332,6 +344,136 @@ class WhitelistStore:
                 target_type="device",
                 target_id=device_id,
             )
+
+    # ------------------------------------------------------------------
+    # Shared policy state (Monitor process <-> API process)
+    #
+    # The monitor and the API are separate processes sharing this SQLite file, so
+    # containment state must live here, not in per-process Python sets. Records are
+    # stored as one ``policy_settings`` row per device/identity (no schema change):
+    #
+    #   blocked_device:<casefolded device id>      -> JSON block record
+    #   console_hid_identity:<identity key>        -> JSON console enrollment
+    #   console_hid_device:<casefolded device id>  -> identity key
+    #   policy_state_rev                           -> integer bumped on every change
+    #
+    # One row per item keeps concurrent writers from clobbering each other (no
+    # read-modify-write of a shared JSON blob). Readers poll ``policy_state_rev`` to
+    # refresh cheaply.
+    # ------------------------------------------------------------------
+
+    def _bump_state_revision(self, connection: sqlite3.Connection) -> None:
+        connection.execute(
+            """
+            INSERT INTO policy_settings (key, value) VALUES (?, '1')
+            ON CONFLICT(key) DO UPDATE SET value = CAST(CAST(value AS INTEGER) + 1 AS TEXT)
+            """,
+            (POLICY_STATE_REVISION_KEY,),
+        )
+
+    def get_state_revision(self) -> int:
+        """Return the shared policy-state revision counter (0 if never written)."""
+        raw = self.get_setting(POLICY_STATE_REVISION_KEY)
+        try:
+            return int(raw) if raw is not None else 0
+        except ValueError:
+            return 0
+
+    def list_settings_with_prefix(self, prefix: str) -> dict[str, str]:
+        """Return ``{key_suffix: value}`` for every ``policy_settings`` key starting with ``prefix``."""
+        with sqlite_connection(self.database_path) as connection:
+            rows = connection.execute(
+                "SELECT key, value FROM policy_settings WHERE substr(key, 1, ?) = ?",
+                (len(prefix), prefix),
+            ).fetchall()
+        return {str(row["key"])[len(prefix):]: str(row["value"]) for row in rows}
+
+    def _put_state(self, key: str, value: str) -> None:
+        with sqlite_connection(self.database_path) as connection:
+            connection.execute(
+                """
+                INSERT INTO policy_settings (key, value) VALUES (?, ?)
+                ON CONFLICT(key) DO UPDATE SET value = excluded.value
+                """,
+                (key, value),
+            )
+            self._bump_state_revision(connection)
+
+    def _delete_state(self, keys: list[str]) -> int:
+        if not keys:
+            return 0
+        with sqlite_connection(self.database_path) as connection:
+            cursor = connection.executemany(
+                "DELETE FROM policy_settings WHERE key = ?",
+                [(key,) for key in keys],
+            )
+            removed = cursor.rowcount if cursor.rowcount is not None else 0
+            if removed:
+                self._bump_state_revision(connection)
+        return max(0, removed)
+
+    def record_blocked_device(self, device_id: str, record: dict[str, Any]) -> None:
+        """Persist that ``device_id`` is contained at the OS port (shared across processes)."""
+        payload = {**record, "device_id": device_id.strip()}
+        self._put_state(BLOCKED_DEVICE_PREFIX + device_id.strip().casefold(), json.dumps(payload, sort_keys=True))
+
+    def clear_blocked_device(self, device_id: str) -> bool:
+        """Remove ``device_id`` from the persisted blocked set. Returns True if it was present."""
+        return self._delete_state([BLOCKED_DEVICE_PREFIX + device_id.strip().casefold()]) > 0
+
+    def list_blocked_devices(self) -> dict[str, dict[str, Any]]:
+        """Return ``{casefolded device id: block record}`` for every persisted blocked device."""
+        result: dict[str, dict[str, Any]] = {}
+        for suffix, raw in self.list_settings_with_prefix(BLOCKED_DEVICE_PREFIX).items():
+            result[suffix] = _load_json_object(raw, fallback_device_id=suffix)
+        return result
+
+    def upsert_console_enrollment(self, identity_key: str, record: dict[str, Any]) -> None:
+        """Persist a console HID enrollment keyed by its stable identity key."""
+        payload = {**record, "identity_key": identity_key}
+        self._put_state(CONSOLE_IDENTITY_PREFIX + identity_key, json.dumps(payload, sort_keys=True))
+
+    def map_console_device(self, device_id: str, identity_key: str) -> None:
+        """Associate a concrete device instance id with an enrolled console identity."""
+        self._put_state(CONSOLE_DEVICE_PREFIX + device_id.strip().casefold(), identity_key)
+
+    def list_console_enrollments(self) -> dict[str, dict[str, Any]]:
+        """Return ``{identity key: enrollment record}``."""
+        return {
+            suffix: _load_json_object(raw)
+            for suffix, raw in self.list_settings_with_prefix(CONSOLE_IDENTITY_PREFIX).items()
+        }
+
+    def list_console_device_map(self) -> dict[str, str]:
+        """Return ``{casefolded device id: identity key}``."""
+        return self.list_settings_with_prefix(CONSOLE_DEVICE_PREFIX)
+
+    def remove_console_enrollment(self, identity_key: str) -> int:
+        """Remove an enrollment and every device id mapped to it. Returns rows removed."""
+        mapped = [
+            CONSOLE_DEVICE_PREFIX + dev_cf
+            for dev_cf, key in self.list_console_device_map().items()
+            if key == identity_key
+        ]
+        return self._delete_state([CONSOLE_IDENTITY_PREFIX + identity_key, *mapped])
+
+
+POLICY_STATE_REVISION_KEY = "policy_state_rev"
+BLOCKED_DEVICE_PREFIX = "blocked_device:"
+CONSOLE_IDENTITY_PREFIX = "console_hid_identity:"
+CONSOLE_DEVICE_PREFIX = "console_hid_device:"
+
+
+def _load_json_object(raw: str, *, fallback_device_id: str | None = None) -> dict[str, Any]:
+    try:
+        loaded = json.loads(raw)
+    except (TypeError, ValueError):
+        loaded = None
+    if not isinstance(loaded, dict):
+        loaded = {}
+    if fallback_device_id and not loaded.get("device_id"):
+        loaded["device_id"] = fallback_device_id
+    return loaded
 
 
 def _strict_entry_matches(

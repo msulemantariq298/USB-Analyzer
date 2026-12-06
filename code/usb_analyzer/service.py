@@ -72,34 +72,85 @@ def ensure_private_data_dir(data_dir: Path) -> Path:
     return data_dir
 
 
+_MIN_API_TOKEN_LENGTH = 16
+
+
+def _read_existing_api_token(target: Path) -> str | None:
+    """Return the persisted token if ``target`` holds a usable one, else ``None``."""
+    try:
+        existing = target.read_text(encoding="utf-8").strip()
+    except (OSError, UnicodeDecodeError):
+        return None
+    return existing if len(existing) >= _MIN_API_TOKEN_LENGTH else None
+
+
+def _fsync_directory(directory: Path) -> None:
+    """Best-effort directory fsync so a rename/link survives power loss (POSIX only)."""
+    if os.name == "nt":
+        return
+    with suppress(OSError):
+        dir_fd = os.open(directory, os.O_RDONLY)
+        try:
+            os.fsync(dir_fd)
+        finally:
+            os.close(dir_fd)
+
+
 def ensure_api_token(token_path: Path | None = None) -> str:
-    """Bootstrap and persist a local API bearer/CSRF token atomically with restricted ACLs."""
+    """Bootstrap (or return) the local API token, safely under concurrency.
+
+    * Existing valid token: returned (ACLs re-tightened; callers on hot paths cache the result,
+      see ``usb_analyzer.api.security.load_api_token``).
+    * Otherwise a new token is written through the exclusive ``O_EXCL`` descriptor of a private
+      temp file (no close-then-reopen), flushed and fsynced, the temp file's ACLs are
+      restricted, and only then is it published. A missing target is published with an atomic
+      ``os.link`` (fails if another process won the race, in which case the winner's token is
+      returned); a corrupt/empty target is atomically replaced with ``os.replace``. A partially
+      written or empty token file is therefore never visible at ``target``.
+    """
     target = Path(token_path) if token_path is not None else get_settings().auth_token_path
     ensure_private_data_dir(target.parent)
 
-    if target.is_file():
-        try:
-            existing = target.read_text(encoding="utf-8").strip()
-            if len(existing) >= 16:
-                _restrict_file_permissions(target)
-                return existing
-        except OSError:
-            pass
+    existing = _read_existing_api_token(target)
+    if existing is not None:
+        _restrict_file_permissions(target)
+        return existing
 
     token = secrets.token_urlsafe(32)
     tmp_path = target.with_name(f".{target.name}.{secrets.token_hex(6)}.tmp")
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
     fd = os.open(tmp_path, flags, 0o600)
     try:
-        os.close(fd)
-        _restrict_file_permissions(tmp_path)
-        tmp_path.write_text(token, encoding="utf-8")
-        os.replace(tmp_path, target)
-    except BaseException:
+        try:
+            _restrict_file_permissions(tmp_path)
+            data = token.encode("utf-8")
+            written = 0
+            while written < len(data):
+                written += os.write(fd, data[written:])
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+
+        published = False
+        if not target.exists():
+            try:
+                os.link(tmp_path, target)
+                published = True
+            except FileExistsError:
+                winner = _read_existing_api_token(target)
+                if winner is not None:
+                    return winner
+            except (OSError, NotImplementedError):
+                published = False  # filesystem without hard links: fall back to replace below
+        if not published:
+            winner = _read_existing_api_token(target)
+            if winner is not None:
+                return winner
+            os.replace(tmp_path, target)
+        _fsync_directory(target.parent)
+    finally:
         with suppress(OSError):
             tmp_path.unlink(missing_ok=True)
-        raise
-    _restrict_file_permissions(target)
     return token
 
 
@@ -138,6 +189,51 @@ def fetch_api_health(settings: Settings | None = None) -> dict[str, Any] | None:
 def is_api_running(settings: Settings | None = None) -> bool:
     """Return True if the API health endpoint responds with HTTP 200."""
     return fetch_api_health(settings) is not None
+
+
+def request_launch_ticket(settings: Settings | None = None) -> str | None:
+    """Mint a single-use dashboard launch ticket from the running API using the local token.
+
+    Returns the ticket, or ``None`` if the API is unreachable/refuses. The API token is sent
+    only to a loopback ``api_base_url`` and never placed in a URL.
+    """
+    cfg = settings or get_settings()
+    url = f"{cfg.api_base_url.rstrip('/')}{cfg.api_prefix.rstrip('/')}/auth/launch-ticket"
+    if not _is_loopback_http_url(url):
+        return None
+    try:
+        token = ensure_api_token(cfg.auth_token_path)
+        resp = httpx.post(url, headers={"X-API-Token": token}, timeout=3.0)
+        if resp.status_code != 200:
+            return None
+        ticket = resp.json().get("ticket")
+    except (httpx.HTTPError, ValueError, OSError, AttributeError):
+        return None
+    if not isinstance(ticket, str) or not ticket or any(ch in ticket for ch in "#&?/ \r\n"):
+        return None
+    return ticket
+
+
+def get_launch_url(settings: Settings | None = None) -> str:
+    """Return a one-time ``<dashboard>/#launch=<ticket>`` URL, or the plain dashboard URL.
+
+    The ticket travels in the URL fragment, which browsers never send to servers or in
+    ``Referer``; the dashboard exchanges it via ``POST /auth/session`` and strips it.
+    """
+    cfg = settings or get_settings()
+    dashboard_url = get_dashboard_url(cfg)
+    ticket = request_launch_ticket(cfg)
+    if ticket is None:
+        return dashboard_url
+    return f"{dashboard_url}#launch={ticket}"
+
+
+def open_dashboard_in_browser(settings: Settings | None = None) -> str:
+    """Open the dashboard with a fresh launch ticket; returns the plain dashboard URL."""
+    cfg = settings or get_settings()
+    launch_url = get_launch_url(cfg)
+    webbrowser.open(launch_url)
+    return get_dashboard_url(cfg)
 
 
 def get_stored_pids(pid_file: Path | None = None) -> dict[str, int]:
@@ -311,7 +407,7 @@ def start_service(
         print(f"    - Web Dashboard: {dashboard_url}")
         print(f"    - Stored PIDs:   {stored}")
         if open_browser:
-            webbrowser.open(dashboard_url)
+            open_dashboard_in_browser(cfg)
         return stored
 
     ensure_api_token(cfg.auth_token_path)
@@ -367,7 +463,7 @@ def start_service(
     pid_file.write_text(json.dumps(pids, indent=2), encoding="utf-8")
 
     if open_browser:
-        webbrowser.open(dashboard_url)
+        open_dashboard_in_browser(cfg)
 
     print("\n" + "=" * 72)
     print("  [SUCCESS] USB Analyzer is running in the background.")
@@ -528,7 +624,18 @@ def open_dashboard(*, settings: Settings | None = None) -> None:
 
     dashboard_url = get_dashboard_url(cfg)
     print(f"[*] Opening USB Analyzer Dashboard at {dashboard_url} ...")
-    webbrowser.open(dashboard_url)
+    open_dashboard_in_browser(cfg)
+
+
+def print_launch_url(*, settings: Settings | None = None) -> int:
+    """Print a fresh one-time dashboard launch URL (for shortcuts/scripts). Returns exit code."""
+    cfg = settings or get_settings()
+    ticket = request_launch_ticket(cfg)
+    if ticket is None:
+        print("[X] Could not obtain a launch ticket: is the USB Analyzer API running?", file=sys.stderr)
+        return 1
+    print(f"{get_dashboard_url(cfg)}#launch={ticket}")
+    return 0
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -541,8 +648,11 @@ def main(argv: list[str] | None = None) -> None:
         "command",
         nargs="?",
         default="status",
-        choices=["start", "stop", "open", "open_dashboard", "dashboard", "status"],
-        help="Lifecycle command to execute (default: status)",
+        choices=["start", "stop", "open", "open_dashboard", "dashboard", "status", "launch-url"],
+        help=(
+            "Lifecycle command to execute (default: status). "
+            "'launch-url' prints a single-use dashboard sign-in URL."
+        ),
     )
     parser.add_argument(
         "--no-browser",
@@ -570,6 +680,10 @@ def main(argv: list[str] | None = None) -> None:
         stop_service()
     elif cmd in ("open", "open_dashboard", "dashboard"):
         open_dashboard()
+    elif cmd == "launch-url":
+        exit_code = print_launch_url()
+        if exit_code:
+            raise SystemExit(exit_code)
     elif cmd == "status":
         status_info = get_service_status()
         if args.json:
