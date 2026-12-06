@@ -1159,9 +1159,11 @@ class QuarantineVault:
                 elif rec.status == QuarantineState.QUARANTINED.value:
                     if not Path(rec.quarantine_path).exists():
                         report["missing_artifacts"].append(rec.id)
-                elif rec.status in {QuarantineState.RESTORED.value, QuarantineState.DELETED.value}:
-                    if Path(rec.quarantine_path).exists():
-                        report["stale_vault_copies"].append(rec.id)
+                elif (
+                    rec.status in {QuarantineState.RESTORED.value, QuarantineState.DELETED.value}
+                    and Path(rec.quarantine_path).exists()
+                ):
+                    report["stale_vault_copies"].append(rec.id)
             except (OSError, sqlite3.Error, ValueError) as exc:
                 report["errors"].append({"id": rec.id, "error": type(exc).__name__})
                 logger.error("Reconciliation of quarantine record %s failed: %s", rec.id, exc)
