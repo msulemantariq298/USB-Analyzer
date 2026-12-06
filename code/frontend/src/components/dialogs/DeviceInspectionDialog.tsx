@@ -11,11 +11,14 @@ import {
   extractParam,
   extractSerial,
   formatBytes,
+  formatDeviceReason,
   formatHex,
   getFileSizeBytes,
   getVerdictCategory,
 } from "../../utils/format";
-import { ModalDialog } from "../ModalDialog";
+import { enforcementPresentation, resolveDeviceEnforcement } from "../../utils/status";
+import { ModalDialog, useRetainedValue } from "../ModalDialog";
+import { ScrollRegion } from "../ScrollRegion";
 
 interface DeviceInspectionDialogProps {
   open: boolean;
@@ -39,8 +42,8 @@ interface DeviceInspectionDialogProps {
 
 export function DeviceInspectionDialog({
   open,
-  deviceId,
-  summaryDevice,
+  deviceId: deviceIdProp,
+  summaryDevice: summaryDeviceProp,
   allScans,
   onClose,
   onBlockDevice,
@@ -53,23 +56,31 @@ export function DeviceInspectionDialog({
   const [loadingEvents, setLoadingEvents] = useState(false);
   const [busyAction, setBusyAction] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
+  const [eventsError, setEventsError] = useState<string | null>(null);
+  // Keep rendering the last device while the native dialog closes (focus restore).
+  const deviceId = useRetainedValue(deviceIdProp);
+  const retainedSummary = useRetainedValue(summaryDeviceProp);
+  const summaryDevice = deviceIdProp === null ? retainedSummary : summaryDeviceProp;
 
   useEffect(() => {
-    if (!open || !deviceId) {
-      setDeviceEvents([]);
-      setActionError(null);
+    if (!open || !deviceIdProp) {
       return;
     }
     let cancelled = false;
+    setDeviceEvents([]);
     setLoadingEvents(true);
     setActionError(null);
+    setEventsError(null);
     apiClient
-      .getDeviceEvents(deviceId, 50)
+      .getDeviceEvents(deviceIdProp, 50)
       .then((list) => {
         if (!cancelled) setDeviceEvents(list);
       })
-      .catch(() => {
-        if (!cancelled) setDeviceEvents([]);
+      .catch((err: unknown) => {
+        if (!cancelled) {
+          setDeviceEvents([]);
+          setEventsError(err instanceof Error ? err.message : "Failed to load device telemetry");
+        }
       })
       .finally(() => {
         if (!cancelled) setLoadingEvents(false);
@@ -77,7 +88,7 @@ export function DeviceInspectionDialog({
     return () => {
       cancelled = true;
     };
-  }, [open, deviceId]);
+  }, [open, deviceIdProp]);
 
   if (!deviceId) return null;
 
@@ -118,8 +129,18 @@ export function DeviceInspectionDialog({
     verdictStr,
     summaryDevice?.action ?? "",
   );
+  const enforcement = summaryDevice ? resolveDeviceEnforcement(summaryDevice) : null;
+  const enforcementPres = enforcement ? enforcementPresentation(enforcement) : null;
+  const verdictBadgeText =
+    verdictCat === "danger"
+      ? enforcementPres?.confirmedBlocked
+        ? "BLOCKED"
+        : "THREAT DETECTED"
+      : verdictStr.toUpperCase() === "CONTAINED" && !enforcementPres?.confirmedBlocked
+        ? "HELD FOR REVIEW"
+        : verdictStr;
   const reason =
-    summaryDevice?.reason ||
+    (summaryDevice?.reason ? formatDeviceReason(summaryDevice.reason) : "") ||
     String(
       deviceEvents[0]?.details?.reason ??
         deviceEvents[0]?.details?.summary ??
@@ -158,25 +179,50 @@ export function DeviceInspectionDialog({
       </button>
       <div className="modal-footer-actions">
         {isBlocked ? (
-          <button
-            type="button"
-            className="btn-secondary btn-safe-outline btn-sm"
-            disabled={busyAction}
-            onClick={async () => {
-              setBusyAction(true);
-              setActionError(null);
-              try {
-                await onAllowDevice(deviceId);
-                onClose();
-              } catch (err) {
-                setActionError(err instanceof Error ? err.message : "Failed to allow device");
-              } finally {
-                setBusyAction(false);
-              }
-            }}
-          >
-            Let It Run
-          </button>
+          <>
+            {enforcementPres?.confirmedBlocked ? null : (
+              // Threat whose port is not confirmed disabled: the operator can retry the block.
+              <button
+                type="button"
+                className="btn-danger btn-sm"
+                disabled={busyAction}
+                title={enforcementPres?.label ?? "Port not confirmed disabled"}
+                onClick={async () => {
+                  setBusyAction(true);
+                  setActionError(null);
+                  try {
+                    await onBlockDevice(deviceId);
+                    onClose();
+                  } catch (err) {
+                    setActionError(err instanceof Error ? err.message : "Failed to block device");
+                  } finally {
+                    setBusyAction(false);
+                  }
+                }}
+              >
+                Retry Block
+              </button>
+            )}
+            <button
+              type="button"
+              className="btn-secondary btn-safe-outline btn-sm"
+              disabled={busyAction}
+              onClick={async () => {
+                setBusyAction(true);
+                setActionError(null);
+                try {
+                  await onAllowDevice(deviceId);
+                  onClose();
+                } catch (err) {
+                  setActionError(err instanceof Error ? err.message : "Failed to allow device");
+                } finally {
+                  setBusyAction(false);
+                }
+              }}
+            >
+              Let It Run
+            </button>
+          </>
         ) : isWarning ? (
           <>
             <button
@@ -288,7 +334,7 @@ export function DeviceInspectionDialog({
         </div>
         <div className="detail-meta-cell">
           <div className="detail-label">SECURITY VERDICT</div>
-          <div className="detail-value">
+          <div className="detail-value detail-badge-row">
             <span
               className={`badge-status ${
                 verdictCat === "danger"
@@ -298,8 +344,16 @@ export function DeviceInspectionDialog({
                     : "badge-safe"
               }`}
             >
-              {verdictStr}
+              {verdictBadgeText}
             </span>
+            {enforcementPres ? (
+              <span
+                className={`badge-status ${enforcementPres.badgeClass}`}
+                title={summaryDevice?.action}
+              >
+                {enforcementPres.label}
+              </span>
+            ) : null}
           </div>
         </div>
         <div className="detail-meta-cell">
@@ -388,7 +442,7 @@ export function DeviceInspectionDialog({
           </div>
 
           {analyzedList.length > 0 ? (
-            <section className="table-responsive" aria-label="Volume files">
+            <ScrollRegion label="Volume files">
               <table className="detail-factor-table">
                 <thead>
                   <tr>
@@ -432,7 +486,7 @@ export function DeviceInspectionDialog({
                   ))}
                 </tbody>
               </table>
-            </section>
+            </ScrollRegion>
           ) : null}
         </div>
       ) : null}
@@ -445,6 +499,15 @@ export function DeviceInspectionDialog({
             : `${deviceEvents.length} EVENT${deviceEvents.length === 1 ? "" : "S"}`}
           )
         </div>
+        {eventsError ? (
+          <div className="inline-danger-banner" role="alert">
+            <AlertTriangle size={16} aria-hidden="true" />
+            <div className="inline-banner-copy">
+              <strong>Telemetry Unavailable</strong>
+              <span>{eventsError}</span>
+            </div>
+          </div>
+        ) : null}
         <pre className="detail-json-box">
           {JSON.stringify(
             deviceEvents.length > 0 ? deviceEvents : [{ device_id: deviceId }],

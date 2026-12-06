@@ -11,6 +11,8 @@ import {
   SlidersHorizontal,
 } from "lucide-react";
 import { useEffect, useRef } from "react";
+import type { SessionStatus } from "../api/client";
+import type { TelemetrySocketState } from "../hooks/useTelemetryWebSocket";
 import type { SystemCapabilities } from "../types/api";
 import type { InspectionTab } from "./InspectionSection";
 
@@ -23,6 +25,8 @@ interface CommandSidebarProps {
   connectedDevicesCount: number;
   quarantinedCount: number;
   wsConnected: boolean;
+  wsState?: TelemetrySocketState;
+  sessionStatus?: SessionStatus;
   apiOnline: boolean;
   capabilities: SystemCapabilities | null;
   appVersion: string;
@@ -39,6 +43,8 @@ export function CommandSidebar({
   connectedDevicesCount,
   quarantinedCount,
   wsConnected,
+  wsState = "idle",
+  sessionStatus = "active",
   apiOnline,
   capabilities,
   appVersion,
@@ -49,6 +55,8 @@ export function CommandSidebar({
 }: CommandSidebarProps) {
   const asideRef = useRef<HTMLElement>(null);
 
+  const returnFocusRef = useRef<HTMLElement | null>(null);
+
   useEffect(() => {
     const el = asideRef.current as (HTMLElement & { inert: boolean }) | null;
     if (el) {
@@ -56,17 +64,39 @@ export function CommandSidebar({
     }
   }, [collapsed]);
 
-  const statusText = apiOnline
-    ? wsConnected
-      ? "Live WebSocket"
-      : "Polling Active"
-    : "Reconnecting...";
+  // Mobile drawer: move focus in on open, return it to the opener on close.
+  useEffect(() => {
+    const aside = asideRef.current;
+    if (!aside) return;
+    if (mobileOpen) {
+      const active = document.activeElement;
+      returnFocusRef.current = active instanceof HTMLElement ? active : null;
+      aside.querySelector<HTMLButtonElement>("#sidebar-close-btn")?.focus({ preventScroll: true });
+      return;
+    }
+    const opener = returnFocusRef.current;
+    returnFocusRef.current = null;
+    const active = document.activeElement;
+    const focusLost = !active || active === document.body || aside.contains(active);
+    if (opener?.isConnected && focusLost) {
+      opener.focus({ preventScroll: true });
+    }
+  }, [mobileOpen]);
 
-  const statusToneClass = apiOnline
-    ? wsConnected
-      ? "status-tone-safe"
-      : "status-tone-warn"
-    : "status-tone-warn";
+  const statusText =
+    sessionStatus === "required"
+      ? "Session Required"
+      : sessionStatus === "forbidden"
+        ? "Access Forbidden"
+        : !apiOnline
+          ? "API Unreachable"
+          : wsConnected
+            ? "Live WebSocket"
+            : wsState === "stopped"
+              ? "Polling Only"
+              : "Reconnecting...";
+
+  const statusToneClass = apiOnline && wsConnected ? "status-tone-safe" : "status-tone-warn";
 
   return (
     <>
@@ -86,6 +116,12 @@ export function CommandSidebar({
         id="app-sidebar"
         aria-label="Command Navigation"
         aria-hidden={collapsed}
+        onKeyDown={(event) => {
+          if (event.key === "Escape" && mobileOpen) {
+            event.preventDefault();
+            onCollapse();
+          }
+        }}
       >
         <div className="sidebar-inner">
           <div className="sidebar-header">
@@ -211,9 +247,9 @@ export function CommandSidebar({
               />
               <div className="status-copy">
                 <span className="status-title-text">Telemetry Stream</span>
-                <span className={`status-value-text ${statusToneClass}`.trim()} id="api-status">
+                <output className={`status-value-text ${statusToneClass}`.trim()} id="api-status">
                   {statusText}
-                </span>
+                </output>
                 {capabilities ? (
                   <span className="status-privilege-text">
                     {capabilities.is_admin ? "Admin / Root Active" : "Standard User"}

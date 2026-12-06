@@ -1,7 +1,7 @@
 import { AlertTriangle, ShieldAlert, ShieldCheck } from "lucide-react";
 import { useEffect, useState } from "react";
 import type { PolicyMode } from "../../types/api";
-import { ModalDialog } from "../ModalDialog";
+import { ModalDialog, useRetainedValue } from "../ModalDialog";
 
 interface ThreatAlertDecisionDialogProps {
   open: boolean;
@@ -18,9 +18,9 @@ interface ThreatAlertDecisionDialogProps {
 
 export function ThreatAlertDecisionDialog({
   open,
-  deviceId,
-  title,
-  message,
+  deviceId: deviceIdProp,
+  title: titleProp,
+  message: messageProp,
   policyMode,
   canBlockPorts,
   onClose,
@@ -35,6 +35,11 @@ export function ThreatAlertDecisionDialog({
     if (open) setErrorMsg(null);
   }, [open]);
 
+  const deviceId = useRetainedValue(deviceIdProp);
+  const retainedTitle = useRetainedValue(deviceIdProp ? titleProp : null);
+  const retainedMessage = useRetainedValue(deviceIdProp ? messageProp : null);
+  const title = deviceIdProp ? titleProp : (retainedTitle ?? titleProp);
+  const message = deviceIdProp ? messageProp : (retainedMessage ?? messageProp);
   if (!deviceId) return null;
 
   const footer = (

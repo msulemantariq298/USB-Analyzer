@@ -21,6 +21,7 @@ Exit codes: 0 success, 2 usage error, 3 interpreter too old, 4 wrong architectur
 from __future__ import annotations
 
 import argparse
+import contextlib
 import hashlib
 import json
 import os
@@ -117,10 +118,8 @@ def cmd_backup_db(args: argparse.Namespace) -> int:
     try:
         # Writers are expected to be stopped; fold the WAL into the main file first so the
         # backup is self-contained.  The backup API itself also reads committed WAL frames.
-        try:
+        with contextlib.suppress(sqlite3.DatabaseError):
             src.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
-        except sqlite3.DatabaseError:
-            pass
         source_check = str(src.execute("PRAGMA integrity_check").fetchone()[0])
         if source_check.lower() != "ok":
             _emit({"db": str(db_path), "ok": False, "error": f"source integrity_check failed: {source_check}"})

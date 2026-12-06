@@ -73,12 +73,26 @@ mkdir -p "${OUT_DIR}"
 echo "[*] Building USB Analyzer Linux wheelhouse at ${OUT_DIR}..."
 "${PYTHON_BIN}" -m pip wheel --wheel-dir "${OUT_DIR}" "${REPO_ROOT}/code[linux]"
 
-if command -v sha256sum >/dev/null 2>&1; then
-  (
-    cd "${OUT_DIR}"
-    sha256sum ./*.whl > SHA256SUMS
-  )
-fi
+# ABI metadata: install.sh refuses an interpreter whose MAJOR.MINOR differs from the build.
+"${PYTHON_BIN}" -c 'import json, sys, sysconfig; print(json.dumps({"python": f"{sys.version_info.major}.{sys.version_info.minor}", "platform": sysconfig.get_platform()}))' > "${OUT_DIR}/wheelhouse.json"
+
+ls "${OUT_DIR}"/usb_analyzer-*.whl >/dev/null 2>&1 || { echo "[ERROR] No usb_analyzer-*.whl project wheel was built." >&2; exit 1; }
+
+# Checksums of every wheel + metadata file; verified by install.sh before pip runs.
+(
+  cd "${OUT_DIR}"
+  rm -f SHA256SUMS
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum ./*.whl wheelhouse.json > SHA256SUMS
+  else
+    "${PYTHON_BIN}" - <<'PY' > SHA256SUMS
+import glob, hashlib
+for name in sorted(glob.glob("*.whl")) + ["wheelhouse.json"]:
+    with open(name, "rb") as fh:
+        print(f"{hashlib.sha256(fh.read()).hexdigest()}  ./{name}")
+PY
+  fi
+)
 
 echo "[OK] Offline wheelhouse ready: ${OUT_DIR}"
 echo "     Install offline on air-gapped Linux host:"

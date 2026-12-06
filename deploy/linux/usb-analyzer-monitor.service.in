@@ -1,0 +1,55 @@
+# Template rendered by deploy/linux/install.sh (@INSTALL_DIR@-style placeholders are replaced with the
+# actual --prefix/--install-dir, --data-dir, --log-dir, --config-dir and service account).
+# Do not copy this file to /etc/systemd/system unrendered.
+[Unit]
+Description=USB Analyzer Linux Hardware, evdev HID & Storage Monitor
+Documentation=file://@INSTALL_DIR@/current/docs/DEPLOYMENT.md
+After=systemd-udevd.service usb-analyzer-api.service
+Wants=usb-analyzer-api.service
+
+[Service]
+Type=simple
+User=@SERVICE_USER@
+Group=@SERVICE_USER@
+# 'input' grants read access to /dev/input/event* (GROUP="input" is preserved by the udev rule).
+SupplementaryGroups=@SERVICE_GROUP@ input
+WorkingDirectory=@INSTALL_DIR@/current
+Environment="PYTHONPATH=@INSTALL_DIR@/current/code"
+Environment="PYTHONDONTWRITEBYTECODE=1"
+# Single source of truth: api_base_url is derived from USB_ANALYZER_API_HOST/PORT in this file.
+EnvironmentFile=@CONFIG_DIR@/usb-analyzer.env
+ExecStart=@INSTALL_DIR@/current/venv/bin/python -m usb_analyzer.device_monitor.linux
+Restart=on-failure
+RestartSec=5s
+TimeoutStopSec=15s
+UMask=0077
+
+# --- Hardening -------------------------------------------------------------------------------
+# /sys stays writable without ReadWritePaths (ProtectSystem=strict exempts API file systems);
+# sysfs 'authorized' writes rely on the udev group permission. PrivateDevices= is not set
+# because the HID timing detector reads /dev/input/event*.
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=read-only
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+# Writable: own data + logs only. Removable media under /media, /run/media/$USER and /mnt is
+# read-only for the scanner (ProtectSystem=strict); ProtectHome=read-only keeps /home and
+# /run/user read-only too.
+ReadWritePaths=@DATA_DIR@ @LOG_DIR@
+ReadOnlyPaths=-/media -/run/media -/mnt
+
+[Install]
+WantedBy=multi-user.target

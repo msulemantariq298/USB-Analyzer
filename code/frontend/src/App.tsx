@@ -1,6 +1,6 @@
-import { ShieldAlert, X } from "lucide-react";
+import { AlertTriangle, RefreshCw, ShieldAlert, X } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
-import { ApiError, apiClient } from "./api/client";
+import { ApiError, type SessionStatus, apiClient, isAbortError } from "./api/client";
 import { ActivityTimelineCard } from "./components/ActivityTimelineCard";
 import { type ActiveNavSection, CommandSidebar } from "./components/CommandSidebar";
 import {
@@ -33,6 +33,7 @@ import type {
   FileScanSummary,
   HealthResponse,
   PolicyMode,
+  PolicyStatusResponse,
   QuarantineRecord,
   QuarantineStatus,
   ScannerRulesResponse,
@@ -47,9 +48,16 @@ import type {
 import {
   getFileVolumePath,
   normalizePolicyMode,
+  prefersReducedMotion,
   resolveFullSourcePath,
   soundEngine,
 } from "./utils/format";
+import {
+  deviceActionOutcome,
+  isConfirmedBlocked,
+  resolveDeviceEnforcement,
+  summarizeScanGaps,
+} from "./utils/status";
 
 const SIDEBAR_STORAGE_KEY = "usb_analyzer_sidebar_collapsed";
 const SOUND_STORAGE_KEY = "usb_analyzer_sound_enabled";
@@ -88,13 +96,59 @@ function applyThemePreference(pref: ThemePreference, persist = true): void {
   }
 }
 
+/**
+ * Notification deep links (`?toast_action=allow|block&device_id=...`) only identify a
+ * device; they never perform the action (no state change from a GET/URL, contract C2).
+ */
+export interface NotificationDeepLink {
+  action: "allow" | "block" | "inspect" | null;
+  deviceId: string | null;
+}
+
+export function readNotificationDeepLink(search: string): NotificationDeepLink | null {
+  const params = new URLSearchParams(search);
+  const rawAction = params.get("toast_action");
+  const deviceId = (params.get("device_id") || params.get("inspect_device") || "").trim() || null;
+  if (!rawAction && !deviceId) return null;
+  const action =
+    rawAction === "allow" || rawAction === "block"
+      ? rawAction
+      : rawAction === "inspect" || (!rawAction && deviceId)
+        ? "inspect"
+        : null;
+  return { action, deviceId };
+}
+
+function stripNotificationParams(): void {
+  try {
+    const url = new URL(window.location.href);
+    for (const key of ["toast_action", "device_id", "inspect_device"]) {
+      url.searchParams.delete(key);
+    }
+    const search = url.searchParams.toString();
+    window.history.replaceState(
+      window.history.state,
+      document.title,
+      `${url.pathname}${search ? `?${search}` : ""}${url.hash}`,
+    );
+  } catch {
+    // History API unavailable
+  }
+}
+
 function isMobileViewport(): boolean {
   return typeof window !== "undefined" && window.innerWidth <= 1024;
 }
 
 export function App() {
   const [sessionReady, setSessionReady] = useState(false);
+  const [sessionStatus, setSessionStatus] = useState<SessionStatus>(() =>
+    apiClient.getSessionStatus(),
+  );
   const [apiOnline, setApiOnline] = useState(true);
+  /** Last core refresh failure; a failed call must never render as "no data". */
+  const [coreLoadError, setCoreLoadError] = useState<string | null>(null);
+  const [eventsError, setEventsError] = useState<string | null>(null);
 
   // Core state backed 100% by FastAPI Wave 2 endpoints
   const [health, setHealth] = useState<HealthResponse | null>(null);
@@ -103,6 +157,7 @@ export function App() {
   const [analytics, setAnalytics] = useState<ActivityAnalyticsResponse | null>(null);
   const [activeRange, setActiveRange] = useState<ActivityTimeRange>("1h");
   const [policyMode, setPolicyMode] = useState<PolicyMode>("enforce");
+  const [policyStatus, setPolicyStatus] = useState<PolicyStatusResponse | null>(null);
   const [whitelist, setWhitelist] = useState<WhitelistEntry[]>([]);
   const [integrity, setIntegrity] = useState<EventsIntegrityResponse | null>(null);
 
@@ -236,6 +291,18 @@ export function App() {
   };
 
   // --- Data Fetchers ---
+  // Each events request gets a sequence number; only the newest request whose query
+  // still matches the current filters may write results (stale search responses
+  // arriving late are dropped).
+  const eventsSeqRef = useRef(0);
+  const eventsQueryKeyRef = useRef("");
+  eventsQueryKeyRef.current = JSON.stringify([
+    eventsPage,
+    verdictFilter,
+    searchTerm,
+    eventTypeFilter,
+  ]);
+
   const fetchPaginatedEvents = useCallback(
     async (
       page = eventsPage,
@@ -252,72 +319,137 @@ export function App() {
             : sevFilter === "safe"
               ? "info"
               : undefined;
-      const res = await apiClient.listEventsPaginated({
-        limit: EVENTS_PAGE_SIZE,
-        offset: page * EVENTS_PAGE_SIZE,
-        severity: apiSeverity,
-        search: query,
-        eventType: evType,
-        signal,
-      });
-      setEvents(res.events);
-      setEventsTotalCount(res.totalCount);
+      const seq = ++eventsSeqRef.current;
+      const key = JSON.stringify([page, sevFilter, query, evType]);
+      try {
+        const res = await apiClient.listEventsPaginated({
+          limit: EVENTS_PAGE_SIZE,
+          offset: page * EVENTS_PAGE_SIZE,
+          severity: apiSeverity,
+          search: query,
+          eventType: evType,
+          signal,
+        });
+        if (seq !== eventsSeqRef.current || key !== eventsQueryKeyRef.current) return;
+        setEvents(res.events);
+        setEventsTotalCount(res.totalCount);
+        setEventsError(null);
+      } catch (err) {
+        if (isAbortError(err)) return;
+        if (seq !== eventsSeqRef.current || key !== eventsQueryKeyRef.current) return;
+        setEventsError(err instanceof Error ? err.message : "Failed to load events");
+        throw err;
+      }
     },
     [eventsPage, verdictFilter, searchTerm, eventTypeFilter],
   );
 
-  const refreshCoreData = useCallback(
-    async (rangeOverride?: ActivityTimeRange) => {
-      const targetRange = rangeOverride ?? activeRange;
-      try {
-        const [
-          summaryRes,
-          capsRes,
-          healthRes,
-          analyticsRes,
-          storageRes,
-          rulesRes,
-          quarantineRes,
-          whitelistRes,
-          policyRes,
-          integrityRes,
-          auditRes,
-        ] = await Promise.all([
-          apiClient.getSummary(),
-          apiClient.getCapabilities(),
-          apiClient.getHealth(),
-          apiClient.getActivityAnalytics(targetRange),
-          apiClient.getStorageResults(),
-          apiClient.getScannerRules(),
-          apiClient.listQuarantine(),
-          apiClient.listWhitelist(),
-          apiClient.getPolicyStatus(),
-          apiClient.verifyEventsIntegrity(),
-          apiClient.listAuditLog(100, 0),
-        ]);
+  const coreInFlightRef = useRef<Promise<void> | null>(null);
+  const coreRerunRef = useRef(false);
 
-        setSummary(summaryRes);
-        setCapabilities(capsRes);
-        setHealth(healthRes);
-        setAnalytics(analyticsRes);
-        setFileScans(storageRes.scans);
-        setFileAnalyses(storageRes.file_analyses);
-        setScannerRules(rulesRes);
-        setQuarantineRecords(quarantineRes);
-        setWhitelist(whitelistRes);
-        setPolicyMode(normalizePolicyMode(policyRes.mode || summaryRes.policy_mode));
-        setIntegrity(integrityRes);
-        setAuditLogs(auditRes);
-        setApiOnline(true);
-      } catch {
-        setApiOnline(false);
+  const runCoreRefresh = useCallback(async (targetRange: ActivityTimeRange) => {
+    // Each endpoint settles independently: one failing call no longer discards the
+    // others, and failures are surfaced instead of being rendered as empty data.
+    const results = await Promise.allSettled([
+      apiClient.getSummary(),
+      apiClient.getCapabilities(),
+      apiClient.getHealth(),
+      apiClient.getActivityAnalytics(targetRange),
+      apiClient.getStorageResults(),
+      apiClient.getScannerRules(),
+      apiClient.listQuarantine(),
+      apiClient.listWhitelist(),
+      apiClient.getPolicyStatus(),
+      apiClient.verifyEventsIntegrity(),
+      apiClient.listAuditLog(100, 0),
+    ] as const);
+    const [
+      summaryRes,
+      capsRes,
+      healthRes,
+      analyticsRes,
+      storageRes,
+      rulesRes,
+      quarantineRes,
+      whitelistRes,
+      policyRes,
+      integrityRes,
+      auditRes,
+    ] = results;
+
+    if (summaryRes.status === "fulfilled") setSummary(summaryRes.value);
+    if (capsRes.status === "fulfilled") setCapabilities(capsRes.value);
+    if (healthRes.status === "fulfilled") setHealth(healthRes.value);
+    if (analyticsRes.status === "fulfilled") setAnalytics(analyticsRes.value);
+    if (storageRes.status === "fulfilled") {
+      setFileScans(Array.isArray(storageRes.value.scans) ? storageRes.value.scans : []);
+      setFileAnalyses(
+        Array.isArray(storageRes.value.file_analyses) ? storageRes.value.file_analyses : [],
+      );
+    }
+    if (rulesRes.status === "fulfilled") setScannerRules(rulesRes.value);
+    if (quarantineRes.status === "fulfilled") setQuarantineRecords(quarantineRes.value);
+    if (whitelistRes.status === "fulfilled") setWhitelist(whitelistRes.value);
+    if (policyRes.status === "fulfilled") setPolicyStatus(policyRes.value);
+    if (policyRes.status === "fulfilled" || summaryRes.status === "fulfilled") {
+      setPolicyMode(
+        normalizePolicyMode(
+          (policyRes.status === "fulfilled" ? policyRes.value.mode : undefined) ||
+            (summaryRes.status === "fulfilled" ? summaryRes.value.policy_mode : undefined),
+        ),
+      );
+    }
+    if (integrityRes.status === "fulfilled") setIntegrity(integrityRes.value);
+    if (auditRes.status === "fulfilled") setAuditLogs(auditRes.value);
+
+    const failures = results.filter((r): r is PromiseRejectedResult => r.status === "rejected");
+    const everythingFailed = failures.length === results.length;
+    setApiOnline(!everythingFailed);
+    if (failures.length > 0) {
+      const first = failures[0]?.reason;
+      const message =
+        first instanceof Error && first.message ? first.message : "API request failed";
+      setCoreLoadError(
+        everythingFailed
+          ? `API unreachable: ${message}`
+          : `${failures.length} of ${results.length} data requests failed: ${message}`,
+      );
+    } else {
+      setCoreLoadError(null);
+    }
+  }, []);
+
+  const activeRangeRef = useRef(activeRange);
+  activeRangeRef.current = activeRange;
+
+  /** Coalesces concurrent refreshes (poll + WebSocket + operator) into one run + one rerun. */
+  const refreshCoreData = useCallback(
+    (rangeOverride?: ActivityTimeRange): Promise<void> => {
+      if (coreInFlightRef.current) {
+        coreRerunRef.current = true;
+        return coreInFlightRef.current;
       }
+      const run = (async () => {
+        try {
+          do {
+            coreRerunRef.current = false;
+            await runCoreRefresh(rangeOverride ?? activeRangeRef.current);
+          } while (coreRerunRef.current);
+        } finally {
+          coreInFlightRef.current = null;
+        }
+      })();
+      coreInFlightRef.current = run;
+      return run;
     },
-    [activeRange],
+    [runCoreRefresh],
   );
 
   const refreshAll = useCallback(async () => {
-    await Promise.all([refreshCoreData(), fetchPaginatedEvents()]);
+    const [, eventsResult] = await Promise.allSettled([refreshCoreData(), fetchPaginatedEvents()]);
+    if (eventsResult.status === "rejected" && !isAbortError(eventsResult.reason)) {
+      // Already surfaced through eventsError; nothing else to do.
+    }
   }, [refreshCoreData, fetchPaginatedEvents]);
 
   // Debounced refresh for WebSocket telemetry bursts
@@ -351,11 +483,22 @@ export function App() {
   useEffect(() => {
     let cancelled = false;
 
+    const deepLink = readNotificationDeepLink(window.location.search);
+    if (deepLink) stripNotificationParams();
+
     const init = async () => {
       try {
         await apiClient.bootstrapSession();
-      } catch {
-        // Retry gracefully via request layer if needed
+      } catch (err) {
+        if (cancelled) return;
+        // 401/403 already switched the session status (session-required screen).
+        if (!(err instanceof ApiError && (err.status === 401 || err.status === 403))) {
+          setApiOnline(false);
+          setCoreLoadError(
+            `API unreachable: ${err instanceof Error ? err.message : "session bootstrap failed"}`,
+          );
+        }
+        return;
       }
       if (cancelled) return;
       setSessionReady(true);
@@ -381,44 +524,32 @@ export function App() {
       } catch {
         // Non-blocking initial volume check
       }
-
-      // Handle Windows notification URL params (?toast_action=...&device_id=...)
-      const urlParams = new URLSearchParams(window.location.search);
-      const toastAction = urlParams.get("toast_action");
-      const inspectDev = urlParams.get("inspect_device") || urlParams.get("device_id");
-      if (toastAction || inspectDev) {
-        try {
-          window.history.replaceState({}, document.title, window.location.pathname);
-        } catch {
-          // Ignore history restriction
-        }
-        try {
-          if (toastAction === "allow" && inspectDev) {
-            await apiClient.allowDevice(inspectDev, "User clicked Let It Run");
-            await refreshAllRef.current();
-            pushToast(`Device ${inspectDev} permitted via notification action.`, "safe");
-          } else if (toastAction === "block" && inspectDev) {
-            await apiClient.blockDevice(inspectDev, "Blocked via notification action");
-            await refreshAllRef.current();
-            pushToast(`Device ${inspectDev} blocked via notification action.`, "warning");
-          } else if (inspectDev) {
-            setInspectDeviceId(inspectDev);
-          }
-        } catch (err) {
-          pushToast(
-            `Notification action failed: ${err instanceof Error ? err.message : "Request failed"}`,
-            "danger",
-          );
-        }
-      }
     };
+
+    // Notification deep links open the existing decision dialog for an explicit
+    // operator click; the URL itself never allows or blocks anything (NEW-10).
+    if (deepLink?.deviceId) {
+      if (deepLink.action === "allow" || deepLink.action === "block") {
+        setThreatDecision({
+          deviceId: deepLink.deviceId,
+          title: "Notification Decision Required",
+          message: `A desktop notification requested to ${
+            deepLink.action === "allow" ? "allow" : "block"
+          } this device. Review the device, then confirm the action explicitly.`,
+        });
+      } else {
+        setInspectDeviceId(deepLink.deviceId);
+      }
+    }
 
     void init();
 
     return () => {
       cancelled = true;
     };
-  }, [pushToast]);
+  }, []);
+
+  useEffect(() => apiClient.subscribeSession(setSessionStatus), []);
 
   // Debounced re-fetch of paginated events with AbortController to avoid search races
   useEffect(() => {
@@ -426,14 +557,14 @@ export function App() {
     const controller = new AbortController();
     const timer = window.setTimeout(
       () => {
-        void fetchPaginatedEvents(
+        fetchPaginatedEvents(
           eventsPage,
           verdictFilter,
           searchTerm,
           eventTypeFilter,
           controller.signal,
-        ).catch((err) => {
-          if (err instanceof DOMException && err.name === "AbortError") return;
+        ).catch(() => {
+          // Aborts are expected; other failures are shown via eventsError.
         });
       },
       searchTerm.trim() ? 180 : 0,
@@ -447,12 +578,12 @@ export function App() {
 
   // Periodic fallback sync (12s) in case WS is disconnected
   useEffect(() => {
-    if (!sessionReady) return;
+    if (!sessionReady || sessionStatus === "required" || sessionStatus === "forbidden") return;
     const timer = window.setInterval(() => {
       void refreshAll();
     }, 12000);
     return () => window.clearInterval(timer);
-  }, [sessionReady, refreshAll]);
+  }, [sessionReady, sessionStatus, refreshAll]);
 
   // --- WebSocket Stream Handler ---
   const handleWsFrame = useCallback(
@@ -517,10 +648,38 @@ export function App() {
     [pushToast, scheduleWsRefresh],
   );
 
-  const { wsConnected } = useTelemetryWebSocket({
-    enabled: sessionReady,
+  const { wsConnected, wsState } = useTelemetryWebSocket({
+    enabled: sessionReady && sessionStatus !== "required" && sessionStatus !== "forbidden",
     onFrame: handleWsFrame,
+    renewSession: () =>
+      apiClient.refreshSession().then(
+        () => true,
+        () => false,
+      ),
+    // Backfill anything missed while the socket was down.
+    onReconnected: () => {
+      void refreshAllRef.current();
+    },
+    onStopped: (reason) => {
+      apiClient.markSessionStatus(reason === "forbidden" ? "forbidden" : "required");
+    },
   });
+
+  const retryLoad = useCallback(() => {
+    if (apiClient.getSessionStatus() !== "active") {
+      apiClient
+        .bootstrapSession()
+        .then(() => {
+          setSessionReady(true);
+          return refreshAllRef.current();
+        })
+        .catch((err: unknown) => {
+          setCoreLoadError(err instanceof Error ? err.message : "Session bootstrap failed");
+        });
+      return;
+    }
+    void refreshAllRef.current();
+  }, []);
 
   // --- Responsive Sidebar Resize Listener ---
   useEffect(() => {
@@ -551,8 +710,9 @@ export function App() {
   const handleBlockDevice = async (deviceId: string, rethrow = false) => {
     try {
       const res = await apiClient.blockDevice(deviceId, "Manual containment by security officer");
-      soundEngine.playThreatAlert(soundEnabled);
-      pushToast(res.summary || `Device ${deviceId} blocked.`, res.blocked ? "danger" : "warning");
+      const outcome = deviceActionOutcome("block", res);
+      if (outcome.confirmed) soundEngine.playThreatAlert(soundEnabled);
+      pushToast({ title: outcome.title, message: outcome.message, severity: outcome.severity });
       await refreshAll();
     } catch (err) {
       pushToast(`Failed to block device: ${formatApiError(err, "Request failed")}`, "danger");
@@ -563,12 +723,9 @@ export function App() {
   const handleAllowDevice = async (deviceId: string, rethrow = false) => {
     try {
       const res = await apiClient.allowDevice(deviceId, "Approved by security officer");
-      soundEngine.playSuccessChime(soundEnabled);
-      const msg =
-        res.port_enabled === false
-          ? "Device marked SAFE in policy (Admin/root privileges required to re-enable hardware port)."
-          : "Device permitted to run and marked SAFE.";
-      pushToast(msg, "safe");
+      const outcome = deviceActionOutcome("allow", res);
+      if (outcome.severity === "safe") soundEngine.playSuccessChime(soundEnabled);
+      pushToast({ title: outcome.title, message: outcome.message, severity: outcome.severity });
       await refreshAll();
     } catch (err) {
       pushToast(`Failed to allow device: ${formatApiError(err, "Request failed")}`, "danger");
@@ -588,10 +745,19 @@ export function App() {
         pushToast("No mounted removable USB storage volumes detected to scan.", "info");
       } else {
         const newNote = res.new_files_count > 0 ? ` (${res.new_files_count} new/modified)` : "";
-        const msg = `Scanned ${res.files_scanned} file(s) across ${res.volumes_scanned} USB volume(s)${newNote} — Max Risk Score: ${res.max_risk_score}/100.`;
+        const gaps = summarizeScanGaps([res, ...(Array.isArray(res.results) ? res.results : [])]);
+        const msg = `Scanned ${res.files_scanned} file(s) across ${res.volumes_scanned} USB volume(s)${newNote} — Max Risk Score: ${res.max_risk_score}/100.${gaps.incomplete ? ` Coverage incomplete: ${gaps.messages.join(" ")}` : ""}`;
         const sev =
-          res.max_risk_score >= 50 ? "danger" : res.max_risk_score >= 20 ? "warning" : "safe";
-        pushToast(msg, sev);
+          res.max_risk_score >= 50
+            ? "danger"
+            : res.max_risk_score >= 20 || gaps.incomplete
+              ? "warning"
+              : "safe";
+        pushToast(
+          gaps.incomplete && sev === "warning"
+            ? { title: "Scan Incomplete", message: msg, severity: sev }
+            : { message: msg, severity: sev },
+        );
       }
     } catch (err) {
       pushToast(`USB storage scan failed: ${formatApiError(err, "Scan error")}`, "danger");
@@ -673,15 +839,33 @@ export function App() {
         evidence: Array.isArray(file.risk_factors)
           ? (file.risk_factors as Array<Record<string, unknown>>)
           : [],
+        // Lets the backend verify against the recorded analysis even after the
+        // device port was blocked (A2 / C5).
+        ...(file.scan_id ? { scan_id: file.scan_id } : {}),
+        ...(file.id ? { file_analysis_id: file.id } : {}),
       });
-      soundEngine.playSuccessChime(soundEnabled);
-      pushToast(
-        `Isolated '${rec.original_filename}' to Quarantine Vault (SHA-256 verified).`,
-        "safe",
-      );
+      if (rec.source_removed === false || rec.warning) {
+        pushToast({
+          title: "Isolated With Warning",
+          message: `'${rec.original_filename}' was copied to the vault, but ${
+            rec.warning || "the original file could not be removed from the USB volume"
+          }.`,
+          severity: "warning",
+        });
+      } else {
+        soundEngine.playSuccessChime(soundEnabled);
+        pushToast(
+          `Isolated '${rec.original_filename}' to Quarantine Vault (SHA-256 verified).`,
+          "safe",
+        );
+      }
       await refreshAll();
     } catch (err) {
-      pushToast(`Quarantine isolation failed: ${formatApiError(err, "Error")}`, "danger");
+      const message =
+        err instanceof ApiError && err.status === 409
+          ? `The file changed since it was scanned — rescan the volume before isolating. (${err.message})`
+          : formatApiError(err, "Error");
+      pushToast(`Quarantine isolation failed: ${message}`, "danger");
       if (rethrow) throw err;
     }
   };
@@ -764,7 +948,16 @@ export function App() {
     try {
       const res = await apiClient.createDatabaseBackup();
       setBackupModalData(res);
-      pushToast(`Verified SQLite backup created: ${res.backup_file}`, "safe");
+      const integrityOk =
+        String(res.integrity ?? "")
+          .trim()
+          .toLowerCase() === "ok";
+      pushToast(
+        integrityOk
+          ? `Verified SQLite backup created: ${res.backup_file}`
+          : `Backup created but integrity is ${String(res.integrity ?? "not reported").toUpperCase()}: ${res.backup_file}`,
+        integrityOk ? "safe" : "warning",
+      );
       await refreshCoreData();
     } catch (err) {
       pushToast(`Database backup failed: ${formatApiError(err, "Error")}`, "danger");
@@ -778,13 +971,28 @@ export function App() {
     try {
       const res = await apiClient.restoreDatabaseBackup(filename);
       await refreshAll();
+      const extras = [
+        res.safety_backup ? `safety backup: ${res.safety_backup}` : "",
+        res.migrated ? `migrated from schema v${res.source_schema_version ?? "?"}` : "",
+      ].filter(Boolean);
       pushToast(
-        `Restored SQLite database from '${res.restored_from}' (${res.event_count} events verified).`,
+        `Restored SQLite database from '${res.restored_from}' (${res.event_count} events verified)${
+          extras.length > 0 ? `; ${extras.join("; ")}` : ""
+        }.`,
         "safe",
       );
     } catch (err) {
-      pushToast(`Database restore failed: ${formatApiError(err, "Restore error")}`, "danger");
-      throw err;
+      const hints: Record<number, string> = {
+        422: "Invalid backup",
+        423: "Database locked — retry shortly",
+        500: "Restore failed and was rolled back; the live database is unchanged",
+        507: "Not enough disk space",
+      };
+      const hint = err instanceof ApiError ? hints[err.status] : undefined;
+      const detail = formatApiError(err, "Restore error");
+      const message = hint ? `${hint}: ${detail}` : detail;
+      pushToast(`Database restore failed: ${message}`, "danger");
+      throw new Error(message);
     }
   };
 
@@ -842,7 +1050,9 @@ export function App() {
           : section === "whitelist"
             ? "section-whitelist"
             : "section-monitor";
-    document.getElementById(targetId)?.scrollIntoView({ behavior: "smooth", block: "start" });
+    document
+      .getElementById(targetId)
+      ?.scrollIntoView({ behavior: prefersReducedMotion() ? "auto" : "smooth", block: "start" });
     if (isMobileViewport()) {
       setSidebarCollapsed(true);
     }
@@ -850,6 +1060,11 @@ export function App() {
 
   // Urgent Banner Calculation from Authoritative Summary Devices
   const blockedSummaryDevice = summary?.devices.find((d) => d.verdict === "BLOCKED") ?? null;
+  const blockedSummaryConfirmed = blockedSummaryDevice
+    ? isConfirmedBlocked(resolveDeviceEnforcement(blockedSummaryDevice))
+    : false;
+  const scanGaps = summarizeScanGaps(fileScans);
+  const sessionBlocked = sessionStatus === "required" || sessionStatus === "forbidden";
   const blockedSignature = blockedSummaryDevice
     ? `${blockedSummaryDevice.device_id}::${blockedSummaryDevice.latest_time}`
     : null;
@@ -878,6 +1093,8 @@ export function App() {
         connectedDevicesCount={summary?.connected_devices ?? 0}
         quarantinedCount={summary?.quarantined_count ?? 0}
         wsConnected={wsConnected}
+        wsState={wsState}
+        sessionStatus={sessionStatus}
         apiOnline={apiOnline}
         capabilities={capabilities}
         appVersion={health?.app_version ?? capabilities?.app_version ?? "0.2.0"}
@@ -921,7 +1138,46 @@ export function App() {
         />
 
         <main className="app-main" id="main-content" tabIndex={-1}>
-          {showAlertBanner && blockedSummaryDevice ? (
+          {sessionBlocked ? (
+            <section
+              className="onboarding-card"
+              aria-labelledby="session-required-title"
+              id="session-required-card"
+            >
+              <div className="onboarding-copy">
+                <strong id="session-required-title">
+                  {sessionStatus === "forbidden" ? "Access Forbidden" : "Session Required"}
+                </strong>
+                <span>
+                  {sessionStatus === "forbidden"
+                    ? "This page's address or origin is not permitted by the local API. Open USB Analyzer from its launcher (or run usb-analyzer open) so it loads from the trusted local address."
+                    : "Your dashboard session is missing or has expired. Open USB Analyzer from its launcher, or run usb-analyzer open, to start a new authenticated session."}
+                </span>
+              </div>
+              <div className="onboarding-actions">
+                <button type="button" className="btn-secondary btn-sm" onClick={retryLoad}>
+                  <RefreshCw size={13} aria-hidden="true" />
+                  <span>Retry</span>
+                </button>
+              </div>
+            </section>
+          ) : null}
+
+          {!sessionBlocked && coreLoadError ? (
+            <div className="inline-danger-banner" role="alert" id="core-load-error">
+              <AlertTriangle size={16} aria-hidden="true" />
+              <div className="inline-banner-copy">
+                <strong>{apiOnline ? "Some Data Failed to Load" : "API Unreachable"}</strong>
+                <span>{coreLoadError}</span>
+              </div>
+              <button type="button" className="btn-secondary btn-sm" onClick={retryLoad}>
+                <RefreshCw size={13} aria-hidden="true" />
+                <span>Retry</span>
+              </button>
+            </div>
+          ) : null}
+
+          {!sessionBlocked && showAlertBanner && blockedSummaryDevice ? (
             <section id="security-alert-banner" className="alert-banner" role="alert">
               <div className="alert-banner-left">
                 <div className="alert-banner-icon" aria-hidden="true">
@@ -929,7 +1185,9 @@ export function App() {
                 </div>
                 <div className="alert-banner-copy">
                   <div id="alert-banner-title" className="alert-banner-title">
-                    CRITICAL HARDWARE THREAT INTERCEPTED
+                    {blockedSummaryConfirmed
+                      ? "CRITICAL HARDWARE THREAT BLOCKED"
+                      : "CRITICAL HARDWARE THREAT DETECTED — NOT BLOCKED"}
                   </div>
                   <div id="alert-banner-msg" className="alert-banner-msg">
                     {blockedSummaryDevice.name} — {blockedSummaryDevice.reason}
@@ -971,79 +1229,91 @@ export function App() {
             </section>
           ) : null}
 
-          <OverviewSection
-            summary={summary}
-            capabilities={capabilities}
-            integrity={integrity}
-            policyMode={policyMode}
-            onOpenCapabilitiesMatrix={() => setMitreOpen(true)}
-            onOpenSettings={() => setSettingsOpen(true)}
-            onVerifyIntegrity={() => void handleVerifyIntegrity()}
-            onCreateBackup={() => void handleCreateBackup()}
-            backupBusy={backupBusy}
-          />
+          {sessionBlocked ? null : (
+            <>
+              <OverviewSection
+                apiOnline={apiOnline}
+                scanGaps={scanGaps}
+                yaraActive={scannerRules ? Boolean(scannerRules.yara_x_active) : null}
+                summary={summary}
+                capabilities={capabilities}
+                integrity={integrity}
+                policyMode={policyMode}
+                onOpenCapabilitiesMatrix={() => setMitreOpen(true)}
+                onOpenSettings={() => setSettingsOpen(true)}
+                onVerifyIntegrity={() => void handleVerifyIntegrity()}
+                onCreateBackup={() => void handleCreateBackup()}
+                backupBusy={backupBusy}
+              />
 
-          <InspectionSection
-            activeTab={activeTab}
-            onTabChange={setActiveTab}
-            verdictFilter={verdictFilter}
-            onVerdictFilterChange={(val) => {
-              setVerdictFilter(val);
-              setEventsPage(0);
-            }}
-            searchTerm={searchTerm}
-            policyMode={policyMode}
-            devices={summary?.devices ?? []}
-            events={events}
-            eventsTotalCount={eventsTotalCount}
-            eventsPage={eventsPage}
-            eventsPageSize={EVENTS_PAGE_SIZE}
-            eventTypeFilter={eventTypeFilter}
-            onEventTypeFilterChange={(val) => {
-              setEventTypeFilter(val);
-              setEventsPage(0);
-            }}
-            onEventsPageChange={setEventsPage}
-            fileScans={fileScans}
-            fileAnalyses={fileAnalyses}
-            scannerRules={scannerRules}
-            quarantineRecords={quarantineRecords}
-            quarantineStatusFilter={quarantineStatusFilter}
-            onQuarantineStatusFilterChange={setQuarantineStatusFilter}
-            auditLogs={auditLogs}
-            integrity={integrity}
-            scanningStorage={scanningStorage}
-            refreshing={refreshing}
-            onScanStorage={() => void handleScanStorage()}
-            onRefreshAll={() => void handleRefreshAll()}
-            onOpenClearLogDialog={() => setClearLogOpen(true)}
-            onInspectDevice={(devId) => setInspectDeviceId(devId)}
-            onInspectFile={(f) => setInspectFile(f)}
-            onIsolateFile={(f) => void handleIsolateFile(f)}
-            onConfirmQuarantineAction={(record, action) => setQuarantinePrompt({ record, action })}
-            onVerifyIntegrity={() => void handleVerifyIntegrity()}
-            onCreateBackup={() => void handleCreateBackup()}
-            onDownloadReport={handleDownloadReport}
-          />
+              <InspectionSection
+                activeTab={activeTab}
+                onTabChange={setActiveTab}
+                verdictFilter={verdictFilter}
+                onVerdictFilterChange={(val) => {
+                  setVerdictFilter(val);
+                  setEventsPage(0);
+                }}
+                searchTerm={searchTerm}
+                policyMode={policyMode}
+                devices={summary?.devices ?? []}
+                events={events}
+                eventsTotalCount={eventsTotalCount}
+                eventsPage={eventsPage}
+                eventsPageSize={EVENTS_PAGE_SIZE}
+                eventTypeFilter={eventTypeFilter}
+                onEventTypeFilterChange={(val) => {
+                  setEventTypeFilter(val);
+                  setEventsPage(0);
+                }}
+                onEventsPageChange={setEventsPage}
+                fileScans={fileScans}
+                fileAnalyses={fileAnalyses}
+                scannerRules={scannerRules}
+                quarantineRecords={quarantineRecords}
+                quarantineStatusFilter={quarantineStatusFilter}
+                onQuarantineStatusFilterChange={setQuarantineStatusFilter}
+                auditLogs={auditLogs}
+                integrity={integrity}
+                scanningStorage={scanningStorage}
+                refreshing={refreshing}
+                onScanStorage={() => void handleScanStorage()}
+                onRefreshAll={() => void handleRefreshAll()}
+                onOpenClearLogDialog={() => setClearLogOpen(true)}
+                onInspectDevice={(devId) => setInspectDeviceId(devId)}
+                onInspectFile={(f) => setInspectFile(f)}
+                onIsolateFile={(f) => void handleIsolateFile(f)}
+                onConfirmQuarantineAction={(record, action) =>
+                  setQuarantinePrompt({ record, action })
+                }
+                onVerifyIntegrity={() => void handleVerifyIntegrity()}
+                onCreateBackup={() => void handleCreateBackup()}
+                onDownloadReport={handleDownloadReport}
+                loadError={coreLoadError}
+                eventsError={eventsError}
+                onRetryLoad={retryLoad}
+              />
 
-          <div className="bento-bottom-grid">
-            <ActivityTimelineCard
-              analytics={analytics}
-              activeRange={activeRange}
-              onRangeChange={(range) => void handleRangeChange(range)}
-            />
+              <div className="bento-bottom-grid">
+                <ActivityTimelineCard
+                  analytics={analytics}
+                  activeRange={activeRange}
+                  onRangeChange={(range) => void handleRangeChange(range)}
+                />
 
-            <WhitelistPolicyCard
-              policyMode={policyMode}
-              whitelist={whitelist}
-              onPolicyModeChange={(mode) => void handlePolicyModeChange(mode)}
-              onOpenAddWhitelist={() => {
-                setWhitelistPrefill(null);
-                setWhitelistModalOpen(true);
-              }}
-              onRevokeWhitelist={(entry) => void handleRevokeWhitelist(entry)}
-            />
-          </div>
+                <WhitelistPolicyCard
+                  policyMode={policyMode}
+                  whitelist={whitelist}
+                  onPolicyModeChange={(mode) => void handlePolicyModeChange(mode)}
+                  onOpenAddWhitelist={() => {
+                    setWhitelistPrefill(null);
+                    setWhitelistModalOpen(true);
+                  }}
+                  onRevokeWhitelist={(entry) => void handleRevokeWhitelist(entry)}
+                />
+              </div>
+            </>
+          )}
         </main>
       </div>
 
@@ -1134,6 +1404,7 @@ export function App() {
       <SettingsDialog
         open={settingsOpen}
         policyMode={policyMode}
+        policyStatus={policyStatus}
         soundEnabled={soundEnabled}
         themePreference={themePreference}
         capabilities={capabilities}

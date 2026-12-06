@@ -1,33 +1,44 @@
 @echo off
-setlocal EnableExtensions
+rem Stop USB Analyzer. Paths resolve relative to this script (%~dp0) and are always quoted.
+setlocal EnableExtensions DisableDelayedExpansion
 title USB Analyzer - Stop Protection
-cd /d "%~dp0"
+set "UA_ROOT=%~dp0"
+cd /d "%UA_ROOT%"
+
+rem 0. Installed layout: same data dir / port as the Scheduled Tasks.
+if exist "%UA_ROOT%usb_analyzer_layout.cmd" call "%UA_ROOT%usb_analyzer_layout.cmd"
+if /i "%USB_ANALYZER_LAYOUT_DATA%"=="localappdata" if not defined USB_ANALYZER_DATA_DIR set "USB_ANALYZER_DATA_DIR=%LOCALAPPDATA%\USBAnalyzer"
+if /i "%USB_ANALYZER_LAYOUT_DATA%"=="explicit" if not defined USB_ANALYZER_DATA_DIR set "USB_ANALYZER_DATA_DIR=%USB_ANALYZER_LAYOUT_DATA_DIR%"
+if defined USB_ANALYZER_LAYOUT_MODE set "PYTHONDONTWRITEBYTECODE=1"
 
 rem 1. Locate Python virtual environment (prefer code\.venv, fall back to root venv or .venv)
 set "PYTHON_EXE="
-if exist "%~dp0code\.venv\Scripts\python.exe" (
-    set "PYTHON_EXE=%~dp0code\.venv\Scripts\python.exe"
-) else if exist "%~dp0venv\Scripts\python.exe" (
-    set "PYTHON_EXE=%~dp0venv\Scripts\python.exe"
-) else if exist "%~dp0.venv\Scripts\python.exe" (
-    set "PYTHON_EXE=%~dp0.venv\Scripts\python.exe"
-)
+if exist "%UA_ROOT%code\.venv\Scripts\python.exe" set "PYTHON_EXE=%UA_ROOT%code\.venv\Scripts\python.exe"
+if not defined PYTHON_EXE if exist "%UA_ROOT%venv\Scripts\python.exe" set "PYTHON_EXE=%UA_ROOT%venv\Scripts\python.exe"
+if not defined PYTHON_EXE if exist "%UA_ROOT%.venv\Scripts\python.exe" set "PYTHON_EXE=%UA_ROOT%.venv\Scripts\python.exe"
+if defined PYTHON_EXE goto :have_python
+echo [ERROR] Python virtual environment not found.
+echo         Checked:
+echo           - "%UA_ROOT%code\.venv\Scripts\python.exe"
+echo           - "%UA_ROOT%venv\Scripts\python.exe"
+echo           - "%UA_ROOT%.venv\Scripts\python.exe"
+exit /b 1
 
-if not defined PYTHON_EXE (
-    echo [ERROR] Python virtual environment not found.
-    echo         Checked:
-    echo           - "%~dp0code\.venv\Scripts\python.exe"
-    echo           - "%~dp0venv\Scripts\python.exe"
-    echo           - "%~dp0.venv\Scripts\python.exe"
-    exit /b 1
-)
+:have_python
+if defined PYTHONPATH goto :pythonpath_append
+set "PYTHONPATH=%UA_ROOT%code"
+goto :pythonpath_done
+:pythonpath_append
+set "PYTHONPATH=%UA_ROOT%code;%PYTHONPATH%"
+:pythonpath_done
 
-if defined PYTHONPATH (
-    set "PYTHONPATH=%~dp0code;%PYTHONPATH%"
-) else (
-    set "PYTHONPATH=%~dp0code"
-)
+rem 2. Scheduled-task layout: end the tasks first so Task Scheduler does not restart them.
+if /i not "%USB_ANALYZER_LAYOUT_MODE%"=="scheduled-tasks" goto :stop_processes
+echo [*] Ending USB Analyzer Scheduled Tasks (requires an Administrator prompt)...
+schtasks /End /TN "USBAnalyzerMonitor" >nul 2>&1
+schtasks /End /TN "USBAnalyzerAPI" >nul 2>&1
 
+:stop_processes
 echo [*] Stopping USB Analyzer background service...
 "%PYTHON_EXE%" -m usb_analyzer.service stop
 set "STOP_EXIT=%errorlevel%"
@@ -36,6 +47,6 @@ if not "%STOP_EXIT%"=="0" (
     exit /b %STOP_EXIT%
 )
 
-rem 2. Verify remaining API and PID state honestly
-"%PYTHON_EXE%" -c "import json, sys; from usb_analyzer.service import get_service_status; st = get_service_status(); still_up = bool(st['api_active'] or any(st['running_pids'].values())); print('[CHECK] Post-stop status:', json.dumps({'status': st['status'], 'api_active': st['api_active'], 'monitor_active': st['monitor_active'], 'running_pids': st['running_pids']})); (print('[ERROR] USB Analyzer processes remain active. If running elevated or via Scheduled Tasks, run stop_usb_analyzer.bat as Administrator or use deploy\\windows\\uninstall_service.ps1.'), sys.exit(1)) if still_up else print('[OK] USB Analyzer background processes are stopped.')"
+rem 3. Verify remaining API and PID state honestly
+"%PYTHON_EXE%" "%UA_ROOT%deploy\common\launcher_check.py" --expect-stopped
 exit /b %errorlevel%

@@ -1377,7 +1377,8 @@ def create_app(
         def _normalize(item: dict[str, Any]) -> dict[str, Any]:
             # Legacy rows carry the old vocabulary (informational/high_suspicious/...); map them onto C1.
             # coverage/scan_notes/absolute_path are persisted inside metadata_json; lift them (C4).
-            meta = item.get("metadata") if isinstance(item.get("metadata"), dict) else {}
+            raw_meta = item.get("metadata")
+            meta: dict[str, Any] = raw_meta if isinstance(raw_meta, dict) else {}
             out = dict(item)
             out["classification"] = normalize_file_classification(item.get("classification"))
             out.setdefault("coverage", meta.get("coverage"))

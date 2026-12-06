@@ -12,6 +12,22 @@ _VID_RE = re.compile(r"VID_([0-9A-Fa-f]+)")
 _PID_RE = re.compile(r"PID_([0-9A-Fa-f]+)")
 _NUMERIC_RE = re.compile(r"^-\d+(?:\.\d+)?$")
 
+# Report wording per EnforcementStatus, used only when a block event carries no
+# explicit ``action_taken``. Values mirror usb_analyzer.core.contracts.EnforcementStatus;
+# the strings are deliberately literal so a report never overstates containment.
+_BLOCK_ACTION_BY_STATUS: dict[str, str] = {
+    "blocked_active_port": "Isolated",
+    "block_pending": "Block Pending",
+    "block_failed": "Block Failed",
+    "block_requires_elevation": "Block Failed (Elevation Required)",
+    "block_requires_reboot": "Block Pending Reboot",
+    "unavailable": "Enforcement Unavailable",
+    "unverified": "Containment Unverified",
+    "detection_only": "Detected, Not Blocked",
+    "unblock_failed": "Unblock Failed",
+    "unblocked_active_port": "Port Enabled",
+}
+
 
 @dataclass(slots=True)
 class DeviceReportState:
@@ -301,10 +317,19 @@ def _summarize_single_device(device_id: str, ev_list: list[DeviceEvent]) -> Devi
     if is_allowed and latest_decision is not None:
         action = str((latest_decision.details or {}).get("action_taken") or "Allowed & Active")
     elif is_blocked:
-        if last_block_ev and (last_block_ev.details or {}).get("blocked") is False:
-            action = str((last_block_ev.details or {}).get("action_taken") or "Block Failed (Elevate)")
-        else:
-            action = str(((last_block_ev.details or {}) if last_block_ev else {}).get("action_taken") or "Isolated & Disabled")
+        block_details = (last_block_ev.details or {}) if last_block_ev else {}
+        action = str(block_details.get("action_taken") or "")
+        if not action:
+            # Never assert containment, or a specific cause of failure, that the
+            # event does not evidence. A block can be outstanding because it needs
+            # elevation, needs a reboot, was a dry run, or because enforcement is
+            # unavailable on this platform. The old fallbacks hard-coded
+            # "Isolated & Disabled" and "Block Failed (Elevate)", so a live port
+            # was reported as contained and privileges were guessed as the cause.
+            action = _BLOCK_ACTION_BY_STATUS.get(
+                str(block_details.get("enforcement_status") or ""),
+                "Isolated" if block_details.get("blocked") is True else "Containment Unverified",
+            )
     elif is_warning:
         action = "Held for Review"
     elif is_disconnected:
@@ -514,9 +539,21 @@ def csv_safe_cell(value: Any) -> str:
     text = str(value)
     if not text:
         return ""
-    first = text[0]
-    if first in ("=", "+", "@", "\t", "\r"):
+    # Spreadsheets skip leading whitespace before deciding a cell is a formula, so
+    # " =cmd|'/c calc'!A0" is evaluated exactly like "=cmd|'/c calc'!A0". Testing
+    # only text[0] therefore missed every payload with a leading space, tab or
+    # newline. Test the whitespace-stripped text, and keep the original intact so
+    # the exported value is not silently altered.
+    stripped = text.lstrip(" \t\r\n\v\f")
+    if not stripped:
+        return text
+    first = stripped[0]
+    if first in ("=", "+", "@"):
         return f"'{text}"
-    if first == "-" and not _NUMERIC_RE.match(text):
+    if first == "-" and not _NUMERIC_RE.match(stripped):
+        return f"'{text}"
+    # A leading tab/CR/LF is itself a formula lead in some spreadsheet importers,
+    # and an embedded newline would otherwise break the row into two records.
+    if text[0] in ("\t", "\r", "\n") or "\n" in text or "\r" in text:
         return f"'{text}"
     return text

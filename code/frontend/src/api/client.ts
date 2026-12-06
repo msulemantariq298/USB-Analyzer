@@ -28,8 +28,9 @@ import type {
 export const API_BASE = "/api/v1";
 
 /** Renew this long before the session cookie's `expires_at`. */
-const SESSION_RENEW_MARGIN_MS = 60_000;
-const SESSION_RENEW_MIN_DELAY_MS = 5_000;
+/** Renew at this fraction of the remaining session lifetime (an expired cookie cannot be renewed). */
+export const SESSION_RENEW_FRACTION = 0.8;
+const SESSION_RENEW_MIN_DELAY_MS = 1_000;
 const MAX_TIMER_DELAY_MS = 2_147_000_000;
 
 export class ApiError extends Error {
@@ -70,7 +71,8 @@ export async function readErrorMessage(response: Response): Promise<string> {
         .join("; ");
     }
     if (detail && typeof detail === "object") {
-      const nested = (detail as { message?: unknown; detail?: unknown }).message ??
+      const nested =
+        (detail as { message?: unknown; detail?: unknown }).message ??
         (detail as { detail?: unknown }).detail;
       if (typeof nested === "string" && nested.trim()) return nested;
     }
@@ -171,18 +173,27 @@ export class ApiClient {
     return this.establishSession(null);
   }
 
+  private postSession(launchTicket: string | null): Promise<Response> {
+    return fetch(`${API_BASE}/auth/session`, {
+      method: "POST",
+      credentials: "same-origin",
+      cache: "no-store",
+      headers: {
+        Accept: "application/json",
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ launch_ticket: launchTicket }),
+    });
+  }
+
   private establishSession(launchTicket: string | null): Promise<SessionBootstrapResponse> {
     const run = (async () => {
-      const response = await fetch(`${API_BASE}/auth/session`, {
-        method: "POST",
-        credentials: "same-origin",
-        cache: "no-store",
-        headers: {
-          Accept: "application/json",
-          "Content-Type": "application/json",
-        },
-        body: JSON.stringify({ launch_ticket: launchTicket }),
-      });
+      let response = await this.postSession(launchTicket);
+      // A rejected (used/expired) ticket is a hard 401 even with a valid cookie, so
+      // try exactly one cookie-only renewal before declaring the session required.
+      if (response.status === 401 && launchTicket !== null) {
+        response = await this.postSession(null);
+      }
       if (!response.ok) {
         const detail = await readErrorMessage(response);
         this.csrfToken = null;
@@ -217,13 +228,14 @@ export class ApiClient {
     }
   }
 
-  /** Proactively renew shortly before `expires_at` (epoch seconds). */
+  /** Proactively renew at ~80 % of the remaining lifetime before `expires_at` (epoch seconds). */
   private scheduleRenewal(): void {
     this.clearRenewal();
     if (this.expiresAt === null) return;
+    const remaining = this.expiresAt * 1000 - Date.now();
     const delay = Math.min(
       MAX_TIMER_DELAY_MS,
-      Math.max(SESSION_RENEW_MIN_DELAY_MS, this.expiresAt * 1000 - Date.now() - SESSION_RENEW_MARGIN_MS),
+      Math.max(SESSION_RENEW_MIN_DELAY_MS, Math.floor(remaining * SESSION_RENEW_FRACTION)),
     );
     this.renewTimer = setTimeout(() => {
       this.renewTimer = null;
@@ -243,6 +255,14 @@ export class ApiClient {
     if (this.sessionPromise) {
       await this.sessionPromise;
       return;
+    }
+    // Once the server refused a session, ordinary requests fail fast instead of
+    // re-POSTing /auth/session in a loop; only an explicit bootstrap may retry.
+    if (this.sessionStatus === "required" || this.sessionStatus === "forbidden") {
+      throw new ApiError(
+        this.sessionStatus === "required" ? 401 : 403,
+        this.sessionStatus === "required" ? "Session required" : "Access forbidden",
+      );
     }
     if (this.csrfToken === null) {
       await this.bootstrapSession();
@@ -567,28 +587,12 @@ export class ApiClient {
       ? endpointOrUrl
       : `${API_BASE}${endpointOrUrl.startsWith("/") ? endpointOrUrl : `/${endpointOrUrl}`}`;
 
-    const fetchWithAuth = async (retried = false): Promise<Response> => {
-      await this.ensureSession();
-      const headers = new Headers();
-      if (this.csrfToken) {
-        headers.set("X-CSRF-Token", this.csrfToken);
-      }
-      const response = await fetch(url, {
-        method: "GET",
-        credentials: "same-origin",
-        cache: "no-store",
-        headers,
-      });
-      if (response.status === 401 && !retried) {
-        await this.bootstrapSession(true);
-        return fetchWithAuth(true);
-      }
-      return response;
-    };
-
-    const response = await fetchWithAuth(false);
+    const response = await this.fetchWithSession(url, {
+      method: "GET",
+      headers: { Accept: "*/*" },
+    });
     if (!response.ok) {
-      const detail = await this.readErrorMessage(response);
+      const detail = await readErrorMessage(response);
       throw new ApiError(response.status, detail);
     }
 

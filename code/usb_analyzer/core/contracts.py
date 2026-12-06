@@ -111,6 +111,20 @@ _LEGACY_SCAN_CLASSIFICATIONS: dict[str, ScanClassification] = {
     "infected": ScanClassification.CONFIRMED_MALICIOUS,
     "unscannable": ScanClassification.UNABLE_TO_SCAN,
     "partial": ScanClassification.PARTIALLY_SCANNED,
+    # Graded suspicion tiers. These are NOT merely historical: ``high_suspicious``
+    # is still the live default in ``storage_scanner/quarantine.py`` and
+    # ``api/schemas.py``. Without these entries a completed scan that raised a
+    # heuristic hit, or raised nothing of note, degrades to ERROR -- a false error
+    # state, and the mirror image of the false-clean state we guard against.
+    # ``informational`` means the scan completed and found nothing actionable, so
+    # CLEAN is correct here; coverage gaps travel as PARTIALLY_SCANNED and
+    # UNABLE_TO_SCAN, which outrank CLEAN in SCAN_CLASSIFICATION_PRECEDENCE, so an
+    # incomplete scan still cannot roll up as clean.
+    "informational": ScanClassification.CLEAN,
+    "benign": ScanClassification.CLEAN,
+    "low_suspicious": ScanClassification.SUSPICIOUS,
+    "medium_suspicious": ScanClassification.SUSPICIOUS,
+    "high_suspicious": ScanClassification.SUSPICIOUS,
 }
 
 # Ordered from least to most severe for aggregate (per-scan) verdicts. Incomplete
