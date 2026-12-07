@@ -6,7 +6,7 @@
 | :--- | :--- |
 | Source branch | `improvements` (tracking `origin/improvements`) |
 | Starting commit | `b86a4d9a71700e62d48c7bc3d48832119340162a` (matches the audited HEAD) |
-| Implementation branch | `claude/comprehensive-remediation` |
+| Implementation branch | `remediation/comprehensive` |
 | Working tree at start | Clean (no uncommitted user changes) |
 | Product version | `0.2.0` (`code/pyproject.toml`, `core/config.py::APP_VERSION`) |
 | Host | Windows 11 Home x64, Python 3.14.0 (repo `venv/`), Node 24.16 / npm 11.13 |

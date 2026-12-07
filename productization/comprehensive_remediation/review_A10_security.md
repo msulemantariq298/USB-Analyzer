@@ -1,6 +1,6 @@
 # A10 Independent Security Review (adversarial)
 
-Branch `claude/comprehensive-remediation` @ `1961635`, baseline `b86a4d9`. Reviewer did not write the code.
+Branch `remediation/comprehensive` @ `1961635`, baseline `b86a4d9`. Reviewer did not write the code.
 Method: real exploit attempts against an isolated in-process FastAPI app (TestClient, temp
 `USB_ANALYZER_*` dirs, `ENFORCEMENT_DRY_RUN=1`, default production-like settings: no testserver, no dev origins),
 plus source reading. No product file was modified. No hardware, no installer, no real data touched.
@@ -101,7 +101,7 @@ Everything else is Low/Info. Keystroke privacy invariant: confirmed (hashed scan
 ## 3. Executed attack log - exact commands
 
 All from `D:\Study\Info sec\Project\USB-Analyzer\code` with `..\venv\Scripts\python.exe <script>`; scripts live in
-`C:\Users\Usman\AppData\Local\Temp\claude\s\967528678069\scratchpad\a10\`. Helper `h.py` builds an isolated
+`C:\Users\Usman\AppData\Local\Temp\review_scratch\a10\`. Helper `h.py` builds an isolated
 `Settings()` (temp dirs for DATA_DIR, DATABASE_PATH, QUARANTINE_DIR, LOG_DIR, SPOOL_DIR, AUTH_TOKEN_PATH,
 `ENFORCEMENT_DRY_RUN=1`) and a `TestClient(base_url="http://127.0.0.1:8000")`.
 

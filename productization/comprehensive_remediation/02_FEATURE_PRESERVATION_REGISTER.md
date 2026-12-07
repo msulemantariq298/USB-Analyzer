@@ -1,6 +1,6 @@
 # 02 - Feature Preservation Register (A11 independent acceptance review)
 
-Baseline: `b86a4d9` (pre-remediation). HEAD: `claude/comprehensive-remediation` at `1961635` plus the orchestrator's
+Baseline: `b86a4d9` (pre-remediation). HEAD: `remediation/comprehensive` at `1961635` plus the orchestrator's
 uncommitted edits present in the working tree during review (`code/usb_analyzer/api/main.py`,
 `code/tests/test_uasp_device_identity_api.py`). Reviewer: A11 (read-only; did not author this code).
 Status legend: UNCHANGED, IMPROVED, CHANGED (behaviour differs; justification judged), REMOVED (regression).
