@@ -972,9 +972,10 @@ def create_app(
     ) -> DeviceEvent:
         def _persist() -> DeviceEvent:
             store = _active_event_store(rt)
-            added_ev = store.add(event)
-            _persist_scan_if_completed(store, added_ev)
-            return added_ev
+            # Scan result rows (file_scans / file_analyses) are persisted only by the internal scan sink.
+            # An API caller's scan.completed body is stored as an ordinary event but must never become
+            # the recorded scan that authorises quarantine of a path (A10-02).
+            return store.add(event)
 
         added = await asyncio.to_thread(_persist)
         await rt.broadcast_telemetry("event_added", added.model_dump(mode="json"))
