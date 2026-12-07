@@ -718,9 +718,11 @@ def create_app(
     def create_launch_ticket(request: Request, rt: RuntimeDep) -> LaunchTicketResponse:
         """Mint a single-use dashboard launch ticket. Requires the local API token (never a cookie)."""
         _reject_cross_site(request)
-        rt.auth_rate_limiter.check("auth.launch_ticket", _client_key(request))
         cfg = rt.settings
         if cfg.auth_enabled and not request_has_valid_api_token(request, cfg):
+            # Only failed credentials are counted, so a local process spamming bad tokens cannot lock
+            # the legitimate token holder out of dashboard bootstrap (A10-05).
+            rt.auth_rate_limiter.check("auth.launch_ticket", _client_key(request))
             raise HTTPException(
                 status_code=401,
                 detail="Unauthorized: launch tickets require X-API-Token or Authorization Bearer token.",
@@ -750,7 +752,6 @@ def create_app(
         (renewal: new session id, original issue time, bounded by the absolute lifetime).
         """
         _reject_cross_site(request)
-        rt.auth_rate_limiter.check("auth.session", _client_key(request))
         cfg = rt.settings
 
         issued = None
@@ -758,6 +759,7 @@ def create_app(
             issued = issue_session(cfg)
         elif payload is not None and payload.launch_ticket is not None:
             if not rt.launch_tickets.consume(payload.launch_ticket, binding=api_token_fingerprint(cfg)):
+                rt.auth_rate_limiter.check("auth.session", _client_key(request))
                 raise HTTPException(
                     status_code=401,
                     detail="Launch ticket is invalid, expired, or already used. " + session_required_detail,
@@ -772,6 +774,7 @@ def create_app(
                 issued = renew_session(claims, cfg)
 
         if issued is None:
+            rt.auth_rate_limiter.check("auth.session", _client_key(request))
             raise HTTPException(status_code=401, detail=session_required_detail)
 
         set_session_cookie(response, issued)
