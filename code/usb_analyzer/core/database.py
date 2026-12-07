@@ -30,6 +30,7 @@ from usb_analyzer.core.migrations import (
     missing_schema_objects,
     read_user_version,
     sqlite_connection,
+    unexpected_schema_objects,
 )
 
 logger = logging.getLogger(__name__)
@@ -1091,6 +1092,13 @@ class DatabaseBackupManager:
                         f"Backup '{name}' is missing required schema objects: {shown}",
                         code="schema_incomplete",
                     )
+                foreign = unexpected_schema_objects(conn)
+                if foreign:
+                    raise InvalidBackupError(
+                        f"Backup '{name}' contains triggers or views the application does not create "
+                        f"({', '.join(foreign[:4])}); refusing to restore it",
+                        code="schema_unexpected_objects",
+                    )
         except InvalidBackupError:
             raise
         except sqlite3.Error as exc:
@@ -1282,6 +1290,7 @@ class DatabaseBackupManager:
             integrity = str(conn.execute("PRAGMA integrity_check").fetchone()[0])
             version = read_user_version(conn)
             missing = missing_schema_objects(conn, SCHEMA_VERSION)
+            missing = missing + unexpected_schema_objects(conn)
         if integrity.lower() != "ok" or version != SCHEMA_VERSION or missing:
             raise InvalidBackupError("The migrated backup copy failed verification", code="staged_verification_failed")
 
