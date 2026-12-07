@@ -159,6 +159,16 @@ def missing_schema_objects(connection: sqlite3.Connection, version: int) -> list
     return missing
 
 
+def unexpected_schema_objects(connection: sqlite3.Connection) -> list[str]:
+    """Return triggers and views present in the database.
+
+    The application creates neither, so any found in a restore candidate is foreign code that would run
+    inside the live database after restore (A10-03).
+    """
+    rows = connection.execute("SELECT type, name FROM sqlite_master WHERE type IN ('trigger', 'view')").fetchall()
+    return sorted(f"{row[0]} {row[1]}" for row in rows)
+
+
 def read_user_version(connection: sqlite3.Connection) -> int:
     row = connection.execute("PRAGMA user_version").fetchone()
     return int(row[0]) if row is not None else 0
