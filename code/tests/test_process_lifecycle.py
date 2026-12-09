@@ -249,7 +249,9 @@ def test_start_orphan_safety_api_pid_is_persisted_before_monitor_spawn(
 
 def test_service_lock_is_exclusive_and_released(tmp_path: Path) -> None:
     lock = tmp_path / "service.lock"
-    with plc.service_lock(lock, timeout_seconds=1.0), pytest.raises(plc.ServiceLockTimeout), plc.service_lock(
+    with plc.service_lock(lock, timeout_seconds=1.0), pytest.raises(
+        plc.ServiceLockTimeout, match=r"start/open is in progress"
+    ), plc.service_lock(
         lock, timeout_seconds=0.2, poll_seconds=0.05
     ):
         pass
@@ -274,7 +276,7 @@ def test_start_service_serialises_on_the_service_lock(
     thread.start()
     try:
         assert held.wait(5.0)
-        with pytest.raises(plc.ServiceLockTimeout):
+        with pytest.raises(plc.ServiceLockTimeout, match=r"start/open is in progress"):
             service.start_service(open_browser=False, monitor_platform="linux", settings=cfg)
         assert spawn.cmds == []
     finally:
@@ -521,3 +523,51 @@ def test_real_checkout_is_detected_as_source() -> None:
         assert config_mod.get_repo_root() == root
     else:
         pytest.skip(f"tests are running from an installed layout: {root}")
+
+
+def test_cooperative_stop_signal_watcher_and_graceful_stop_service(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cfg = _settings(tmp_path)
+    stop_event = threading.Event()
+
+    with plc.watch_stop_signal(cfg, stop_event, poll_seconds=0.02):
+        assert stop_event.is_set() is False
+        plc.write_stop_signal(cfg)
+        assert stop_event.wait(timeout=1.0) is True
+
+    plc.clear_stop_signal(cfg)
+    assert plc.is_stop_requested(cfg) is False
+
+    # Verify stop_service tries cooperative stop first and skips _terminate_pid_tree when process exits
+    pid_file = service.get_pid_file(cfg)
+    pid_file.write_text(json.dumps({"monitor_pid": 62001}), encoding="utf-8")
+    checks = {"n": 0}
+    saw_stop_file_during_wait: list[bool] = []
+    terminated: list[int] = []
+
+    def fake_is_running(pid: int) -> bool:
+        if pid != 62001:
+            return False
+        checks["n"] += 1
+        if checks["n"] == 1:
+            return True
+        saw_stop_file_during_wait.append(plc.is_stop_requested(cfg))
+        return False
+
+    monkeypatch.setattr(service, "is_pid_running", fake_is_running)
+    monkeypatch.setattr(service, "_is_verified_usb_analyzer_pid", lambda _pid, _ct=None: True)
+    monkeypatch.setattr(
+        service,
+        "_terminate_pid_tree",
+        lambda pid, timeout_seconds=3.0: terminated.append(pid) or True,
+    )
+    monkeypatch.setattr(psutil, "net_connections", lambda kind="inet": [])
+    monkeypatch.setattr(psutil, "process_iter", lambda attrs=None: [])
+
+    stopped = service.stop_service(settings=cfg, grace_seconds=0.5)
+    assert stopped == 1
+    assert saw_stop_file_during_wait == [True]
+    assert terminated == []
+    assert plc.is_stop_requested(cfg) is False

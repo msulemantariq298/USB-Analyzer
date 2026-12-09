@@ -181,15 +181,6 @@ class QuarantineState(StrEnum):
     FAILED = "failed"
 
 
-class VolumePresence(StrEnum):
-    """Relationship between a scanned volume and the live system."""
-
-    MOUNTED = "mounted"  # currently mounted and verified as USB removable storage
-    PREVIOUSLY_MOUNTED = "previously_mounted"  # seen in a recorded scan, not mounted now
-    DISCONNECTED = "disconnected"  # parent USB device absent
-    BLOCKED = "blocked"  # parent USB device disabled by enforcement
-
-
 __all__ = [
     "SCAN_CLASSIFICATION_PRECEDENCE",
     "EnforcementResult",
@@ -197,7 +188,6 @@ __all__ = [
     "enforcement_result_from_legacy",
     "QuarantineState",
     "ScanClassification",
-    "VolumePresence",
     "normalize_scan_classification",
     "worst_scan_classification",
 ]

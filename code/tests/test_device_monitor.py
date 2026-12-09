@@ -617,9 +617,10 @@ def test_monitor_mains_wire_logging_token_and_resilient_sink(
             captured["listener_stopped"] = True
 
     class DummyScanService:
-        def __init__(self, event_sink, policy_engine=None) -> None:
+        def __init__(self, event_sink, policy_engine=None, scan_store=None) -> None:
             captured["scanner_sink"] = event_sink
             captured["scanner_policy"] = policy_engine
+            captured["scanner_scan_store"] = scan_store
 
         def __enter__(self):
             return self
@@ -675,9 +676,44 @@ def test_monitor_mains_wire_logging_token_and_resilient_sink(
     assert len(settings.auth_token_path.read_text(encoding="utf-8").strip()) >= 16
     assert captured["detector_sink"] is captured["monitor_sink"]
     assert captured["scanner_sink"] is captured["monitor_sink"]
+    assert isinstance(captured["scanner_scan_store"], EventStore)
     assert captured["listener_started"] is True
     assert captured["listener_stopped"] is True
     assert captured["scanner_closed"] is True
     assert captured["shutdown_flushed"] is True
     assert captured["monitor_interval"] == 0.25
     assert captured["monitor_populate_initial"] is True
+
+
+def test_monitor_schedules_uasp_scsi_volume_under_canonical_usb_parent(tmp_path: Path) -> None:
+    parent_id = r"USB\VID_04E8&PID_61F5\S6XNNS0T12345"
+    uasp_disk = r"SCSI\DISK&VEN_SAMSUNG&PROD_PSSD_T7\7&2A12B34&0&000000"
+    parent_dev = UsbDevice(device_id=parent_id, name="Samsung PSSD T7", serial_number="S6XNNS0T12345")
+    scsi_dev = UsbDevice(
+        device_id=uasp_disk,
+        name="Samsung PSSD T7 SCSI Disk Device",
+        volume_paths=("G:\\",),
+        parent_device_id=parent_id,
+        serial_number="S6XNNS0T12345",
+        provenance={"canonical_usb_id": parent_id, "node_role": "uasp_disk"},
+    )
+
+    class UaspProvider:
+        calls = 0
+
+        def list_devices(self):
+            self.calls += 1
+            return {} if self.calls == 1 else {parent_id: parent_dev, uasp_disk: scsi_dev}
+
+    scheduler = Mock()
+    stop_event = Mock(spec=Event)
+    stop_event.wait.side_effect = [False, True]
+
+    DeviceMonitor(
+        UaspProvider(),
+        EventStore(tmp_path / "uasp.db"),
+        interval_seconds=0.01,
+        storage_scan_scheduler=scheduler,
+    ).run(stop_event)
+
+    scheduler.schedule.assert_called_once_with(parent_id, "G:\\")

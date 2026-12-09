@@ -8,6 +8,7 @@ its physical USB parent through the live inventory, and still refuse when that c
 
 from __future__ import annotations
 
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
@@ -136,3 +137,160 @@ def test_isolate_accepts_a_uasp_scsi_node_for_a_recorded_scan(inventory: None, t
     assert resp.status_code == 201, resp.text
     assert resp.json()["device_id"] == PARENT
     assert not sample.exists()
+
+
+def test_policy_engine_uasp_block_and_whitelist_reconcile_clears_all_ids(tmp_path: Path) -> None:
+    from usb_analyzer.core.contracts import EnforcementResult, EnforcementStatus
+    from usb_analyzer.policy.engine import PolicyEngine
+    from usb_analyzer.policy.models import PolicyMode, WhitelistEntry
+    from usb_analyzer.policy.store import WhitelistStore
+
+    class FakeResultBlocker:
+        def __init__(self) -> None:
+            self.disable_calls: list[str] = []
+            self.enable_calls: list[str] = []
+
+        def disable_device_result(self, device_id: str) -> EnforcementResult:
+            self.disable_calls.append(device_id)
+            return EnforcementResult(EnforcementStatus.BLOCKED_ACTIVE_PORT, "Disabled", device_id)
+
+        def enable_device_result(self, device_id: str) -> EnforcementResult:
+            self.enable_calls.append(device_id)
+            return EnforcementResult(EnforcementStatus.UNBLOCKED_ACTIVE_PORT, "Enabled", device_id)
+
+    store = WhitelistStore(tmp_path / "uasp_policy.db")
+    blocker = FakeResultBlocker()
+    engine = PolicyEngine(store=store, blocker=blocker, mode=PolicyMode.ENFORCE, inventory_provider=_inventory)
+
+    decision, block_ev = engine.block_threat(SCSI_NODE, "Malware on UASP drive", threat_type="storage_malware")
+    assert decision.device_id == PARENT
+    assert block_ev.device_id == PARENT
+    assert blocker.disable_calls == [PARENT]
+
+    records = engine.blocked_device_records()
+    assert PARENT.casefold() in records
+    assert SCSI_NODE.casefold() in records
+    assert records[PARENT.casefold()]["serial_number"] == "4C530001230101"
+    assert SCSI_NODE in records[PARENT.casefold()]["alternate_device_ids"]
+    assert PARENT in records[SCSI_NODE.casefold()]["alternate_device_ids"]
+
+    # Reconcile by child SCSI_NODE OR serial/VID/PID -> unblocks PARENT and removes BOTH IDs
+    entry = WhitelistEntry(
+        name="Trusted SanDisk Extreme",
+        vendor_id="0781",
+        product_id="5583",
+        serial_number="4C530001230101",
+    )
+    results = engine.reconcile_whitelist_entry(entry)
+    assert len(results) == 1
+    assert results[0].status == EnforcementStatus.UNBLOCKED_ACTIVE_PORT
+    assert blocker.enable_calls == [PARENT]
+    assert PARENT not in engine.blocked_device_ids
+    assert SCSI_NODE not in engine.blocked_device_ids
+    assert engine.blocked_device_records() == {}
+
+    # Also test matching by alternate child device_id directly
+    engine.block_threat(SCSI_NODE, "Re-block UASP", threat_type="storage_malware")
+    child_entry = WhitelistEntry(name="Match by child ID", device_id=SCSI_NODE)
+    results2 = engine.reconcile_whitelist_entry(child_entry)
+    assert len(results2) == 1
+    assert blocker.enable_calls == [PARENT, PARENT]
+    assert engine.blocked_device_records() == {}
+
+
+def test_is_protected_console_hid_checks_alternate_and_child_ids(tmp_path: Path) -> None:
+    from usb_analyzer.policy.engine import PolicyEngine
+    from usb_analyzer.policy.models import PolicyMode
+    from usb_analyzer.policy.store import WhitelistStore
+
+    parent_kbd = r"USB\VID_046D&PID_C31C\KBD_001"
+    mi_kbd = r"USB\VID_046D&PID_C31C&MI_00\7&1&0&0000"
+    hid_kbd = r"HID\VID_046D&PID_C31C&MI_00\8&1&0&0000"
+    inv = {
+        parent_kbd: SimpleNamespace(
+            device_id=parent_kbd,
+            parent_device_id=None,
+            provenance={"canonical_usb_id": parent_kbd, "child_device_ids": f"{mi_kbd}|{hid_kbd}"},
+        )
+    }
+    engine = PolicyEngine(store=WhitelistStore(tmp_path / "hid.db"), mode=PolicyMode.ENFORCE)
+    engine.update_inventory(inv)
+    engine.enroll_console_hid(parent_kbd, vendor_id="046D", product_id="C31C", serial_number="KBD_001")
+
+    assert engine.is_protected_console_hid(parent_kbd) is True
+    assert engine.is_protected_console_hid(hid_kbd) is True
+    assert engine.is_protected_console_hid(mi_kbd) is True
+    assert engine.is_protected_console_hid(r"USB\VID_9999&PID_0001\UNRELATED", alternate_device_ids=[hid_kbd]) is True
+
+
+def test_storage_scan_canonicalizes_uasp_scsi_node_for_quarantine(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    usb = tmp_path / "uasp_vol"
+    usb.mkdir()
+    sample = usb / "dropper.ps1"
+    sample.write_text("Invoke-Expression 'bad'\n", encoding="utf-8")
+
+    inv = {
+        PARENT: SimpleNamespace(
+            device_id=PARENT,
+            parent_device_id=None,
+            volume_paths=[],
+            provenance={"canonical_usb_id": PARENT, "child_device_ids": SCSI_NODE},
+        ),
+        SCSI_NODE: SimpleNamespace(
+            device_id=SCSI_NODE,
+            parent_device_id=PARENT,
+            volume_paths=[str(usb)],
+            provenance={"canonical_usb_id": PARENT, "parent_usb_id": PARENT},
+        ),
+    }
+    monkeypatch.setattr(api_main, "get_connected_usb_devices", lambda rt=None: inv)
+
+    client = TestClient(api_main.app)
+    scan_resp = client.post(
+        "/api/v1/storage/scan",
+        json={"device_id": SCSI_NODE, "volume_path": str(usb)},
+        headers=_headers(),
+    )
+    assert scan_resp.status_code == 200, scan_resp.text
+    scanned = scan_resp.json()["results"]
+    assert len(scanned) == 1
+    assert scanned[0]["device_id"] == PARENT
+    scan_id = scanned[0]["scan_id"]
+
+    # Both the child SCSI_NODE and canonical PARENT work cleanly with /quarantine against the recorded scan.
+    quar_resp = client.post(
+        "/api/v1/quarantine",
+        json={"source_path": str(sample), "device_id": SCSI_NODE, "scan_id": scan_id},
+        headers=_headers(),
+    )
+    assert quar_resp.status_code == 201, quar_resp.text
+    assert quar_resp.json()["device_id"] == PARENT
+    assert not sample.exists()
+
+
+def test_storage_scan_rejects_ancestor_reparse_point_component(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    usb = tmp_path / "usb_root"
+    sub = usb / "nested_junc" / "payload"
+    sub.mkdir(parents=True)
+    monkeypatch.setattr(
+        api_main,
+        "get_mounted_usb_volumes",
+        lambda rt=None: [(PARENT, usb)],
+    )
+    monkeypatch.setattr(
+        api_main,
+        "_has_reparse_point_component",
+        lambda path, **kwargs: "nested_junc" in str(path),
+    )
+
+    resp = TestClient(api_main.app).post(
+        "/api/v1/storage/scan",
+        json={"volume_path": str(sub)},
+        headers=_headers(),
+    )
+    assert resp.status_code == 403
+    assert "reparse point" in resp.json()["detail"].lower()

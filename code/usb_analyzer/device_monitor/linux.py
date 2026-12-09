@@ -40,7 +40,9 @@ import httpx
 
 from usb_analyzer.core.api_client import ApiEventClient, ResilientEventSink
 from usb_analyzer.core.config import get_settings
+from usb_analyzer.core.database import EventStore
 from usb_analyzer.core.logging_config import close_managed_handlers, configure_logging
+from usb_analyzer.core.process_lifecycle import watch_stop_signal
 from usb_analyzer.core.spool import OfflineEventSpool
 from usb_analyzer.device_monitor.fingerprint import (
     USB_DEVICE_CLASSES,
@@ -1199,6 +1201,21 @@ class LinuxUdevProvider(DeviceProvider):
             drained += 1
         return drained
 
+    @staticmethod
+    def _wait_timeout(timeout_seconds: float, stop_event: Event | None) -> bool:
+        """Wait up to ``timeout_seconds`` honoring ``stop_event``; return True if stopped."""
+        if timeout_seconds <= 0:
+            return stop_event is not None and stop_event.is_set() is True
+        if stop_event is not None:
+            if stop_event.is_set() is True:
+                return True
+            if type(stop_event) is Event:
+                return bool(stop_event.wait(timeout_seconds))
+            # Support test mocks/custom Event-like objects while still blocking on real waits.
+            return bool(stop_event.wait(timeout_seconds))
+        time.sleep(timeout_seconds)
+        return False
+
     def wait_for_change(
         self,
         timeout_seconds: float = 1.0,
@@ -1214,8 +1231,7 @@ class LinuxUdevProvider(DeviceProvider):
 
         monitor = self._ensure_monitor()
         if monitor is None:
-            if stop_event is not None:
-                stop_event.wait(timeout_seconds)
+            self._wait_timeout(timeout_seconds, stop_event)
             return False
 
         import select
@@ -1224,8 +1240,7 @@ class LinuxUdevProvider(DeviceProvider):
         try:
             fd = monitor.fileno()
         except (OSError, AttributeError, ValueError):
-            if stop_event is not None:
-                stop_event.wait(timeout_seconds)
+            self._wait_timeout(timeout_seconds, stop_event)
             return False
 
         while not (stop_event is not None and stop_event.is_set()):
@@ -1238,14 +1253,15 @@ class LinuxUdevProvider(DeviceProvider):
                 logger.debug("udev netlink select failed (%s); dropping monitor", exc)
                 self._udev_monitor = None
                 self._monitor_failed_at = time.monotonic()
+                left = deadline - time.monotonic()
+                if left > 0:
+                    self._wait_timeout(left, stop_event)
                 return False
             if readable:
                 self._drain(monitor)
                 if debounce_seconds > 0:
-                    if stop_event is not None and stop_event.wait(debounce_seconds):
+                    if self._wait_timeout(debounce_seconds, stop_event):
                         return False
-                    if stop_event is None:
-                        time.sleep(debounce_seconds)
                     self._drain(monitor)
                 return True
         return False
@@ -1349,6 +1365,7 @@ def main() -> None:
         ensure_api_token(settings.auth_token_path)
         provider = LinuxUdevProvider()
         policy_store = WhitelistStore(settings.database_path)
+        scan_store = EventStore(settings.database_path)
         effective_mode = policy_store.get_policy_mode() or settings.policy_mode
         policy_engine = PolicyEngine(
             store=policy_store,
@@ -1375,7 +1392,14 @@ def main() -> None:
                 hid_detector = BadUsbDetector(event_sink=resilient_sink, policy_engine=policy_engine)
                 hid_detector.start_listener()
                 try:
-                    with StorageScanService(resilient_sink, policy_engine=policy_engine) as scan_service:
+                    with (
+                        StorageScanService(
+                            resilient_sink,
+                            policy_engine=policy_engine,
+                            scan_store=scan_store,
+                        ) as scan_service,
+                        watch_stop_signal(settings, stop_event),
+                    ):
                         run_monitor(
                             provider,
                             resilient_sink,

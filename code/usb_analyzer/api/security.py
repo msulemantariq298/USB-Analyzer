@@ -38,7 +38,7 @@ import threading
 import time
 import urllib.parse
 from collections import OrderedDict, defaultdict, deque
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -63,6 +63,7 @@ ALLOWED_DEV_ORIGIN_PORTS = DEV_ORIGIN_PORTS  # backward-compatible alias (no lon
 ALLOWED_ORIGIN_HOSTS = LOOPBACK_ORIGIN_HOSTS
 WS_AUTH_TIMEOUT_SECONDS = 5.0
 WS_CLOSE_AUTH_FAILED = 4401
+WS_CLOSE_AUTH_REQUIRED = WS_CLOSE_AUTH_FAILED
 WS_CLOSE_POLICY_VIOLATION = 1008
 LAUNCH_TICKET_MAX_OUTSTANDING = 32
 SESSION_COOKIE_VERSION = "v2"
@@ -149,15 +150,8 @@ def api_token_fingerprint(settings: Settings) -> str:
 
 
 def _is_testserver_allowed(settings: Settings | None = None) -> bool:
-    """Return True only on an explicit opt-in.
-
-    ``settings.allow_testserver_origin`` (``USB_ANALYZER_ALLOW_TESTSERVER_ORIGIN``) is the
-    supported switch; the legacy explicit ``USB_ANALYZER_ALLOW_TESTSERVER=1`` variable is kept
-    as an alias. There is no implicit ``PYTEST_CURRENT_TEST`` detection.
-    """
-    if settings is not None and settings.allow_testserver_origin:
-        return True
-    return os.environ.get("USB_ANALYZER_ALLOW_TESTSERVER") == "1"
+    """Return True only when ``settings.allow_testserver_origin`` is explicitly enabled."""
+    return bool(settings is not None and settings.allow_testserver_origin)
 
 
 def allowed_service_ports(settings: Settings) -> frozenset[int]:
@@ -459,8 +453,57 @@ def create_session_tokens(settings: Settings) -> tuple[str, str]:
     return issued.cookie_value, issued.csrf_token
 
 
-def decode_session_cookie(cookie_value: str | None, settings: Settings) -> SessionClaims | None:
-    """Verify signature, expiry and absolute lifetime of a session cookie; return its claims."""
+class SessionRevocationStore:
+    """Thread-safe in-memory revocation registry for logged-out or rotated session ids."""
+
+    def __init__(self) -> None:
+        self._revoked: dict[str, float] = {}
+        self._lock = threading.Lock()
+
+    def _prune_locked(self, now: float) -> None:
+        expired = [sid for sid, exp in self._revoked.items() if exp <= now]
+        for sid in expired:
+            self._revoked.pop(sid, None)
+
+    def revoke(self, session_id: str, expires_at: float | int) -> None:
+        """Record ``session_id`` as revoked until ``expires_at`` (epoch seconds)."""
+        if not session_id:
+            return
+        now = time.time()
+        exp = float(expires_at)
+        with self._lock:
+            self._prune_locked(now)
+            if exp > now:
+                self._revoked[session_id] = exp
+
+    def is_revoked(self, session_id: str) -> bool:
+        """Return True if ``session_id`` has been revoked and has not yet expired."""
+        if not session_id:
+            return False
+        now = time.time()
+        with self._lock:
+            self._prune_locked(now)
+            return session_id in self._revoked
+
+    def clear(self) -> None:
+        """Clear all recorded revocations."""
+        with self._lock:
+            self._revoked.clear()
+
+    def __len__(self) -> int:
+        now = time.time()
+        with self._lock:
+            self._prune_locked(now)
+            return len(self._revoked)
+
+
+def decode_session_cookie(
+    cookie_value: str | None,
+    settings: Settings,
+    *,
+    revocation_store: SessionRevocationStore | None = None,
+) -> SessionClaims | None:
+    """Verify signature, expiry, revocation, and absolute lifetime of a session cookie; return its claims."""
     if not cookie_value or len(cookie_value) > 512:
         return None
     parts = cookie_value.strip().split(".")
@@ -484,6 +527,8 @@ def decode_session_cookie(cookie_value: str | None, settings: Settings) -> Sessi
         return None
     if now >= expires_at or now >= absolute_expires_at:
         return None
+    if revocation_store is not None and revocation_store.is_revoked(session_id):
+        return None
     return SessionClaims(
         session_id=session_id,
         issued_at=issued_at,
@@ -501,18 +546,25 @@ def renew_session(claims: SessionClaims, settings: Settings) -> IssuedSession | 
         return None
 
 
-def verify_session_cookie(cookie_value: str | None, settings: Settings) -> bool:
-    """Verify the signed HttpOnly session cookie (signature, expiry, absolute lifetime)."""
-    return decode_session_cookie(cookie_value, settings) is not None
+def verify_session_cookie(
+    cookie_value: str | None,
+    settings: Settings,
+    *,
+    revocation_store: SessionRevocationStore | None = None,
+) -> bool:
+    """Verify the signed HttpOnly session cookie (signature, expiry, revocation, absolute lifetime)."""
+    return decode_session_cookie(cookie_value, settings, revocation_store=revocation_store) is not None
 
 
 def verify_session_cookie_and_csrf(
     cookie_value: str | None,
     csrf_token: str | None,
     settings: Settings,
+    *,
+    revocation_store: SessionRevocationStore | None = None,
 ) -> bool:
     """Verify both the HttpOnly session cookie and its bound ``X-CSRF-Token`` header."""
-    claims = decode_session_cookie(cookie_value, settings)
+    claims = decode_session_cookie(cookie_value, settings, revocation_store=revocation_store)
     if claims is None or not csrf_token:
         return False
     secret = _derive_session_secret(settings)
@@ -605,13 +657,13 @@ def verify_api_token(presented: str | None, settings: Settings) -> bool:
     return hmac.compare_digest(presented.strip().encode("utf-8"), expected.encode("utf-8"))
 
 
-def extract_bearer_or_api_token(request: Request) -> str | None:
-    """Extract token from ``X-API-Token`` or ``Authorization: Bearer <token>``."""
-    api_token = request.headers.get(API_TOKEN_HEADER_NAME)
+def extract_bearer_or_api_token_from_headers(headers: Mapping[str, str]) -> str | None:
+    """Extract token from ``X-API-Token`` or ``Authorization: Bearer <token>`` headers."""
+    api_token = headers.get(API_TOKEN_HEADER_NAME)
     if api_token and api_token.strip():
         return api_token.strip()
 
-    auth_header = request.headers.get("authorization")
+    auth_header = headers.get("authorization")
     if auth_header:
         parts = auth_header.strip().split(None, 1)
         if len(parts) == 2 and parts[0].lower() == "bearer" and parts[1].strip():
@@ -619,12 +671,22 @@ def extract_bearer_or_api_token(request: Request) -> str | None:
     return None
 
 
+def extract_bearer_or_api_token(request: Request) -> str | None:
+    """Extract token from ``X-API-Token`` or ``Authorization: Bearer <token>``."""
+    return extract_bearer_or_api_token_from_headers(request.headers)
+
+
 def request_has_valid_api_token(request: Request, settings: Settings) -> bool:
     presented = extract_bearer_or_api_token(request)
     return presented is not None and verify_api_token(presented, settings)
 
 
-def authenticate_http_request(request: Request, settings: Settings) -> str:
+def authenticate_http_request(
+    request: Request,
+    settings: Settings,
+    *,
+    revocation_store: SessionRevocationStore | None = None,
+) -> str:
     """Authenticate an HTTP request via API token or HttpOnly session cookie + CSRF header."""
     if not settings.auth_enabled:
         return "local-unauthenticated"
@@ -634,7 +696,7 @@ def authenticate_http_request(request: Request, settings: Settings) -> str:
 
     cookie_val = request.cookies.get(SESSION_COOKIE_NAME)
     csrf_val = request.headers.get(CSRF_HEADER_NAME)
-    if verify_session_cookie_and_csrf(cookie_val, csrf_val, settings):
+    if verify_session_cookie_and_csrf(cookie_val, csrf_val, settings, revocation_store=revocation_store):
         return "dashboard-session"
 
     raise HTTPException(
@@ -646,10 +708,11 @@ def authenticate_http_request(request: Request, settings: Settings) -> str:
 
 @dataclass(frozen=True)
 class WebSocketPrincipal:
-    """Authenticated WebSocket identity; ``expires_at`` is set for cookie sessions."""
+    """Authenticated WebSocket identity; ``expires_at`` and ``session_id`` are set for cookie sessions."""
 
     method: str
     expires_at: int | None = None
+    session_id: str | None = None
 
 
 async def _close_quietly(websocket: WebSocket, code: int, reason: str) -> None:
@@ -662,24 +725,63 @@ async def authenticate_websocket_connection(
     settings: Settings,
     *,
     auth_timeout_seconds: float = WS_AUTH_TIMEOUT_SECONDS,
+    revocation_store: SessionRevocationStore | None = None,
 ) -> WebSocketPrincipal | None:
-    """Authenticate an accepted WebSocket via HttpOnly session cookie or first-frame JSON auth.
+    """Authenticate an accepted WebSocket via ``X-API-Token`` header, cookie+CSRF handshake, or first-frame API token.
 
     Returns a principal on success. On failure the socket is closed with code 4401 and
-    ``None`` is returned. A present-but-invalid/expired cookie fails immediately; without a
-    cookie the first frame must be ``{"type": "auth", "token": <API token>}`` (CLI clients).
-    Never reads secrets from URL query parameters or ``Sec-WebSocket-Protocol``.
+    ``None`` is returned. Browser cookie connections MUST supply a first JSON frame
+    ``{"type": "auth", "csrf_token": "<token>"}`` matching the cookie session. Never reads
+    secrets from URL query parameters or ``Sec-WebSocket-Protocol``.
     """
     if not settings.auth_enabled:
         return WebSocketPrincipal(method="local-unauthenticated")
 
+    header_token = extract_bearer_or_api_token_from_headers(websocket.headers)
+    if header_token is not None:
+        if await asyncio.to_thread(verify_api_token, header_token, settings):
+            return WebSocketPrincipal(method="api-token")
+        await _close_quietly(websocket, WS_CLOSE_AUTH_FAILED, "Invalid WebSocket credentials")
+        return None
+
     cookie_value = websocket.cookies.get(SESSION_COOKIE_NAME)
     if cookie_value:
-        claims = decode_session_cookie(cookie_value, settings)
-        if claims is not None:
-            return WebSocketPrincipal(method="dashboard-session", expires_at=claims.expires_at)
-        await _close_quietly(websocket, WS_CLOSE_AUTH_FAILED, "Session invalid or expired")
-        return None
+        claims = await asyncio.to_thread(
+            decode_session_cookie,
+            cookie_value,
+            settings,
+            revocation_store=revocation_store,
+        )
+        if claims is None:
+            await _close_quietly(websocket, WS_CLOSE_AUTH_FAILED, "Session invalid or expired")
+            return None
+        try:
+            csrf_payload: Any = await asyncio.wait_for(
+                websocket.receive_json(),
+                timeout=auth_timeout_seconds,
+            )
+        except (TimeoutError, WebSocketDisconnect, RuntimeError, ValueError, TypeError, KeyError):
+            await _close_quietly(websocket, WS_CLOSE_AUTH_REQUIRED, "WebSocket CSRF verification failed")
+            return None
+        csrf_token = (
+            csrf_payload.get("csrf_token")
+            if isinstance(csrf_payload, dict) and csrf_payload.get("type") == "auth"
+            else None
+        )
+        if not isinstance(csrf_token, str) or not await asyncio.to_thread(
+            verify_session_cookie_and_csrf,
+            cookie_value,
+            csrf_token,
+            settings,
+            revocation_store=revocation_store,
+        ):
+            await _close_quietly(websocket, WS_CLOSE_AUTH_REQUIRED, "WebSocket CSRF verification failed")
+            return None
+        return WebSocketPrincipal(
+            method="dashboard-session",
+            expires_at=claims.expires_at,
+            session_id=claims.session_id,
+        )
 
     try:
         raw_frame = await asyncio.wait_for(websocket.receive_text(), timeout=auth_timeout_seconds)
@@ -696,7 +798,7 @@ async def authenticate_websocket_connection(
     if (
         isinstance(payload, dict)
         and payload.get("type") == "auth"
-        and verify_api_token(payload.get("token"), settings)
+        and await asyncio.to_thread(verify_api_token, payload.get("token"), settings)
     ):
         return WebSocketPrincipal(method="api-token")
 

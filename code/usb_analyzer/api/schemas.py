@@ -61,6 +61,7 @@ class PolicyModeUpdateRequest(BaseModel):
 class DeviceBlockRequest(BaseModel):
     device_id: str
     reason: str = "Blocked by user decision following suspicious hardware alert"
+    confirm_console_hid: bool = False
 
 
 class DeviceAllowRequest(BaseModel):
@@ -99,6 +100,7 @@ class SummaryDeviceItem(BaseModel):
     action: str
     is_disconnected: bool
     latest_time: datetime
+    enforcement_status: str | None = None
 
 
 class SummaryResponse(BaseModel):
@@ -128,6 +130,9 @@ class EventsIntegrityResponse(BaseModel):
     checked_count: int
     broken_ids: list[str]
     head_hash: str
+    anchored_gaps: int = 0
+    errors: list[dict[str, Any]] = Field(default_factory=list)
+    first_broken_id: str | None = None
 
 
 class StorageResultsResponse(BaseModel):
@@ -175,6 +180,7 @@ class DatabaseBackupItem(BaseModel):
 
 class DatabaseRestoreRequest(BaseModel):
     filename: str
+    allow_broken_chain: bool = False
 
 
 class DatabaseRestoreResponse(BaseModel):
@@ -187,3 +193,6 @@ class DatabaseRestoreResponse(BaseModel):
     migrated: bool | None = None
     safety_backup: str | None = None  # filename of the pre-restore safety backup in backups/
     quarantine_reconciliation: dict[str, Any] | None = None
+    chain_valid: bool = True
+    broken_event_ids: list[str] = Field(default_factory=list)
+    anchored_gaps: int = 0

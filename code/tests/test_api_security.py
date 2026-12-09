@@ -406,9 +406,14 @@ def test_testserver_host_requires_explicit_opt_in(app_factory: Any, monkeypatch:
         strict.get(f"{API}/health", headers={"Host": "127.0.0.1:8000", "Origin": "http://testserver"}).status_code
         == 403
     )
-    # PYTEST_CURRENT_TEST no longer implicitly enables anything
+    # Neither PYTEST_CURRENT_TEST nor legacy USB_ANALYZER_ALLOW_TESTSERVER enables testserver (A10-10)
     monkeypatch.setenv("PYTEST_CURRENT_TEST", "fake::test")
+    monkeypatch.setenv("USB_ANALYZER_ALLOW_TESTSERVER", "1")
     assert strict.get(f"{API}/health").status_code == 421
+    assert (
+        strict.get(f"{API}/health", headers={"Host": "127.0.0.1:8000", "Origin": "http://testserver"}).status_code
+        == 403
+    )
 
 
 def test_malicious_host_rejected_for_websocket(client: TestClient) -> None:
@@ -458,12 +463,103 @@ def test_csp_header_allows_only_hashed_inline_script(client: TestClient) -> None
 # ---------------------------------------------------------------------------
 
 
-def test_websocket_valid_cookie_accepted(client: TestClient) -> None:
-    _browser_session(client)
+def test_websocket_valid_cookie_requires_csrf_handshake(client: TestClient) -> None:
+    csrf = _browser_session(client)["csrf_token"]
+
+    # Cookie without valid CSRF handshake frame is rejected with 4401
+    with client.websocket_connect(f"{API}/ws/telemetry", headers={"origin": "http://testserver"}) as ws_bad:
+        ws_bad.send_json({"type": "auth", "csrf_token": "wrong-csrf"})
+        with pytest.raises(WebSocketDisconnect) as exc_info:
+            ws_bad.receive_text()
+        assert exc_info.value.code == 4401
+
+    # Cookie + matching CSRF handshake succeeds
     with client.websocket_connect(f"{API}/ws/telemetry", headers={"origin": "http://testserver"}) as ws:
+        ws.send_json({"type": "auth", "csrf_token": csrf})
         assert ws.receive_json()["type"] == "connected"
         ws.send_text("ping")
         assert ws.receive_text() == "pong"
+
+
+def test_websocket_header_api_token_accepted(client: TestClient) -> None:
+    with client.websocket_connect(
+        f"{API}/ws/telemetry",
+        headers={"origin": "http://testserver", "X-API-Token": _token()},
+    ) as ws:
+        assert ws.receive_json()["type"] == "connected"
+        ws.send_text("ping")
+        assert ws.receive_text() == "pong"
+
+    with client.websocket_connect(
+        f"{API}/ws/telemetry",
+        headers={"origin": "http://testserver", "X-API-Token": "wrong-token"},
+    ) as ws_bad:
+        with pytest.raises(WebSocketDisconnect) as exc_info:
+            ws_bad.receive_text()
+        assert exc_info.value.code == 4401
+
+
+def test_cookie_renewal_revokes_old_session_cookie(client: TestClient) -> None:
+    first = _browser_session(client)
+    old_cookie = client.cookies[SESSION_COOKIE_NAME]
+    old_csrf = first["csrf_token"]
+
+    renewed = client.post(f"{API}/auth/session", headers=TESTSERVER_ORIGIN)
+    assert renewed.status_code == 200
+    assert client.cookies[SESSION_COOKIE_NAME] != old_cookie
+
+    # Replaying the rotated-out old cookie is rejected everywhere
+    replay = TestClient(api_main.app)
+    replay.cookies.set(SESSION_COOKIE_NAME, old_cookie)
+    assert replay.get(f"{API}/audit", headers={CSRF_HEADER_NAME: old_csrf}).status_code == 401
+    assert replay.get(f"{API}/auth/session", headers=TESTSERVER_ORIGIN).json()["authenticated"] is False
+    assert replay.post(f"{API}/auth/session", headers=TESTSERVER_ORIGIN).status_code == 401
+    with replay.websocket_connect(f"{API}/ws/telemetry", headers={"origin": "http://testserver"}) as ws:
+        with pytest.raises(WebSocketDisconnect) as exc_info:
+            ws.receive_text()
+        assert exc_info.value.code == 4401
+
+
+def test_logout_revokes_session_clears_cookie_and_closes_websocket(client: TestClient) -> None:
+    csrf = _browser_session(client)["csrf_token"]
+    old_cookie = client.cookies[SESSION_COOKIE_NAME]
+
+    # Logout enforces CSRF & Fetch Metadata
+    assert client.post(f"{API}/auth/logout", headers=TESTSERVER_ORIGIN).status_code == 401
+    assert (
+        client.post(
+            f"{API}/auth/logout",
+            headers={**TESTSERVER_ORIGIN, CSRF_HEADER_NAME: csrf, "Sec-Fetch-Site": "cross-site"},
+        ).status_code
+        == 403
+    )
+
+    with client.websocket_connect(f"{API}/ws/telemetry", headers={"origin": "http://testserver"}) as ws:
+        ws.send_json({"type": "auth", "csrf_token": csrf})
+        assert ws.receive_json()["type"] == "connected"
+
+        logout_resp = client.post(
+            f"{API}/auth/logout",
+            headers={**TESTSERVER_ORIGIN, CSRF_HEADER_NAME: csrf},
+        )
+        assert logout_resp.status_code == 200
+        assert logout_resp.json() == {"status": "logged_out"}
+        assert "max-age=0" in logout_resp.headers.get("set-cookie", "").lower()
+
+        with pytest.raises(WebSocketDisconnect) as exc_info:
+            ws.receive_text()
+        assert exc_info.value.code == 4401
+
+    # Old cookie cannot be reused on HTTP, GET /auth/session, renewal, or WS
+    replay = TestClient(api_main.app)
+    replay.cookies.set(SESSION_COOKIE_NAME, old_cookie)
+    assert replay.get(f"{API}/audit", headers={CSRF_HEADER_NAME: csrf}).status_code == 401
+    assert replay.get(f"{API}/auth/session", headers=TESTSERVER_ORIGIN).json()["authenticated"] is False
+    assert replay.post(f"{API}/auth/session", headers=TESTSERVER_ORIGIN).status_code == 401
+    with replay.websocket_connect(f"{API}/ws/telemetry", headers={"origin": "http://testserver"}) as ws_after:
+        with pytest.raises(WebSocketDisconnect) as exc_info2:
+            ws_after.receive_text()
+        assert exc_info2.value.code == 4401
 
 
 def test_websocket_expired_cookie_closed_4401(client: TestClient, clock: _Clock) -> None:
@@ -494,9 +590,10 @@ def test_websocket_tampered_cookie_closed_4401(client: TestClient) -> None:
 def test_websocket_closed_4401_when_session_expires_mid_stream(client: TestClient, clock: _Clock) -> None:
     ttl = api_main.settings.session_token_ttl_seconds
     clock.offset = -(ttl - 1.5)  # cookie expires ~1.5 s from now in real time
-    _browser_session(client)
+    csrf = _browser_session(client)["csrf_token"]
     clock.offset = 0
     with client.websocket_connect(f"{API}/ws/telemetry", headers={"origin": "http://testserver"}) as ws:
+        ws.send_json({"type": "auth", "csrf_token": csrf})
         assert ws.receive_json()["type"] == "connected"
         with pytest.raises(WebSocketDisconnect) as exc_info:
             ws.receive_text()

@@ -57,6 +57,14 @@ def _resolve_canonical_usb_id(device: UsbDevice | None) -> str | None:
     return None
 
 
+def _storage_scan_target_id(device_id: str, device: UsbDevice | None) -> str:
+    """Use physical USB parent ID for UASP SCSI disk scans so scans/blocks/quarantine share one ID."""
+    canonical_id = _resolve_canonical_usb_id(device)
+    if device_id.upper().startswith("SCSI\\DISK") and canonical_id:
+        return canonical_id
+    return device_id
+
+
 @dataclass(frozen=True)
 class UsbDevice:
     """Normalized subset of device metadata used by the shared event contract."""
@@ -379,6 +387,7 @@ class DeviceMonitor:
             canonical_id = _resolve_canonical_usb_id(device)
             if device_id in blocked_ids or (canonical_id is not None and canonical_id in blocked_ids):
                 continue
+            scan_device_id = _storage_scan_target_id(device_id, device)
             old_device = previous.get(device_id)
             previous_paths = (
                 {path.casefold() for path in old_device.volume_paths}
@@ -391,7 +400,7 @@ class DeviceMonitor:
                 active_keys.add(key)
 
                 if vol_cf not in previous_paths:
-                    self.storage_scan_scheduler.schedule(device_id, volume_path)
+                    self.storage_scan_scheduler.schedule(scan_device_id, volume_path)
                     self._last_volume_check[key] = now
                 elif callable(reschedule_fn):
                     last_checked = self._last_volume_check.get(key)
@@ -399,7 +408,7 @@ class DeviceMonitor:
                         last_checked is None
                         or (now - last_checked) >= self.rescan_check_interval_seconds
                     ):
-                        reschedule_fn(device_id, volume_path)
+                        reschedule_fn(scan_device_id, volume_path)
                         self._last_volume_check[key] = now
 
         for stale_key in list(self._last_volume_check):
@@ -433,6 +442,8 @@ class DeviceMonitor:
             len(initial),
         )
         self._sync_policy_mode_from_store()
+        if self.policy_engine is not None and callable(getattr(type(self.policy_engine), "update_inventory", None)):
+            self.policy_engine.update_inventory(initial)
         # Self-lockout guard: enroll the console keyboards/mice present at startup BEFORE
         # any spoofing / attack-hardware / whitelist / injection evaluation can block them.
 
@@ -450,8 +461,9 @@ class DeviceMonitor:
                     canonical_id = _resolve_canonical_usb_id(device)
                     if device_id in blocked_ids or (canonical_id is not None and canonical_id in blocked_ids):
                         continue
+                    scan_device_id = _storage_scan_target_id(device_id, device)
                     for volume_path in device.volume_paths:
-                        self.storage_scan_scheduler.schedule(device_id, volume_path)
+                        self.storage_scan_scheduler.schedule(scan_device_id, volume_path)
                         self._last_volume_check[(device_id, volume_path.casefold())] = now
             self._publish_heartbeat(status="running", force=True)
             previous = initial
@@ -470,6 +482,10 @@ class DeviceMonitor:
                     self._sync_policy_mode_from_store()
                     self._flush_pending_events()
                     current = dict(self.provider.list_devices())
+                    if self.policy_engine is not None and callable(
+                        getattr(type(self.policy_engine), "update_inventory", None)
+                    ):
+                        self.policy_engine.update_inventory(current)
                     events = diff_devices(previous, current)
                     for event in events:
                         self._process_event(event, current)
@@ -547,6 +563,10 @@ class DeviceMonitor:
                     flagged = spoof_reason
             canonical = _resolve_canonical_usb_id(device)
             target = canonical or device_id
+            raw_children = str((device.provenance or {}).get("child_device_ids") or "")
+            child_alts = [c.strip() for c in raw_children.split("|") if c.strip()]
+            if target != device_id:
+                child_alts.append(device_id)
             engine.enroll_console_hid(
                 target,
                 vendor_id=fp.vendor_id,
@@ -557,7 +577,7 @@ class DeviceMonitor:
                 device_type=dev_type,
                 name=device.name or fp.friendly_name,
                 flagged_reason=flagged,
-                alternate_device_ids=(device_id,) if target != device_id else (),
+                alternate_device_ids=tuple(child_alts),
             )
 
     def _decision_action_text(self, decision: PolicyDecision) -> str:
@@ -589,7 +609,12 @@ class DeviceMonitor:
             if self.policy_engine is not None:
                 # Physically unplugged: Linux re-authorizes on replug; on reconnect the
                 # policy re-evaluates the device, so drop it from the shared blocked set.
-                self.policy_engine.forget_blocked_device(event.device_id)
+                raw_children = str((event.details.get("provenance") or {}).get("child_device_ids") or "")
+                child_alts = [c.strip() for c in raw_children.split("|") if c.strip()]
+                if child_alts:
+                    self.policy_engine.forget_blocked_device(event.device_id, alternate_device_ids=child_alts)
+                else:
+                    self.policy_engine.forget_blocked_device(event.device_id)
                 # Persistent console enrollments survive disconnect (replug/resume stay
                 # protected); only enrollments flagged at startup are dropped.
                 self.policy_engine.unregister_console_hid(event.device_id)
@@ -665,7 +690,12 @@ class DeviceMonitor:
                 threat_type = "spoofed_identity"
                 alert_type = "device.spoofed_identity"
                 headline = f"Identity spoofing detected ({spoof_reason})"
-                threat_details: dict[str, Any] = dict(spoof_details)
+                threat_details: dict[str, Any] = {
+                    **spoof_details,
+                    "vendor_id": fp.vendor_id,
+                    "product_id": fp.product_id,
+                    "serial_number": serial,
+                }
             else:
                 risk = "Malicious Attacker Hardware"
                 threat_reason = attacker_reason or "Known attack hardware detected"
