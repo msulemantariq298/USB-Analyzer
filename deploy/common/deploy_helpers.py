@@ -33,6 +33,7 @@ import sysconfig
 import time
 import urllib.error
 import urllib.request
+from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
 from urllib.parse import urlparse
@@ -207,7 +208,8 @@ def cmd_schema_version(args: argparse.Namespace) -> int:
 # --------------------------------------------------------------------------- health
 def _fetch_health(url: str, timeout: float) -> dict[str, object] | None:
     try:
-        with urllib.request.urlopen(url, timeout=timeout) as resp:  # noqa: S310 - loopback-only, validated
+        # Loopback-only URL, validated by callers.
+        with urllib.request.urlopen(url, timeout=timeout) as resp:
             if resp.status != 200:
                 return None
             parsed = json.loads(resp.read().decode("utf-8"))
@@ -239,8 +241,61 @@ def _read_heartbeat(db_path: Path) -> dict[str, object] | None:
     return parsed if isinstance(parsed, dict) else None
 
 
-def heartbeat_is_fresh(heartbeat: dict[str, object] | None, *, since_epoch: float, max_age: float) -> bool:
-    """Return True when the heartbeat reports ``running`` and was written after ``since_epoch``."""
+def _is_pid_alive(pid: int) -> bool:
+    """Return True when ``pid`` appears to be a running non-zombie process (stdlib-only)."""
+    if pid <= 0:
+        return False
+    if os.name == "nt":
+        import ctypes
+        from ctypes import wintypes
+
+        PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+        STILL_ACTIVE = 259
+        ERROR_ACCESS_DENIED = 5
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        kernel32.OpenProcess.restype = wintypes.HANDLE
+        kernel32.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+        kernel32.GetExitCodeProcess.restype = wintypes.BOOL
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel32.CloseHandle.restype = wintypes.BOOL
+
+        handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+        if not handle:
+            # Elevated/SYSTEM monitor processes return ERROR_ACCESS_DENIED to unelevated callers.
+            return ctypes.get_last_error() == ERROR_ACCESS_DENIED
+        try:
+            exit_code = wintypes.DWORD(0)
+            if not kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
+                return False
+            return exit_code.value == STILL_ACTIVE
+        finally:
+            kernel32.CloseHandle(handle)
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+    stat_path = Path(f"/proc/{pid}/stat")
+    with contextlib.suppress(OSError):
+        stat_text = stat_path.read_text(encoding="utf-8", errors="replace")
+        rparen = stat_text.rfind(")")
+        if rparen != -1 and len(stat_text) > rparen + 2 and stat_text[rparen + 2] == "Z":
+            return False
+    return True
+
+
+def heartbeat_is_fresh(
+    heartbeat: dict[str, object] | None,
+    *,
+    since_epoch: float,
+    max_age: float,
+    pid_alive: Callable[[int], bool] | None = None,
+) -> bool:
+    """Return True when the heartbeat reports ``running``, is newer than ``since_epoch``, and its PID is alive."""
     if not heartbeat or str(heartbeat.get("status") or "").lower() != "running":
         return False
     raw = heartbeat.get("updated_at")
@@ -255,7 +310,12 @@ def heartbeat_is_fresh(heartbeat: dict[str, object] | None, *, since_epoch: floa
     updated_epoch = updated.timestamp()
     now = time.time()
     # Small clock-skew allowance: the heartbeat must come from the freshly started monitor.
-    return updated_epoch >= since_epoch - 2.0 and (now - updated_epoch) <= max_age
+    if updated_epoch < since_epoch - 2.0 or (now - updated_epoch) > max_age:
+        return False
+    raw_pid = heartbeat.get("pid")
+    if isinstance(raw_pid, int) and not isinstance(raw_pid, bool) and raw_pid > 0:
+        return (pid_alive or _is_pid_alive)(raw_pid)
+    return True
 
 
 def cmd_check_health(args: argparse.Namespace) -> int:
@@ -321,9 +381,7 @@ def verify_manifest(root: Path, manifest: Path) -> dict[str, object]:
     mismatched: list[str] = []
     unsafe: list[str] = []
     for digest, rel in entries:
-        rel_norm = rel.replace("\\", "/")
-        if rel_norm.startswith("./"):
-            rel_norm = rel_norm[2:]
+        rel_norm = rel.replace("\\", "/").removeprefix("./")
         candidate = (root / rel_norm).resolve()
         if rel_norm.startswith("/") or ".." in Path(rel_norm).parts or not candidate.is_relative_to(root):
             unsafe.append(rel)

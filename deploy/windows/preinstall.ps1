@@ -67,9 +67,8 @@ try {
     # 3. Writers stopped before anything else.
     $stopped = Stop-UARuntime -AppDir $layout.AppDir -LogPath $LogPath
     Write-UALog -LogPath $LogPath -Message "[*] Stopped $stopped USB Analyzer process(es)."
-    $tasksPresent = @(Get-UATaskNames | Where-Object { $null -ne (Get-ScheduledTask -TaskName $_ -ErrorAction SilentlyContinue) }).Count -gt 0
 
-    # 4. Code snapshot for rollback (the venv is preserved separately by bootstrap_venv.ps1).
+    # 4. Code, layout, and Scheduled Task XML snapshot for rollback (the venv is preserved separately by bootstrap_venv.ps1).
     $snapshot = Join-Path $layout.RollbackDir "snapshot"
     if (Test-Path -LiteralPath $layout.RollbackDir) {
         Remove-Item -LiteralPath $layout.RollbackDir -Recurse -Force
@@ -78,12 +77,16 @@ try {
     Copy-Item -LiteralPath $layout.PackageDir -Destination (Join-Path $snapshot "code") -Recurse -Force
     Get-ChildItem -LiteralPath (Join-Path $snapshot "code") -Recurse -Directory -Filter "__pycache__" | Remove-Item -Recurse -Force
     Copy-Item -LiteralPath $layout.Pyproject -Destination (Join-Path $snapshot "code\pyproject.toml") -Force
-    foreach ($item in @("deploy", "start_usb_analyzer.bat", "stop_usb_analyzer.bat", "MANIFEST.sha256")) {
+    $layoutExisted = Test-Path -LiteralPath $layout.LayoutFile -PathType Leaf
+    foreach ($item in @("deploy", "start_usb_analyzer.bat", "stop_usb_analyzer.bat", "MANIFEST.sha256", "usb_analyzer_layout.cmd")) {
         $source = Join-Path $layout.AppDir $item
         if (Test-Path -LiteralPath $source) {
             Copy-Item -LiteralPath $source -Destination $snapshot -Recurse -Force
         }
     }
+    $tasksDir = Join-Path $snapshot "tasks"
+    $snapshottedTasks = @(Save-UATaskXmlSnapshots -DestinationDir $tasksDir -LogPath $LogPath)
+    $tasksPresent = ($snapshottedTasks.Count -gt 0) -or (@(Get-UATaskNames | Where-Object { $null -ne (Get-ScheduledTask -TaskName $_ -ErrorAction SilentlyContinue) }).Count -gt 0)
     Write-UALog -LogPath $LogPath -Message "[+] Code snapshot saved to $snapshot"
 
     # 5. Database backup (stdlib helper; independent of the code being replaced).
@@ -130,7 +133,10 @@ try {
         backup_path    = $backupPath
         schema_before  = $schemaBefore
         snapshot_dir   = $snapshot
+        layout_existed = $layoutExisted
         tasks_present  = $tasksPresent
+        tasks_snapshot = $tasksDir
+        task_names     = @($snapshottedTasks)
         created_utc    = (Get-Date).ToUniversalTime().ToString("o")
     }
     $state | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $layout.RollbackDir "upgrade_state.json") -Encoding UTF8

@@ -86,7 +86,7 @@ $fingerprint = [BitConverter]::ToString(
     [Security.Cryptography.SHA256]::Create().ComputeHash([Text.Encoding]::UTF8.GetBytes($fingerprintText))
 ).Replace("-", "").ToLowerInvariant()
 $stampPath = Join-Path $layout.VenvDir "usb_analyzer_venv.json"
-$smokeImports = "import fastapi, uvicorn, httpx, psutil, pydantic_settings, yara_x, win32api, wmi"
+$smokeImports = "import fastapi, uvicorn, httpx, psutil, pydantic_settings, yara_x, win32api, wmi, usb_analyzer, usb_analyzer.core.config, usb_analyzer.core.database"
 
 if (-not $Force -and (Test-Path -LiteralPath $layout.VenvPython -PathType Leaf) -and (Test-Path -LiteralPath $stampPath -PathType Leaf)) {
     $stamp = Get-Content -LiteralPath $stampPath -Raw | ConvertFrom-Json

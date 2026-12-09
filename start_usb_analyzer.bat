@@ -7,7 +7,9 @@ title USB Analyzer - Background Defense Service
 set "UA_ROOT=%~dp0"
 cd /d "%UA_ROOT%"
 
-set "OPEN_DASHBOARD=0"
+set "OPEN_DASHBOARD=1"
+if /i "%~1"=="--no-open" set "OPEN_DASHBOARD=0"
+if /i "%~1"=="--no-browser" set "OPEN_DASHBOARD=0"
 if /i "%~1"=="--open" set "OPEN_DASHBOARD=1"
 
 rem 0. Installed layout: same data dir / port as the Scheduled Tasks (never <install dir>\data).
@@ -23,6 +25,16 @@ if exist "%UA_ROOT%code\.venv\Scripts\python.exe" set "PYTHON_EXE=%UA_ROOT%code\
 if not defined PYTHON_EXE if exist "%UA_ROOT%venv\Scripts\python.exe" set "PYTHON_EXE=%UA_ROOT%venv\Scripts\python.exe"
 if not defined PYTHON_EXE if exist "%UA_ROOT%.venv\Scripts\python.exe" set "PYTHON_EXE=%UA_ROOT%.venv\Scripts\python.exe"
 if defined PYTHON_EXE goto :have_python
+
+rem First-run convenience: automatically run setup when no virtual environment exists yet.
+if not defined USB_ANALYZER_LAYOUT_MODE if exist "%UA_ROOT%setup.bat" (
+    echo [*] First-time launch: no virtual environment found; running setup.bat...
+    call "%UA_ROOT%setup.bat"
+    if exist "%UA_ROOT%code\.venv\Scripts\python.exe" set "PYTHON_EXE=%UA_ROOT%code\.venv\Scripts\python.exe"
+    if not defined PYTHON_EXE if exist "%UA_ROOT%venv\Scripts\python.exe" set "PYTHON_EXE=%UA_ROOT%venv\Scripts\python.exe"
+    if not defined PYTHON_EXE if exist "%UA_ROOT%.venv\Scripts\python.exe" set "PYTHON_EXE=%UA_ROOT%.venv\Scripts\python.exe"
+    if defined PYTHON_EXE goto :have_python
+)
 echo [ERROR] Python virtual environment not found.
 echo         Checked:
 echo           - "%UA_ROOT%code\.venv\Scripts\python.exe"
@@ -30,8 +42,8 @@ echo           - "%UA_ROOT%venv\Scripts\python.exe"
 echo           - "%UA_ROOT%.venv\Scripts\python.exe"
 echo.
 echo Remediation (64-bit Python 3.11+ required):
-echo   powershell -ExecutionPolicy Bypass -File "%UA_ROOT%deploy\windows\bootstrap_venv.ps1" -RepoRoot "%UA_ROOT%."
-echo   or: py -3.12 -m venv code\.venv ^&^& code\.venv\Scripts\python.exe -m pip install -e ".\code[dev]"
+echo   Run .\setup.bat
+echo   or: cd code ^&^& uv sync --extra dev
 exit /b 1
 
 :have_python
@@ -92,6 +104,10 @@ if not exist "%DIST_INDEX%" (
 :start_service
 echo [*] Using Python interpreter: "%PYTHON_EXE%"
 if defined USB_ANALYZER_DATA_DIR echo [*] Data directory: "%USB_ANALYZER_DATA_DIR%"
+set "SINCE_EPOCH=0"
+set "LAUNCHER_CHECK=%UA_ROOT%deploy\common\launcher_check.py"
+for /f "usebackq delims=" %%T in (`""%PYTHON_EXE%" "%LAUNCHER_CHECK%" --print-epoch"`) do set "SINCE_EPOCH=%%T"
+if not defined SINCE_EPOCH set "SINCE_EPOCH=0"
 if /i not "%USB_ANALYZER_LAYOUT_MODE%"=="scheduled-tasks" goto :start_detached
 
 rem Scheduled-task layout: the elevated tasks own the API/monitor; start them if they are down.
@@ -114,7 +130,7 @@ if not "%START_EXIT%"=="0" (
 
 :verify
 rem 3. Verify /api/v1/health (database_ok) and a fresh monitor heartbeat; prints real log paths.
-"%PYTHON_EXE%" "%UA_ROOT%deploy\common\launcher_check.py" --expect-running --timeout 30
+"%PYTHON_EXE%" "%UA_ROOT%deploy\common\launcher_check.py" --expect-running --timeout 30 --since %SINCE_EPOCH%
 if errorlevel 1 goto :show_logs_fail
 
 rem Under Scheduled Tasks the tasks own the processes, so `open` must never spawn its own.
