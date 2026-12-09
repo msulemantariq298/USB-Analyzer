@@ -1,13 +1,56 @@
 import { AlertTriangle, Archive, ShieldAlert } from "lucide-react";
-import { useState } from "react";
-import type { FileAnalysisRecord, FileScanSummary, PolicyMode } from "../../types/api";
+import { useEffect, useRef, useState } from "react";
+import type {
+  FileAnalysisRecord,
+  FileScanSummary,
+  PolicyMode,
+  YaraMatchRecord,
+} from "../../types/api";
 import {
   formatBytes,
   getFileSizeBytes,
   getFileVolumePath,
   resolveFullSourcePath,
 } from "../../utils/format";
-import { ModalDialog } from "../ModalDialog";
+import {
+  resolveFileClassification,
+  scanClassificationPresentation,
+  summarizeScanGaps,
+} from "../../utils/status";
+import { ModalDialog, useRetainedValue } from "../ModalDialog";
+import { ScrollRegion } from "../ScrollRegion";
+
+function formatMatchedPatterns(patterns: YaraMatchRecord["matched_patterns"]): string {
+  if (!Array.isArray(patterns) || patterns.length === 0) return "";
+  const shown = patterns.slice(0, 4).map((p) => {
+    if (typeof p === "string") return p;
+    const id = p.identifier || "pattern";
+    return typeof p.offset === "number"
+      ? `${id} @ 0x${p.offset.toString(16).toUpperCase()}${typeof p.length === "number" ? ` (${p.length} B)` : ""}`
+      : id;
+  });
+  return `${shown.join(", ")}${patterns.length > 4 ? ` +${patterns.length - 4} more` : ""}`;
+}
+
+/** Contract C4 keys first; legacy rows only carried namespace/tags/meta. */
+function describeMatch(ym: YaraMatchRecord): { context: string; detail: string } {
+  const meta = ym.meta && typeof ym.meta === "object" ? ym.meta : {};
+  const tactic = ym.tactic || (typeof meta.tactic === "string" ? meta.tactic : "");
+  const severity = ym.severity || (typeof meta.severity === "string" ? meta.severity : "");
+  const context =
+    [tactic, severity ? `Severity: ${severity}` : ""].filter(Boolean).join(" · ") ||
+    (ym.namespace ? `Namespace: ${ym.namespace}` : "—");
+  const description =
+    ym.description || (typeof meta.description === "string" ? meta.description : "");
+  const parts = [
+    description,
+    ym.source ? `Source: ${ym.source}` : "",
+    ym.confidence ? `Confidence: ${ym.confidence}` : "",
+    formatMatchedPatterns(ym.matched_patterns),
+    Array.isArray(ym.tags) && ym.tags.length > 0 ? `Tags: ${ym.tags.join(", ")}` : "",
+  ].filter(Boolean);
+  return { context, detail: parts.join(" · ") || "Signature matched" };
+}
 
 interface FileForensicDialogProps {
   open: boolean;
@@ -22,7 +65,7 @@ interface FileForensicDialogProps {
 
 export function FileForensicDialog({
   open,
-  file,
+  file: fileProp,
   scans,
   policyMode,
   alreadyQuarantined = false,
@@ -32,14 +75,34 @@ export function FileForensicDialog({
 }: FileForensicDialogProps) {
   const [isolating, setIsolating] = useState(false);
   const [isolateError, setIsolateError] = useState<string | null>(null);
+  const prevFileRef = useRef(fileProp);
 
+  useEffect(() => {
+    if (!open || prevFileRef.current !== fileProp) {
+      prevFileRef.current = fileProp;
+      setIsolateError(null);
+    }
+  }, [open, fileProp]);
+
+  const handleClose = () => {
+    setIsolateError(null);
+    onClose();
+  };
+
+  const file = useRetainedValue(fileProp);
   if (!file) return null;
 
   const score = Number(file.risk_score ?? 0);
   const entropy = Number(file.entropy ?? 0);
   const meta = file.metadata ?? {};
   const factors = Array.isArray(file.risk_factors) ? file.risk_factors : [];
-  const yaraMatches = Array.isArray(file.yara_matches) ? file.yara_matches : [];
+  const yaraMatches = Array.isArray(file.yara_matches)
+    ? file.yara_matches
+    : Array.isArray(file.matches)
+      ? file.matches
+      : [];
+  const scanNotes = Array.isArray(file.scan_notes) ? file.scan_notes.filter(Boolean) : [];
+  const coverage = file.coverage ?? null;
   const flags = Array.isArray(file.flags) ? file.flags : [];
   const pe = meta.pe_info ?? null;
 
@@ -49,43 +112,28 @@ export function FileForensicDialog({
   const fullSourcePath = resolveFullSourcePath(file, scans);
   const fileSize = getFileSizeBytes(file);
 
-  const classification =
-    file.classification ||
-    (score >= 80
-      ? "confirmed_malicious"
-      : score >= 50
-        ? "high_suspicious"
-        : score >= 20
-          ? "suspicious"
-          : "benign");
-  const confidence =
-    file.confidence ||
-    (yaraMatches.length > 0 || flags.some((fl) => fl.startsWith("malware_hash:"))
-      ? "high"
-      : score >= 20
-        ? "medium"
-        : "high");
+  const classificationPres = scanClassificationPresentation(resolveFileClassification(file));
+  const rawClassification = file.classification ? String(file.classification) : null;
+  // Confidence is reported by the analyzer; never invent "high" for an unscored row.
+  const confidence = file.confidence || "not reported";
+  const scanGaps = matchedScan ? summarizeScanGaps([matchedScan]) : null;
 
-  const verdictBadgeClass =
-    score >= 50 ? "badge-danger" : score >= 20 ? "badge-warning" : "badge-safe";
-  const verdictLabel =
-    score >= 80
-      ? "CRITICAL RISK"
-      : score >= 50
-        ? "HIGH RISK"
-        : score >= 20
-          ? "SUSPICIOUS"
-          : "CLEAN";
+  const verdictBadgeClass = classificationPres.badgeClass;
+  const verdictLabel = classificationPres.badge;
 
-  const canIsolate =
-    Boolean(fullSourcePath) &&
-    Boolean(file.device_id) &&
-    policyMode !== "audit_only" &&
-    !alreadyQuarantined;
+  const isUnreadableOrMissing =
+    !fullSourcePath ||
+    !file.device_id ||
+    classificationPres.classification === "unable_to_scan" ||
+    classificationPres.classification === "error" ||
+    classificationPres.classification === "excluded" ||
+    (typeof file.sha256 === "string" && /^\((unreadable|locked|error)/i.test(file.sha256.trim()));
+
+  const canIsolate = !isUnreadableOrMissing && policyMode !== "audit_only" && !alreadyQuarantined;
 
   const footer = (
     <>
-      <button type="button" className="btn-secondary btn-sm" onClick={onClose}>
+      <button type="button" className="btn-secondary btn-sm" onClick={handleClose}>
         Close
       </button>
       <div className="modal-footer-actions">
@@ -95,7 +143,7 @@ export function FileForensicDialog({
             className="btn-secondary btn-sm"
             onClick={() => {
               if (file.device_id) {
-                onClose();
+                handleClose();
                 onInspectParentDevice(file.device_id);
               }
             }}
@@ -103,7 +151,7 @@ export function FileForensicDialog({
             View Host USB Device
           </button>
         ) : null}
-        {fullSourcePath && file.device_id ? (
+        {file.device_id ? (
           <button
             type="button"
             className="btn-danger btn-sm"
@@ -111,16 +159,18 @@ export function FileForensicDialog({
             title={
               alreadyQuarantined
                 ? "Artifact is already isolated in Quarantine Vault"
-                : policyMode === "audit_only"
-                  ? "Quarantine mutations are disabled in Audit Only mode"
-                  : "Move file reversibly to SHA-256 verified Quarantine Vault"
+                : isUnreadableOrMissing
+                  ? "Cannot isolate: file is unreadable, unscannable, or missing source path"
+                  : policyMode === "audit_only"
+                    ? "Quarantine mutations are disabled in Audit Only mode"
+                    : "Move file reversibly to SHA-256 verified Quarantine Vault"
             }
             onClick={async () => {
               setIsolating(true);
               setIsolateError(null);
               try {
                 await onIsolateFile(file);
-                onClose();
+                handleClose();
               } catch (err) {
                 setIsolateError(err instanceof Error ? err.message : "Failed to isolate artifact");
               } finally {
@@ -147,10 +197,7 @@ export function FileForensicDialog({
   return (
     <ModalDialog
       open={open}
-      onClose={() => {
-        setIsolateError(null);
-        onClose();
-      }}
+      onClose={handleClose}
       title="File Forensic Inspection"
       size="wide"
       icon={<ShieldAlert size={18} className="modal-icon-loden" aria-hidden="true" />}
@@ -180,6 +227,30 @@ export function FileForensicDialog({
         </div>
       ) : null}
 
+      {classificationPres.incomplete ||
+      scanNotes.length > 0 ||
+      (coverage && coverage.complete === false) ||
+      scanGaps?.incomplete ? (
+        <div className="inline-warning-banner" role="alert">
+          <AlertTriangle size={16} aria-hidden="true" />
+          <div className="inline-banner-copy">
+            <strong>Scan Coverage Incomplete — Not a Clean Verdict</strong>
+            <span>
+              {[
+                ...scanNotes,
+                ...(coverage?.gaps ?? []),
+                coverage && coverage.complete === false && typeof coverage.bytes_total === "number"
+                  ? `Inspected ${formatBytes(coverage.bytes_scanned ?? 0)} of ${formatBytes(coverage.bytes_total)}${coverage.method ? ` (${coverage.method})` : ""}.`
+                  : "",
+                ...(scanGaps?.messages ?? []),
+              ]
+                .filter(Boolean)
+                .join(" ") || classificationPres.label}
+            </span>
+          </div>
+        </div>
+      ) : null}
+
       <div className="detail-meta-grid">
         <div className="detail-meta-cell">
           <div className="detail-label">FILE PATH &amp; ORIGIN</div>
@@ -193,11 +264,16 @@ export function FileForensicDialog({
           <div className="detail-label">RISK &amp; CLASSIFICATION ({score} / 100)</div>
           <div className="detail-value detail-badge-row">
             <span className={`badge-status ${verdictBadgeClass}`}>{verdictLabel}</span>
-            <span className="change-pill">{classification}</span>
+            <span className="change-pill" title={rawClassification ?? undefined}>
+              {classificationPres.label}
+            </span>
             <span className="change-pill">Confidence: {confidence}</span>
           </div>
           <span className="file-sub-meta tabular-num">
             Shannon Entropy: {entropy.toFixed(2)} / 8.00 bits/byte
+            {coverage
+              ? ` · Coverage: ${coverage.complete === false ? "incomplete" : coverage.complete ? "complete" : "unknown"}${coverage.method ? ` (${coverage.method})` : ""}`
+              : ""}
           </span>
         </div>
 
@@ -266,34 +342,31 @@ export function FileForensicDialog({
             ) : null}
 
             {yaraMatches.length > 0 ? (
-              <div className="table-responsive">
+              <ScrollRegion label="Signature matches">
                 <table className="detail-factor-table">
                   <thead>
                     <tr>
                       <th scope="col">YARA-X Rule</th>
-                      <th scope="col">Namespace</th>
-                      <th scope="col">Tags / Metadata</th>
+                      <th scope="col">Tactic / Severity</th>
+                      <th scope="col">Description &amp; Evidence</th>
                     </tr>
                   </thead>
                   <tbody>
-                    {yaraMatches.map((ym, i) => (
-                      <tr key={`${ym.rule ?? "rule"}-${i}`}>
-                        <td className="mono-cell">
-                          <strong>{ym.rule || "Matched Rule"}</strong>
-                        </td>
-                        <td className="mono-cell">{ym.namespace || "default"}</td>
-                        <td className="file-sub-meta">
-                          {Array.isArray(ym.tags) && ym.tags.length > 0
-                            ? `Tags: ${ym.tags.join(", ")}`
-                            : ym.meta
-                              ? JSON.stringify(ym.meta)
-                              : "Signature matched"}
-                        </td>
-                      </tr>
-                    ))}
+                    {yaraMatches.map((ym, i) => {
+                      const described = describeMatch(ym);
+                      return (
+                        <tr key={`${ym.rule ?? "rule"}-${i}`}>
+                          <td className="mono-cell">
+                            <strong>{ym.rule || "Matched Rule"}</strong>
+                          </td>
+                          <td className="mono-cell">{described.context}</td>
+                          <td className="file-sub-meta">{described.detail}</td>
+                        </tr>
+                      );
+                    })}
                   </tbody>
                 </table>
-              </div>
+              </ScrollRegion>
             ) : null}
           </div>
         </div>
@@ -304,7 +377,7 @@ export function FileForensicDialog({
           <span className="detail-label">WEIGHTED RISK SCORE BREAKDOWN ({score} / 100)</span>
         </div>
         {factors.length > 0 ? (
-          <div className="table-responsive">
+          <ScrollRegion label="Risk score breakdown">
             <table className="detail-factor-table">
               <thead>
                 <tr>
@@ -331,11 +404,12 @@ export function FileForensicDialog({
                 ))}
               </tbody>
             </table>
-          </div>
+          </ScrollRegion>
         ) : (
           <div className="detail-section-body field-hint">
-            No malicious YARA-X rules, malware hashes, extension mismatches, or anomalous behavioral
-            indicators were triggered.
+            {classificationPres.incomplete
+              ? "No indicators were triggered in the inspected content, but coverage was incomplete — this is not a clean verdict."
+              : "No malicious YARA-X rules, malware hashes, extension mismatches, or anomalous behavioral indicators were triggered."}
           </div>
         )}
       </div>

@@ -327,7 +327,7 @@ def test_windows_pnputil_blocker_detects_access_denied_on_zero_exit(monkeypatch:
         )
 
     monkeypatch.setattr(subprocess, "run", fake_run)
-    blocker = WindowsPnpUtilBlocker(dry_run=False)
+    blocker = WindowsPnpUtilBlocker(dry_run=False, status_probe=lambda _d: None)
     ok, msg = blocker.disable_device(r"USB\VID_0BDA&PID_0129\001")
     assert ok is False
     assert "access is denied" in msg.lower()
@@ -359,14 +359,14 @@ def test_windows_pnputil_blocker_refuses_non_usb_and_verifies_post_status(monkey
         assert is_valid_windows_usb_device_id(bad_id) is False
         assert is_enforceable_usb_device_id(bad_id) is False
         for dry in (True, False):
-            blocker = WindowsPnpUtilBlocker(dry_run=dry)
+            blocker = WindowsPnpUtilBlocker(dry_run=dry, status_probe=lambda _d: None)
             ok, msg = blocker.disable_device(bad_id)
             assert ok is False
             assert "refused" in msg.lower()
 
     assert calls == []
 
-    blocker = WindowsPnpUtilBlocker(dry_run=False)
+    blocker = WindowsPnpUtilBlocker(dry_run=False, status_probe=lambda _d: None)
     ok, msg = blocker.disable_device(r"USB\VID_0BDA&PID_0129\001")
     assert ok is False
     assert "still reports status" in msg.lower()
@@ -428,3 +428,28 @@ def test_windows_pnputil_blocker_skips_already_enabled_and_uses_cfgmgr32_status(
     ok_dis, msg_dis = blocker.disable_device(r"USB\VID_0BDA&PID_0129\001")
     assert ok_dis is True
     assert "Verified Status: Disabled" in msg_dis
+
+
+def test_windows_pnputil_blocker_multilocale_and_cfgmgr32_reboot(monkeypatch: pytest.MonkeyPatch) -> None:
+    from usb_analyzer.core.contracts import EnforcementStatus
+    from usb_analyzer.policy import enforcement as enf_mod
+
+    dev = r"USB\VID_0BDA&PID_0129\001"
+    for msg in ("0x80070005", "Acceso denegado", "Accesso negato"):
+        monkeypatch.setattr(
+            subprocess,
+            "run",
+            lambda cmd, *_a, m=msg, **_k: subprocess.CompletedProcess(cmd, 0, stdout=m, stderr=""),
+        )
+        res = WindowsPnpUtilBlocker(status_probe=lambda _d: None).disable_device_result(dev)
+        assert res.status == EnforcementStatus.BLOCK_REQUIRES_ELEVATION
+
+    # cfgmgr32 DN_NEED_RESTART / CM_PROB_NEED_RESTART overrides localized pnputil output
+    monkeypatch.setattr(enf_mod, "_probe_cfgmgr32_status", lambda _d: "reboot_required")
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda cmd, **_k: subprocess.CompletedProcess(cmd, 0, stdout="Erfolg", stderr=""),
+    )
+    res_reboot = WindowsPnpUtilBlocker().disable_device_result(dev)
+    assert res_reboot.status == EnforcementStatus.BLOCK_REQUIRES_REBOOT

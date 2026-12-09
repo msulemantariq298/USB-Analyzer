@@ -12,6 +12,22 @@ _VID_RE = re.compile(r"VID_([0-9A-Fa-f]+)")
 _PID_RE = re.compile(r"PID_([0-9A-Fa-f]+)")
 _NUMERIC_RE = re.compile(r"^-\d+(?:\.\d+)?$")
 
+# Report wording per EnforcementStatus, used only when a block event carries no
+# explicit ``action_taken``. Values mirror usb_analyzer.core.contracts.EnforcementStatus;
+# the strings are deliberately literal so a report never overstates containment.
+_BLOCK_ACTION_BY_STATUS: dict[str, str] = {
+    "blocked_active_port": "Isolated",
+    "block_pending": "Block Pending",
+    "block_failed": "Block Failed",
+    "block_requires_elevation": "Block Failed (Elevation Required)",
+    "block_requires_reboot": "Block Pending Reboot",
+    "unavailable": "Enforcement Unavailable",
+    "unverified": "Containment Unverified",
+    "detection_only": "Detected, Not Blocked",
+    "unblock_failed": "Unblock Failed",
+    "unblocked_active_port": "Port Enabled",
+}
+
 
 @dataclass(slots=True)
 class DeviceReportState:
@@ -29,6 +45,7 @@ class DeviceReportState:
     action: str
     is_disconnected: bool
     latest_time: datetime
+    enforcement_status: str | None = None
 
 
 @dataclass(slots=True)
@@ -121,11 +138,23 @@ def extract_device_name(device_id: str, details: dict[str, Any] | None = None) -
     return "USB Peripheral"
 
 
+def _resolve_block_action(details: dict[str, Any]) -> str:
+    """Derive truthful block action strictly from ``enforcement_status`` or confirmed ``blocked``."""
+    enf_status = str(details.get("enforcement_status") or "").strip()
+    if enf_status in _BLOCK_ACTION_BY_STATUS:
+        return _BLOCK_ACTION_BY_STATUS[enf_status]
+    return "Isolated" if details.get("blocked") is True else "Containment Unverified"
+
+
 def classify_event_verdict(ev: DeviceEvent) -> tuple[str, str, str]:
     """Return normalized (verdict, reason, action) for a single telemetry event."""
     det = ev.details or {}
     verdict = str(det.get("verdict") or "").upper().strip()
-    action = str(det.get("action_taken") or det.get("action") or "").strip()
+    explicit_action = str(det.get("action_taken") or "").strip()
+    raw_action = str(det.get("action") or "").strip()
+    action = explicit_action or (
+        raw_action if raw_action.lower() not in ("block", "allow", "audit_violation") else ""
+    )
 
     if not verdict:
         if ev.event_type in ("device.allowed", "policy.allowed") or action == "Allowed & Active":
@@ -170,10 +199,13 @@ def classify_event_verdict(ev: DeviceEvent) -> tuple[str, str, str]:
             reason = ev.event_type
 
     if not action:
-        if verdict == "BLOCKED":
-            action = "Blocked (Elevate for PnP Disable)" if det.get("blocked") is False else "Isolated & Blocked"
+        enf_status = str(det.get("enforcement_status") or "").strip()
+        if enf_status in _BLOCK_ACTION_BY_STATUS:
+            action = _BLOCK_ACTION_BY_STATUS[enf_status]
+        elif verdict == "BLOCKED":
+            action = _resolve_block_action(det)
         elif verdict == "CONTAINED":
-            action = "Contained / Review"
+            action = "Held for Review"
         elif ev.event_type == "device.disconnected":
             action = "Detached"
         else:
@@ -253,7 +285,7 @@ def _summarize_single_device(device_id: str, ev_list: list[DeviceEvent]) -> Devi
         or bool(
             latest_decision
             and latest_decision.event_type == "device.blocked"
-            and (latest_decision.details or {}).get("blocked") is not False
+            and (latest_decision.details or {}).get("blocked") is True
         )
     )
     is_warning = (not is_allowed) and (not is_blocked) and (not storage_cleared) and (
@@ -296,21 +328,37 @@ def _summarize_single_device(device_id: str, ev_list: list[DeviceEvent]) -> Devi
     elif latest.event_type == "scan.completed" and (latest.details or {}).get("summary"):
         reason = str((latest.details or {})["summary"])
     else:
-        reason = "Standard peripheral verified"
+        reason = "Standard peripheral telemetry observed"
 
     if is_allowed and latest_decision is not None:
         action = str((latest_decision.details or {}).get("action_taken") or "Allowed & Active")
     elif is_blocked:
-        if last_block_ev and (last_block_ev.details or {}).get("blocked") is False:
-            action = str((last_block_ev.details or {}).get("action_taken") or "Block Failed (Elevate)")
-        else:
-            action = str(((last_block_ev.details or {}) if last_block_ev else {}).get("action_taken") or "Isolated & Disabled")
+        block_details = (last_block_ev.details or {}) if last_block_ev else {}
+        action = str(block_details.get("action_taken") or "")
+        if not action:
+            # Never assert containment, or a specific cause of failure, that the
+            # event does not evidence. A block can be outstanding because it needs
+            # elevation, needs a reboot, was a dry run, or because enforcement is
+            # unavailable on this platform.
+            action = _resolve_block_action(block_details)
     elif is_warning:
         action = "Held for Review"
     elif is_disconnected:
         action = "Detached"
     else:
         action = str((latest.details or {}).get("action_taken") or (latest.details or {}).get("action") or "Active")
+
+    enf_status_val: str | None = None
+    if last_block_ev and isinstance((last_block_ev.details or {}).get("enforcement_status"), str):
+        raw_enf = str((last_block_ev.details or {})["enforcement_status"]).strip()
+        if raw_enf:
+            enf_status_val = raw_enf
+    if enf_status_val is None:
+        for e in ev_sorted:
+            cand_enf = (e.details or {}).get("enforcement_status")
+            if isinstance(cand_enf, str) and cand_enf.strip():
+                enf_status_val = cand_enf.strip()
+                break
 
     return DeviceReportState(
         device_id=device_id,
@@ -325,6 +373,7 @@ def _summarize_single_device(device_id: str, ev_list: list[DeviceEvent]) -> Devi
         action=action,
         is_disconnected=is_disconnected,
         latest_time=_ensure_utc(latest.time),
+        enforcement_status=enf_status_val,
     )
 
 
@@ -514,9 +563,21 @@ def csv_safe_cell(value: Any) -> str:
     text = str(value)
     if not text:
         return ""
-    first = text[0]
-    if first in ("=", "+", "@", "\t", "\r"):
+    # Spreadsheets skip leading whitespace before deciding a cell is a formula, so
+    # " =cmd|'/c calc'!A0" is evaluated exactly like "=cmd|'/c calc'!A0". Testing
+    # only text[0] therefore missed every payload with a leading space, tab or
+    # newline. Test the whitespace-stripped text, and keep the original intact so
+    # the exported value is not silently altered.
+    stripped = text.lstrip(" \t\r\n\v\f")
+    if not stripped:
+        return text
+    first = stripped[0]
+    if first in ("=", "+", "@"):
         return f"'{text}"
-    if first == "-" and not _NUMERIC_RE.match(text):
+    if first == "-" and not _NUMERIC_RE.match(stripped):
+        return f"'{text}"
+    # A leading tab/CR/LF is itself a formula lead in some spreadsheet importers,
+    # and an embedded newline would otherwise break the row into two records.
+    if text[0] in ("\t", "\r", "\n") or "\n" in text or "\r" in text:
         return f"'{text}"
     return text

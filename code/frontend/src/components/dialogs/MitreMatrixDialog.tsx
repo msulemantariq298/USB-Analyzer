@@ -6,6 +6,7 @@ import {
   normalizePolicyMode,
 } from "../../utils/format";
 import { ModalDialog } from "../ModalDialog";
+import { ScrollRegion } from "../ScrollRegion";
 
 interface MitreMatrixDialogProps {
   open: boolean;
@@ -13,13 +14,16 @@ interface MitreMatrixDialogProps {
   onClose: () => void;
 }
 
-function combineCapabilityStates(states: CapabilityState[]): CapabilityState {
+export function combineCapabilityStates(states: CapabilityState[]): CapabilityState {
+  if (states.length === 0) return "UNAVAILABLE";
   if (states.some((s) => s === "ERROR")) return "ERROR";
+  const primary = states[0];
+  if (primary === "INACTIVE" || primary === "UNAVAILABLE" || primary === "UNSUPPORTED") {
+    return primary;
+  }
   if (states.every((s) => s === "ACTIVE")) return "ACTIVE";
-  if (states.every((s) => s === "UNSUPPORTED")) return "UNSUPPORTED";
-  if (states.every((s) => s === "UNAVAILABLE" || s === "UNSUPPORTED")) return "UNAVAILABLE";
   if (states.some((s) => s === "DEGRADED" || s === "ACTIVE")) return "DEGRADED";
-  return "INACTIVE";
+  return primary ?? "INACTIVE";
 }
 
 function StatusIcon({ state }: { state: CapabilityState }) {
@@ -55,7 +59,9 @@ export function MitreMatrixDialog({ open, capabilities, onClose }: MitreMatrixDi
           vectorTitle: "Replication Through Removable Media",
           vectorDesc:
             "Weaponized storage volumes carrying autorun.inf launchers or disguised dropper payloads.",
-          controlTitle: "YARA-X Storage Scanner & Quarantine Vault",
+          controlTitle: capabilities.storage_scanner.yara_x_active
+            ? "YARA-X Storage Scanner & Quarantine Vault"
+            : "Heuristic Storage Scanner & Quarantine Vault",
           controlDesc: `${capabilities.storage_scanner.detail} ${capabilities.quarantine.detail}`,
           state: combineCapabilityStates([
             capabilities.storage_scanner.status,
@@ -85,14 +91,20 @@ export function MitreMatrixDialog({ open, capabilities, onClose }: MitreMatrixDi
           vectorTitle: "Obfuscated Files or Information",
           vectorDesc:
             "High-entropy packed payloads, magic-byte vs extension spoofing, or RTLO masquerading.",
-          controlTitle: "Static Entropy, Magic Bytes & YARA-X",
-          controlDesc: `${capabilities.storage_scanner.rule_count} active YARA-X rules (v${(capabilities.storage_scanner.rule_set_version || "local").slice(0, 12)}) & ${capabilities.storage_scanner.hash_ioc_count} hash IOCs.`,
+          controlTitle: capabilities.storage_scanner.yara_x_active
+            ? "Static Entropy, Magic Bytes & YARA-X"
+            : "Static Entropy, Magic Bytes & Heuristics (YARA-X Inactive)",
+          controlDesc: capabilities.storage_scanner.yara_x_active
+            ? `${capabilities.storage_scanner.rule_count} active YARA-X rules (v${(capabilities.storage_scanner.rule_set_version || "local").slice(0, 12)}) & ${capabilities.storage_scanner.hash_ioc_count} hash IOCs.`
+            : `YARA-X inactive (heuristics only; ${capabilities.storage_scanner.rule_count} rule(s) on disk) & ${capabilities.storage_scanner.hash_ioc_count} hash IOCs.`,
           state: capabilities.storage_scanner.status,
         },
       ]
     : [];
 
+  // Only techniques whose every required control is ACTIVE count as covered.
   const activeCount = rows.filter((r) => r.state === "ACTIVE").length;
+  const partialCount = rows.filter((r) => r.state === "DEGRADED").length;
   const policyMode = normalizePolicyMode(capabilities?.policy_mode);
 
   const footer = (
@@ -120,7 +132,9 @@ export function MitreMatrixDialog({ open, capabilities, onClose }: MitreMatrixDi
         <div className="mitre-summary-cell">
           <span className="mitre-summary-label">Covered Vectors</span>
           <strong className="mitre-summary-value tabular-num">
-            {rows.length} MITRE Techniques ({activeCount} Fully Active)
+            {capabilities
+              ? `${activeCount} of ${rows.length} Techniques Covered${partialCount > 0 ? ` (${partialCount} Partial)` : ""}`
+              : "Probing..."}
           </strong>
         </div>
         <div className="mitre-summary-cell">
@@ -137,7 +151,7 @@ export function MitreMatrixDialog({ open, capabilities, onClose }: MitreMatrixDi
         </div>
       </div>
 
-      <section className="table-responsive" aria-label="MITRE ATT&CK matrix">
+      <ScrollRegion label="MITRE ATT&CK matrix">
         <table className="audit-data-table mitre-matrix-table">
           <thead>
             <tr>
@@ -180,7 +194,13 @@ export function MitreMatrixDialog({ open, capabilities, onClose }: MitreMatrixDi
                   <td className="col-align-right">
                     <span className={`badge-status ${pres.badgeClass}`}>
                       <StatusIcon state={row.state} />
-                      <span>{pres.label}</span>
+                      <span>
+                        {row.state === "ACTIVE"
+                          ? "Covered"
+                          : row.state === "DEGRADED"
+                            ? "Partial"
+                            : `Not Covered · ${pres.label}`}
+                      </span>
                     </span>
                   </td>
                 </tr>
@@ -188,7 +208,7 @@ export function MitreMatrixDialog({ open, capabilities, onClose }: MitreMatrixDi
             })}
           </tbody>
         </table>
-      </section>
+      </ScrollRegion>
     </ModalDialog>
   );
 }

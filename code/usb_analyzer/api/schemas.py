@@ -11,8 +11,35 @@ from usb_analyzer.policy.models import PolicyMode
 
 
 class SessionBootstrapResponse(BaseModel):
+    """Returned by ``POST /auth/session`` when a session cookie is issued or renewed."""
+
     csrf_token: str
     auth_enabled: bool
+    expires_at: int | None = None
+    absolute_expires_at: int | None = None
+
+
+class SessionCreateRequest(BaseModel):
+    """Body of ``POST /auth/session``; ``launch_ticket`` comes from the ``#launch=`` fragment."""
+
+    launch_ticket: str | None = Field(default=None, max_length=512)
+
+
+class SessionStatusResponse(BaseModel):
+    """Read-only ``GET /auth/session`` probe. Never carries credentials."""
+
+    authenticated: bool
+    auth_enabled: bool
+    expires_at: int | None = None
+    absolute_expires_at: int | None = None
+
+
+class LaunchTicketResponse(BaseModel):
+    """Single-use dashboard launch ticket minted with the local API token."""
+
+    ticket: str
+    expires_in: int
+    dashboard_url: str
 
 
 class HealthResponse(BaseModel):
@@ -21,6 +48,10 @@ class HealthResponse(BaseModel):
     schema_version: int
     database_ok: bool
     integrity: str
+    # Additive (process-lifecycle truth): "running" | "stalled" | "stopped" | "absent" per the
+    # shared monitor heartbeat. ``status`` above describes the API/database only.
+    monitor_status: str | None = None
+    monitor_heartbeat_age_seconds: float | None = None
 
 
 class PolicyModeUpdateRequest(BaseModel):
@@ -30,6 +61,7 @@ class PolicyModeUpdateRequest(BaseModel):
 class DeviceBlockRequest(BaseModel):
     device_id: str
     reason: str = "Blocked by user decision following suspicious hardware alert"
+    confirm_console_hid: bool = False
 
 
 class DeviceAllowRequest(BaseModel):
@@ -49,6 +81,10 @@ class QuarantineCreateRequest(BaseModel):
     classification: str = "high_suspicious"
     confidence: str = "high"
     evidence: list[dict[str, Any]] = Field(default_factory=list)
+    # Contract C5: optional recorded-scan reference authorizing a source whose USB volume is
+    # no longer mounted (for example after the port was blocked). The SHA-256 is re-verified.
+    scan_id: str | None = None
+    file_analysis_id: str | None = None
 
 
 class SummaryDeviceItem(BaseModel):
@@ -64,6 +100,7 @@ class SummaryDeviceItem(BaseModel):
     action: str
     is_disconnected: bool
     latest_time: datetime
+    enforcement_status: str | None = None
 
 
 class SummaryResponse(BaseModel):
@@ -93,6 +130,9 @@ class EventsIntegrityResponse(BaseModel):
     checked_count: int
     broken_ids: list[str]
     head_hash: str
+    anchored_gaps: int = 0
+    errors: list[dict[str, Any]] = Field(default_factory=list)
+    first_broken_id: str | None = None
 
 
 class StorageResultsResponse(BaseModel):
@@ -101,6 +141,8 @@ class StorageResultsResponse(BaseModel):
 
 
 class QuarantineRestoreRequest(BaseModel):
+    # Required when the original location is not on a currently mounted, verified USB volume.
+    # Must be an existing absolute directory outside the vault, app data and system directories.
     target_dir: str | None = None
 
 
@@ -138,6 +180,7 @@ class DatabaseBackupItem(BaseModel):
 
 class DatabaseRestoreRequest(BaseModel):
     filename: str
+    allow_broken_chain: bool = False
 
 
 class DatabaseRestoreResponse(BaseModel):
@@ -146,3 +189,10 @@ class DatabaseRestoreResponse(BaseModel):
     schema_version: int
     integrity: str
     event_count: int
+    source_schema_version: int | None = None
+    migrated: bool | None = None
+    safety_backup: str | None = None  # filename of the pre-restore safety backup in backups/
+    quarantine_reconciliation: dict[str, Any] | None = None
+    chain_valid: bool = True
+    broken_event_ids: list[str] = Field(default_factory=list)
+    anchored_gaps: int = 0

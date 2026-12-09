@@ -249,3 +249,79 @@ def test_format_scan_file_csv_row_sanitizes_and_formats() -> None:
     assert row[18].startswith("'=")
     assert row[19].startswith("'=")
     assert row[20] == "FLAGGED"
+
+
+def test_generate_incident_pdf_truthful_block_kpi_and_window_disclosure() -> None:
+    unverified_only = [
+        DeviceEvent(
+            device_id="USB\\VID_16C0&PID_05DF\\UNVERIFIED_1",
+            source="policy-engine",
+            event_type="device.blocked",
+            severity=EventSeverity.CRITICAL,
+            details={
+                "enforcement_status": "block_requires_elevation",
+                "blocked": False,
+                "reason": "Elevation required",
+            },
+        ),
+    ]
+    pdf_unverified = generate_incident_pdf(
+        unverified_only,
+        whitelist=[],
+        policy_mode="enforce",
+        total_event_count=1250,
+    )
+    assert b"Ports isolated" not in pdf_unverified
+    assert b"BLOCK REQUESTS" in pdf_unverified
+    assert b"0 confirmed / 1 unverified" in pdf_unverified
+    assert b"Block Requests" in pdf_unverified
+    assert b"UNVERIFIED" in pdf_unverified
+    assert b"(BLOCKED)" not in pdf_unverified
+    assert b"EVENTS \\(RECENT WINDOW\\)" in pdf_unverified or b"EVENTS (RECENT WINDOW)" in pdf_unverified
+    assert b"1 / 1250" in pdf_unverified
+    assert b"1-event window" in pdf_unverified
+    assert b"1 Window / 1250 DB" in pdf_unverified
+
+    detection_only = [
+        DeviceEvent(
+            device_id="USB\\VID_16C0&PID_05DF\\DETECT_1",
+            source="policy-engine",
+            event_type="device.blocked",
+            severity=EventSeverity.CRITICAL,
+            details={
+                "enforcement_status": "detection_only",
+                "blocked": False,
+                "reason": "Audit only threat",
+            },
+        ),
+    ]
+    pdf_detect = generate_incident_pdf(detection_only, whitelist=[], policy_mode="audit_only")
+    assert b"Detection Only" in pdf_detect
+    assert b"DETECT ONLY" in pdf_detect
+    assert b"(BLOCKED)" not in pdf_detect
+
+    mixed_events = [
+        *unverified_only,
+        DeviceEvent(
+            device_id="USB\\VID_16C0&PID_05DF\\CONFIRMED_1",
+            source="policy-engine",
+            event_type="device.blocked",
+            severity=EventSeverity.CRITICAL,
+            details={
+                "enforcement_status": "blocked_active_port",
+                "blocked": True,
+                "reason": "Confirmed port disable",
+            },
+        ),
+    ]
+    pdf_mixed = generate_incident_pdf(mixed_events, whitelist=[], policy_mode="enforce")
+    assert b"Ports isolated" not in pdf_mixed
+    assert b"BLOCK REQUESTS" in pdf_mixed
+    assert b"Block Requests" in pdf_mixed
+    assert b"1 confirmed / 2 total" in pdf_mixed
+    assert b"EVENTS & SCANS" in pdf_mixed
+
+    confirmed_only = [mixed_events[1]]
+    pdf_confirmed = generate_incident_pdf(confirmed_only, whitelist=[], policy_mode="enforce")
+    assert b"Ports isolated \\(confirmed\\)" in pdf_confirmed or b"Ports isolated (confirmed)" in pdf_confirmed
+    assert b"(BLOCKED)" in pdf_confirmed

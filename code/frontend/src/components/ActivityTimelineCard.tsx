@@ -9,8 +9,10 @@ import {
   LinearScale,
   PointElement,
 } from "chart.js";
-import { useEffect, useLayoutEffect, useRef } from "react";
+import { useEffect, useRef } from "react";
 import type { ActivityAnalyticsResponse, ActivityTimeRange } from "../types/api";
+import { prefersReducedMotion } from "../utils/format";
+import { useSegmentedGlider } from "../utils/useSegmentedGlider";
 
 Chart.register(
   LineController,
@@ -37,6 +39,8 @@ export function ActivityTimelineCard({
 }: ActivityTimelineCardProps) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const chartRef = useRef<Chart<"line", number[], string> | null>(null);
+  const renderedRangeRef = useRef<ActivityTimeRange | null>(null);
+  const hasRenderedDataRef = useRef(false);
   const switcherRef = useRef<HTMLFieldSetElement>(null);
   const gliderRef = useRef<HTMLSpanElement>(null);
 
@@ -86,6 +90,7 @@ export function ActivityTimelineCard({
       options: {
         responsive: true,
         maintainAspectRatio: false,
+        animation: prefersReducedMotion() ? false : { duration: 850, easing: "easeOutQuart" },
         scales: {
           x: {
             ticks: {
@@ -148,6 +153,8 @@ export function ActivityTimelineCard({
       mq.removeEventListener("change", applyThemeToChart);
       chart.destroy();
       chartRef.current = null;
+      renderedRangeRef.current = null;
+      hasRenderedDataRef.current = false;
     };
   }, []);
 
@@ -155,29 +162,24 @@ export function ActivityTimelineCard({
     const chart = chartRef.current;
     const dataset = chart?.data.datasets[0];
     if (!chart || !dataset || !analytics) return;
+
+    const isRangeTransition =
+      !hasRenderedDataRef.current || renderedRangeRef.current !== analytics.range;
     chart.data.labels = analytics.labels;
+
+    const reducedMotion = prefersReducedMotion();
+    if (!reducedMotion && isRangeTransition && analytics.data.length > 0) {
+      dataset.data = analytics.data.map(() => 0);
+      chart.update("none");
+    }
+
     dataset.data = analytics.data;
-    chart.update();
+    chart.update(reducedMotion ? "none" : undefined);
+    renderedRangeRef.current = analytics.range;
+    hasRenderedDataRef.current = true;
   }, [analytics]);
 
-  useLayoutEffect(() => {
-    const syncGlider = () => {
-      const container = switcherRef.current;
-      const glider = gliderRef.current;
-      if (!container || !glider) return;
-      const activeBtn = container.querySelector<HTMLButtonElement>(`[data-range="${activeRange}"]`);
-      if (!activeBtn || activeBtn.offsetWidth === 0) {
-        glider.style.opacity = "0";
-        return;
-      }
-      glider.style.opacity = "1";
-      glider.style.width = `${activeBtn.offsetWidth}px`;
-      glider.style.transform = `translateX(${activeBtn.offsetLeft}px)`;
-    };
-    syncGlider();
-    window.addEventListener("resize", syncGlider);
-    return () => window.removeEventListener("resize", syncGlider);
-  }, [activeRange]);
+  useSegmentedGlider(switcherRef, gliderRef, `[data-range="${activeRange}"]`);
 
   return (
     <section className="console-band analytics-split-band" id="section-analytics">

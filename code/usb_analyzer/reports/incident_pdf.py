@@ -12,6 +12,7 @@ from datetime import UTC, datetime
 from usb_analyzer.core.events import DeviceEvent
 from usb_analyzer.policy.models import WhitelistEntry
 from usb_analyzer.reports.common import (
+    DeviceReportState,
     classify_event_verdict,
     collect_file_analyses,
     extract_device_name,
@@ -712,6 +713,40 @@ def _draw_paginated_table(
         chunk_idx += 1
 
 
+def _pdf_block_verdict_label(enforcement_status: str | None, blocked_flag: Any = None) -> str:
+    """Return an honest PDF verdict badge label grounded in enforcement evidence."""
+    if enforcement_status == "blocked_active_port" or (
+        enforcement_status is None and blocked_flag is True
+    ):
+        return "BLOCKED"
+    if enforcement_status == "detection_only":
+        return "DETECT ONLY"
+    return "UNVERIFIED"
+
+
+def _summarize_block_kpi(devices: list[DeviceReportState]) -> tuple[str, str]:
+    """Return truthful KPI (label, footer) for blocked/flagged devices without overclaiming isolation."""
+    blocked_devs = [d for d in devices if d.verdict == "BLOCKED"]
+    if not blocked_devs:
+        return "BLOCKED", "No blocked devices"
+    confirmed = sum(
+        1
+        for d in blocked_devs
+        if (
+            d.enforcement_status == "blocked_active_port"
+            if d.enforcement_status is not None
+            else d.action == "Isolated"
+        )
+    )
+    if confirmed == len(blocked_devs):
+        return "BLOCKED", "Ports isolated (confirmed)"
+    if confirmed == 0:
+        if all(d.enforcement_status == "detection_only" for d in blocked_devs):
+            return "BLOCK REQUESTS", "Detection-only (0 isolated)"
+        return "BLOCK REQUESTS", f"0 confirmed / {len(blocked_devs)} unverified"
+    return "BLOCK REQUESTS", f"{confirmed} confirmed / {len(blocked_devs)} total"
+
+
 def generate_incident_pdf(
     events: list[DeviceEvent],
     whitelist: list[WhitelistEntry],
@@ -802,17 +837,43 @@ def generate_incident_pdf(
         div_x = _MARGIN_X + cell_w * col_i
         pdf.add_line(div_x, kpi_bot + 1.0, div_x, kpi_bot + kpi_h - 1.0, rgb=C_BORDER, width=0.7)
 
-    effective_total_events = total_event_count if total_event_count is not None else summary.total_events
+    window_events_total = summary.total_events
+    effective_total_events = total_event_count if total_event_count is not None else window_events_total
+    is_windowed = effective_total_events > window_events_total
+    block_kpi_label, block_kpi_foot = _summarize_block_kpi(summary.devices)
+    events_kpi_label = "EVENTS (RECENT WINDOW)" if is_windowed else "EVENTS & SCANS"
+    events_kpi_value = f"{window_events_total} / {effective_total_events}" if is_windowed else str(effective_total_events)
     kpi_cells = [
-        ("CONNECTED", str(summary.connected_devices), C_LODEN, "Active USB peripherals"),
-        ("CRITICAL ALERTS", str(summary.critical_alerts), C_DANGER if summary.critical_alerts else C_TEXT_MAIN, f"Warnings: {summary.warning_alerts}"),
-        ("BLOCKED", str(summary.blocked_devices), C_DANGER if summary.blocked_devices else C_TEXT_MAIN, "Ports isolated"),
-        ("EVENTS & SCANS", str(effective_total_events), C_TEXT_MAIN, f"Scans: {summary.storage_scans} | Flagged: {summary.flagged_files}"),
+        (
+            "CONNECTED",
+            str(summary.connected_devices),
+            C_LODEN,
+            f"In {window_events_total}-event window" if is_windowed else "Active USB peripherals",
+        ),
+        (
+            "CRITICAL ALERTS",
+            str(summary.critical_alerts),
+            C_DANGER if summary.critical_alerts else C_TEXT_MAIN,
+            f"Warnings: {summary.warning_alerts}",
+        ),
+        (
+            block_kpi_label,
+            str(summary.blocked_devices),
+            C_DANGER if summary.blocked_devices else C_TEXT_MAIN,
+            block_kpi_foot,
+        ),
+        (
+            events_kpi_label,
+            events_kpi_value,
+            C_TEXT_MAIN,
+            f"Scans: {summary.storage_scans} | Flagged: {summary.flagged_files}",
+        ),
     ]
     for i, (lbl, val, val_rgb, foot) in enumerate(kpi_cells):
         cx = _MARGIN_X + cell_w * i + 12.0
+        val_size = 12.5 if len(val) > 8 else 15.0
         pdf.add_text(lbl, cx, kpi_bot + 40.0, font="F2", size=6.6, rgb=C_TEXT_MUTED)
-        pdf.add_text(val, cx, kpi_bot + 20.0, font="F2", size=15.0, rgb=val_rgb)
+        pdf.add_text(val, cx, kpi_bot + 20.0, font="F2", size=val_size, rgb=val_rgb)
         pdf.add_text(foot, cx, kpi_bot + 7.5, font="F1", size=7.0, rgb=C_TEXT_MUTED)
 
     cursor.y = kpi_bot - 10.0
@@ -826,7 +887,12 @@ def generate_incident_pdf(
 
     pdf.add_rect(_MARGIN_X, ah_bot, _CONTENT_W, ah_h, fill_rgb=C_SURFACE, stroke_rgb=C_BORDER, radius=4.0)
     pdf.add_text("Activity & Health", _MARGIN_X + 12.0, cursor.y - 12.5, font="F2", size=10.0, rgb=C_TEXT_MAIN)
-    pdf.add_text("USB event cadence and monitored device posture.", _MARGIN_X + 12.0, cursor.y - 22.0, font="F1", size=7.2, rgb=C_TEXT_MUTED)
+    ah_subtitle = (
+        f"USB event cadence and posture (latest {window_events_total}-event window of {effective_total_events} DB events)."
+        if is_windowed
+        else "USB event cadence and monitored device posture."
+    )
+    pdf.add_text(ah_subtitle, _MARGIN_X + 12.0, cursor.y - 22.0, font="F1", size=7.2, rgb=C_TEXT_MUTED)
     pdf.add_line(_MARGIN_X, body_top, _MARGIN_X + _CONTENT_W, body_top, rgb=C_BORDER, width=0.7)
     pdf.add_line(split_x, ah_bot + 1.0, split_x, body_top, rgb=C_BORDER, width=0.7)
 
@@ -866,10 +932,23 @@ def generate_incident_pdf(
 
     legend_x = split_x + 82.0
     legend_right = _MARGIN_X + _CONTENT_W - 12.0
+    blocked_legend_label = (
+        "Detection Only"
+        if (
+            summary.blocked_devices > 0
+            and block_kpi_label == "BLOCK REQUESTS"
+            and all(
+                d.enforcement_status == "detection_only"
+                for d in summary.devices
+                if d.verdict == "BLOCKED"
+            )
+        )
+        else ("Block Requests" if (summary.blocked_devices > 0 and block_kpi_label == "BLOCK REQUESTS") else "Blocked")
+    )
     legend_rows = [
         ("Safe", C_SAFE, summary.safe_devices),
         ("Warnings", C_WARN, summary.warning_devices),
-        ("Blocked", C_DANGER, summary.blocked_devices),
+        (blocked_legend_label, C_DANGER, summary.blocked_devices),
     ]
     for li, (l_name, l_rgb, l_count) in enumerate(legend_rows):
         ly = ah_bot + 54.0 - li * 16.0
@@ -895,12 +974,21 @@ def generate_incident_pdf(
         sn_disp = d.serial_number[:12] + ("..." if len(d.serial_number) > 12 else "")
         id_line = f"VID: {d.vendor_id} | PID: {d.product_id} | SN: {sn_disp}"
         row_h = max(28.0, 10.0 + max(len(reason_lines), len(action_lines)) * 9.5)
-        v_style = "danger" if d.verdict == "BLOCKED" else ("warning" if d.verdict == "CONTAINED" else "safe")
+        badge_verdict = (
+            _pdf_block_verdict_label(d.enforcement_status)
+            if d.verdict == "BLOCKED"
+            else d.verdict
+        )
+        v_style = (
+            "warning"
+            if d.verdict == "BLOCKED" and d.enforcement_status == "detection_only"
+            else ("danger" if d.verdict == "BLOCKED" else ("warning" if d.verdict == "CONTAINED" else "safe"))
+        )
 
         def _make_dev_drawer(
             _n: str = name_txt,
             _id: str = id_line,
-            _v: str = d.verdict,
+            _v: str = badge_verdict,
             _vs: str = v_style,
             _rl: list[str] = reason_lines,
             _al: list[str] = action_lines,
@@ -917,11 +1005,14 @@ def generate_incident_pdf(
 
         dev_rows.append((row_h, _make_dev_drawer()))
 
-    dev_subtitle = (
-        f"Showing {len(shown_devices)} of {len(summary.devices)} devices (export CSV/JSON for complete inventory)."
-        if len(summary.devices) > len(shown_devices)
-        else "Consolidated per-device threat classification and enforcement status."
-    )
+    if len(summary.devices) > len(shown_devices):
+        dev_subtitle = f"Showing {len(shown_devices)} of {len(summary.devices)} devices (export CSV/JSON for complete inventory)."
+    elif is_windowed:
+        dev_subtitle = (
+            f"Per-device posture across latest {window_events_total} of {effective_total_events} DB events."
+        )
+    else:
+        dev_subtitle = "Consolidated per-device threat classification and enforcement status."
     _draw_paginated_table(
         cursor,
         title="Audit Log - Devices & Policy Verdicts",
@@ -1097,12 +1188,24 @@ def generate_incident_pdf(
         summary_str = f"{dev_name} - {reason}"
         sum_lines = wrap_text(summary_str, 268.0, font="F1", size=7.1, max_lines=2)
         row_h = max(21.0, 7.0 + len(sum_lines) * 9.0)
-        v_style = "danger" if verdict == "BLOCKED" else ("warning" if verdict == "CONTAINED" else "safe")
+        ev_det = ev.details or {}
+        ev_enf = ev_det.get("enforcement_status")
+        ev_enf_str = str(ev_enf).strip() if isinstance(ev_enf, str) and ev_enf.strip() else None
+        badge_verdict = (
+            _pdf_block_verdict_label(ev_enf_str, ev_det.get("blocked"))
+            if verdict == "BLOCKED"
+            else verdict
+        )
+        v_style = (
+            "warning"
+            if verdict == "BLOCKED" and ev_enf_str == "detection_only"
+            else ("danger" if verdict == "BLOCKED" else ("warning" if verdict == "CONTAINED" else "safe"))
+        )
 
         def _make_ev_drawer(
             _tm: str = ev_time,
             _et: str = ev.event_type[:22],
-            _vd: str = verdict,
+            _vd: str = badge_verdict,
             _vs: str = v_style,
             _sl: list[str] = sum_lines,
         ) -> Callable[[float], None]:
@@ -1116,16 +1219,26 @@ def generate_incident_pdf(
 
         ev_rows.append((row_h, _make_ev_drawer()))
 
-    ev_subtitle = (
-        f"Showing {len(shown_events)} of {effective_total_events} recorded events (export CSV/JSON for complete audit trail)."
-        if effective_total_events > len(shown_events)
-        else f"Showing {len(shown_events)} of {effective_total_events} recorded USB & scan events."
-    )
+    if is_windowed:
+        ev_subtitle = (
+            f"Showing {len(shown_events)} of {effective_total_events} recorded events "
+            f"(latest {window_events_total}-event window; export CSV/JSON for full trail)."
+        )
+        ev_badge = (f"{window_events_total} Window / {effective_total_events} DB", "neutral")
+    elif effective_total_events > len(shown_events):
+        ev_subtitle = (
+            f"Showing {len(shown_events)} of {effective_total_events} recorded events "
+            "(export CSV/JSON for complete audit trail)."
+        )
+        ev_badge = (f"{effective_total_events} Total", "neutral")
+    else:
+        ev_subtitle = f"Showing {len(shown_events)} of {effective_total_events} recorded USB & scan events."
+        ev_badge = (f"{effective_total_events} Total", "neutral")
     _draw_paginated_table(
         cursor,
         title="Recent Event Stream",
         subtitle=ev_subtitle,
-        badge=(f"{effective_total_events} Total", "neutral"),
+        badge=ev_badge,
         columns=ev_columns,
         rows=ev_rows,
         empty_message="No telemetry events recorded yet.",

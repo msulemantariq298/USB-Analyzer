@@ -1,6 +1,7 @@
 import { AlertTriangle, Info, ShieldAlert, ShieldCheck, X } from "lucide-react";
-import { type CSSProperties, useEffect, useState } from "react";
+import { type CSSProperties, useEffect, useRef, useState } from "react";
 import type { ToastItem } from "../types/api";
+import { MODAL_LAYER_EVENT } from "./ModalDialog";
 
 interface ToastStackProps {
   toasts: ToastItem[];
@@ -114,9 +115,73 @@ function ToastCard({
   );
 }
 
+type PopoverElement = HTMLDivElement & {
+  showPopover?: () => void;
+  hidePopover?: () => void;
+};
+
+function supportsPopover(el: PopoverElement): boolean {
+  return typeof el.showPopover === "function" && typeof el.hidePopover === "function";
+}
+
+function isPopoverOpen(el: PopoverElement): boolean {
+  try {
+    return el.matches(":popover-open");
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Native modal <dialog>s live in the browser top layer, above any z-index. The toast
+ * container is a manual popover so it joins the top layer too; it is re-raised each
+ * time a modal opens so notifications stay visible above the newest dialog.
+ */
+function raiseToTopLayer(el: PopoverElement): void {
+  if (!supportsPopover(el)) return;
+  try {
+    if (isPopoverOpen(el)) el.hidePopover?.();
+    el.showPopover?.();
+  } catch {
+    // Element disconnected mid-transition; next modal change retries.
+  }
+}
+
 export function ToastStack({ toasts, onDismiss, onInspect, onAllow, onBlock }: ToastStackProps) {
+  const containerRef = useRef<PopoverElement>(null);
+  const hasToasts = toasts.length > 0;
+
+  useEffect(() => {
+    const el = containerRef.current;
+    if (!el || !supportsPopover(el)) return;
+    if (hasToasts) {
+      if (!isPopoverOpen(el)) raiseToTopLayer(el);
+    } else if (isPopoverOpen(el)) {
+      try {
+        el.hidePopover?.();
+      } catch {
+        // Already hidden
+      }
+    }
+  }, [hasToasts]);
+
+  useEffect(() => {
+    const onModalChange = () => {
+      const el = containerRef.current;
+      if (el && hasToasts) raiseToTopLayer(el);
+    };
+    window.addEventListener(MODAL_LAYER_EVENT, onModalChange);
+    return () => window.removeEventListener(MODAL_LAYER_EVENT, onModalChange);
+  }, [hasToasts]);
+
   return (
-    <div id="toast-container" className="toast-container" aria-live="polite">
+    <div
+      ref={containerRef}
+      id="toast-container"
+      className="toast-container"
+      aria-live="polite"
+      popover="manual"
+    >
       {toasts.map((toast) => (
         <ToastCard
           key={toast.id}

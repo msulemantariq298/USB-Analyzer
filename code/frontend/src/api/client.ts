@@ -24,127 +24,390 @@ import type {
   SystemCapabilities,
   WhitelistEntry,
 } from "../types/api";
+import { validateBackupFilename } from "../utils/format";
 
-const API_BASE = "/api/v1";
+export const API_BASE = "/api/v1";
+
+/** Renew this long before the session cookie's `expires_at`. */
+/** Renew at this fraction of the remaining session lifetime (an expired cookie cannot be renewed). */
+export const SESSION_RENEW_FRACTION = 0.8;
+const SESSION_RENEW_MIN_DELAY_MS = 1_000;
+const MAX_TIMER_DELAY_MS = 2_147_000_000;
 
 export class ApiError extends Error {
   readonly status: number;
+  readonly code?: string;
+  readonly detail?: unknown;
 
-  constructor(status: number, message: string) {
+  constructor(status: number, message: string, options?: { code?: string; detail?: unknown }) {
     super(message);
     this.name = "ApiError";
     this.status = status;
+    this.code = options?.code;
+    this.detail = options?.detail;
   }
 }
 
-class ApiClient {
-  private csrfToken: string | null = null;
-  private bootstrapPromise: Promise<SessionBootstrapResponse> | null = null;
+export function isConsoleHidConfirmationError(err: unknown): err is ApiError {
+  return (
+    err instanceof ApiError &&
+    err.status === 409 &&
+    err.code === "console_hid_confirmation_required"
+  );
+}
 
-  async bootstrapSession(force = false): Promise<SessionBootstrapResponse> {
-    if (!force && this.bootstrapPromise) {
-      return this.bootstrapPromise;
+/**
+ * Browser session lifecycle (contract C2).
+ * - `pending`: not established yet (or the API is unreachable).
+ * - `active`: cookie + CSRF token issued.
+ * - `required`: the server refused to issue a session (401) — open from the launcher.
+ * - `forbidden`: host/origin policy rejected this page (403/421/WS 1008).
+ */
+export type SessionStatus = "pending" | "active" | "required" | "forbidden";
+
+type SessionListener = (status: SessionStatus) => void;
+
+export async function readErrorInfo(
+  response: Response,
+): Promise<{ message: string; code?: string; detail?: unknown }> {
+  try {
+    const data = (await response.json()) as { detail?: unknown; message?: unknown };
+    const detail = data.detail ?? data.message;
+    if (typeof detail === "string" && detail.trim()) {
+      return { message: detail };
     }
+    if (Array.isArray(detail)) {
+      const message = detail
+        .map((item) =>
+          typeof item === "object" && item !== null && "msg" in item
+            ? String((item as { msg: unknown }).msg)
+            : String(item),
+        )
+        .join("; ");
+      return { message, detail };
+    }
+    if (detail && typeof detail === "object") {
+      const obj = detail as { error_code?: unknown; message?: unknown; detail?: unknown };
+      const code = typeof obj.error_code === "string" ? obj.error_code : undefined;
+      const nested = obj.message ?? obj.detail;
+      if (typeof nested === "string" && nested.trim()) {
+        return { message: nested, code, detail };
+      }
+      if (code) {
+        return { message: code, code, detail };
+      }
+    }
+  } catch {
+    // Fall back to HTTP status text
+  }
+  return {
+    message: `HTTP ${response.status}${response.statusText ? `: ${response.statusText}` : ""}`,
+  };
+}
 
+export async function readErrorMessage(response: Response): Promise<string> {
+  const info = await readErrorInfo(response);
+  return info.message;
+}
+
+function isAbortError(err: unknown): boolean {
+  return (
+    (err instanceof DOMException && err.name === "AbortError") ||
+    (err instanceof Error && err.name === "AbortError")
+  );
+}
+
+export { isAbortError };
+
+/**
+ * Reads `#launch=<ticket>` from the URL fragment and immediately strips it (keeping
+ * any other fragment parameters) so the single-use ticket never lingers in history.
+ */
+export function takeLaunchTicketFromLocation(): string | null {
+  if (typeof window === "undefined") return null;
+  const hash = window.location.hash.replace(/^#/, "");
+  if (!hash) return null;
+  const params = new URLSearchParams(hash);
+  const ticket = params.get("launch");
+  if (ticket === null) return null;
+  params.delete("launch");
+  const rest = params.toString();
+  const cleanUrl = `${window.location.pathname}${window.location.search}${rest ? `#${rest}` : ""}`;
+  try {
+    window.history.replaceState(window.history.state, document.title, cleanUrl);
+  } catch {
+    // History API unavailable (sandboxed frame): nothing else to clean.
+  }
+  return ticket.trim() || null;
+}
+
+export class ApiClient {
+  private csrfToken: string | null = null;
+  private expiresAt: number | null = null;
+  private sessionPromise: Promise<SessionBootstrapResponse> | null = null;
+  private bootstrapped = false;
+  private sessionStatus: SessionStatus = "pending";
+  private readonly listeners = new Set<SessionListener>();
+  private renewTimer: ReturnType<typeof setTimeout> | null = null;
+  private readonly inflightGets = new Map<string, Promise<{ data: unknown; headers: Headers }>>();
+
+  getSessionStatus(): SessionStatus {
+    return this.sessionStatus;
+  }
+
+  getCsrfToken(): string | null {
+    return this.csrfToken;
+  }
+
+  subscribeSession(listener: SessionListener): () => void {
+    this.listeners.add(listener);
+    return () => {
+      this.listeners.delete(listener);
+    };
+  }
+
+  /** Marks the session as rejected by an out-of-band signal (e.g. WebSocket 1008/4401). */
+  markSessionStatus(status: SessionStatus): void {
+    if (status !== "active") {
+      this.csrfToken = null;
+      this.clearRenewal();
+    }
+    this.setSessionStatus(status);
+  }
+
+  private setSessionStatus(status: SessionStatus): void {
+    if (this.sessionStatus === status) return;
+    this.sessionStatus = status;
+    for (const listener of this.listeners) {
+      try {
+        listener(status);
+      } catch {
+        // A faulty listener must not break the session state machine.
+      }
+    }
+  }
+
+  /**
+   * Startup bootstrap: exchanges a `#launch=` ticket when present, otherwise renews
+   * from an existing session cookie (`launch_ticket: null`).
+   */
+  bootstrapSession(): Promise<SessionBootstrapResponse> {
+    if (this.sessionPromise) return this.sessionPromise;
+    const ticket = this.bootstrapped ? null : takeLaunchTicketFromLocation();
+    this.bootstrapped = true;
+    return this.establishSession(ticket);
+  }
+
+  /** Cookie renewal. Single-flight: concurrent callers share one in-flight request. */
+  refreshSession(): Promise<SessionBootstrapResponse> {
+    if (this.sessionPromise) return this.sessionPromise;
+    if (!this.bootstrapped) return this.bootstrapSession();
+    return this.establishSession(null);
+  }
+
+  private postSession(launchTicket: string | null): Promise<Response> {
+    return fetch(`${API_BASE}/auth/session`, {
+      method: "POST",
+      credentials: "same-origin",
+      cache: "no-store",
+      headers: {
+        Accept: "application/json",
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ launch_ticket: launchTicket }),
+    });
+  }
+
+  private establishSession(launchTicket: string | null): Promise<SessionBootstrapResponse> {
     const run = (async () => {
-      const response = await fetch(`${API_BASE}/auth/session`, {
-        method: "GET",
-        credentials: "same-origin",
-        headers: {
-          Accept: "application/json",
-        },
-        cache: "no-store",
-      });
+      let response = await this.postSession(launchTicket);
+      // A rejected (used/expired) ticket is a hard 401 even with a valid cookie, so
+      // try exactly one cookie-only renewal before declaring the session required.
+      if (response.status === 401 && launchTicket !== null) {
+        response = await this.postSession(null);
+      }
       if (!response.ok) {
-        const detail = await this.readErrorMessage(response);
+        const detail = await readErrorMessage(response);
+        this.csrfToken = null;
+        this.clearRenewal();
+        if (response.status === 401) {
+          this.setSessionStatus("required");
+        } else if (response.status === 403 || response.status === 421) {
+          this.setSessionStatus("forbidden");
+        }
         throw new ApiError(response.status, detail);
       }
       const data = (await response.json()) as SessionBootstrapResponse;
       this.csrfToken = data.csrf_token;
+      this.expiresAt = typeof data.expires_at === "number" ? data.expires_at : null;
+      this.setSessionStatus("active");
+      this.scheduleRenewal();
       return data;
     })();
 
-    this.bootstrapPromise = run;
-    try {
-      return await run;
-    } finally {
-      this.bootstrapPromise = null;
+    this.sessionPromise = run;
+    const clear = () => {
+      if (this.sessionPromise === run) this.sessionPromise = null;
+    };
+    run.then(clear, clear);
+    return run;
+  }
+
+  private clearRenewal(): void {
+    if (this.renewTimer !== null) {
+      clearTimeout(this.renewTimer);
+      this.renewTimer = null;
     }
   }
 
+  /** Proactively renew at ~80 % of the remaining lifetime before `expires_at` (epoch seconds). */
+  private scheduleRenewal(): void {
+    this.clearRenewal();
+    if (this.expiresAt === null) return;
+    const remaining = this.expiresAt * 1000 - Date.now();
+    const delay = Math.min(
+      MAX_TIMER_DELAY_MS,
+      Math.max(SESSION_RENEW_MIN_DELAY_MS, Math.floor(remaining * SESSION_RENEW_FRACTION)),
+    );
+    this.renewTimer = setTimeout(() => {
+      this.renewTimer = null;
+      this.refreshSession().catch(() => {
+        // Status listeners already reflect the failure (session-required state).
+      });
+    }, delay);
+  }
+
+  /** Stops timers; used by tests and on page teardown. */
+  dispose(): void {
+    this.clearRenewal();
+    this.listeners.clear();
+  }
+
   private async ensureSession(): Promise<void> {
+    if (this.sessionPromise) {
+      await this.sessionPromise;
+      return;
+    }
+    // Once the server refused a session, ordinary requests fail fast instead of
+    // re-POSTing /auth/session in a loop; only an explicit bootstrap may retry.
+    if (this.sessionStatus === "required" || this.sessionStatus === "forbidden") {
+      throw new ApiError(
+        this.sessionStatus === "required" ? 401 : 403,
+        this.sessionStatus === "required" ? "Session required" : "Access forbidden",
+      );
+    }
     if (this.csrfToken === null) {
       await this.bootstrapSession();
     }
   }
 
-  private async readErrorMessage(response: Response): Promise<string> {
-    try {
-      const data = (await response.json()) as { detail?: unknown };
-      if (typeof data.detail === "string" && data.detail.trim()) {
-        return data.detail;
+  /**
+   * Sends a request with the session CSRF header. On 401 (or a CSRF rejection) it
+   * performs one shared session refresh and retries the request exactly once.
+   */
+  private async fetchWithSession(url: string, init: RequestInit = {}): Promise<Response> {
+    for (let attempt = 0; ; attempt += 1) {
+      await this.ensureSession();
+      const tokenAtSend = this.csrfToken;
+      const headers = new Headers(init.headers);
+      if (!headers.has("Accept")) {
+        headers.set("Accept", "application/json");
       }
-      if (Array.isArray(data.detail)) {
-        return data.detail
-          .map((item) =>
-            typeof item === "object" && item !== null && "msg" in item
-              ? String((item as { msg: unknown }).msg)
-              : String(item),
-          )
-          .join("; ");
+      if (init.body !== undefined && !headers.has("Content-Type")) {
+        headers.set("Content-Type", "application/json");
       }
-    } catch {
-      // Fall back to HTTP status text
+      if (tokenAtSend) {
+        headers.set("X-CSRF-Token", tokenAtSend);
+      }
+
+      const response = await fetch(url, {
+        ...init,
+        credentials: "same-origin",
+        cache: "no-store",
+        headers,
+      });
+
+      let authFailure = response.status === 401;
+      if (response.status === 403) {
+        const probe = response.clone();
+        const detail = await readErrorMessage(probe);
+        authFailure = /csrf/i.test(detail);
+      }
+      if (!authFailure) return response;
+
+      if (attempt > 0) {
+        if (response.status === 401) this.markSessionStatus("required");
+        return response;
+      }
+      // Another request may already have renewed the session while this one was in
+      // flight; only refresh when our token is still the current one.
+      if (this.csrfToken === tokenAtSend) {
+        this.csrfToken = null;
+        await this.refreshSession();
+      }
     }
-    return `HTTP ${response.status}${response.statusText ? `: ${response.statusText}` : ""}`;
   }
 
   private async requestWithResponse<T>(
     endpoint: string,
     init: RequestInit = {},
-    retriedAfterAuth = false,
   ): Promise<{ data: T; headers: Headers }> {
-    await this.ensureSession();
-
-    const headers = new Headers(init.headers);
-    if (!headers.has("Accept")) {
-      headers.set("Accept", "application/json");
-    }
-    if (init.body !== undefined && !headers.has("Content-Type")) {
-      headers.set("Content-Type", "application/json");
-    }
-    if (this.csrfToken) {
-      headers.set("X-CSRF-Token", this.csrfToken);
+    const method = (init.method ?? "GET").toUpperCase();
+    const dedupeKey =
+      method === "GET" && init.body === undefined && !init.signal ? `GET ${endpoint}` : null;
+    if (dedupeKey) {
+      const existing = this.inflightGets.get(dedupeKey);
+      if (existing) return existing as Promise<{ data: T; headers: Headers }>;
     }
 
-    const response = await fetch(`${API_BASE}${endpoint}`, {
-      ...init,
-      credentials: "same-origin",
-      cache: "no-store",
-      headers,
-    });
+    const run = (async () => {
+      const response = await this.fetchWithSession(`${API_BASE}${endpoint}`, init);
+      if (!response.ok) {
+        const info = await readErrorInfo(response);
+        throw new ApiError(response.status, info.message, {
+          code: info.code,
+          detail: info.detail,
+        });
+      }
+      if (response.status === 204) {
+        return { data: undefined as T, headers: response.headers };
+      }
+      const data = (await response.json()) as T;
+      return { data, headers: response.headers };
+    })();
 
-    if (response.status === 401 && !retriedAfterAuth) {
-      await this.bootstrapSession(true);
-      return this.requestWithResponse<T>(endpoint, init, true);
+    if (dedupeKey) {
+      this.inflightGets.set(dedupeKey, run);
+      const clear = () => {
+        if (this.inflightGets.get(dedupeKey) === run) this.inflightGets.delete(dedupeKey);
+      };
+      run.then(clear, clear);
     }
-
-    if (!response.ok) {
-      const detail = await this.readErrorMessage(response);
-      throw new ApiError(response.status, detail);
-    }
-
-    if (response.status === 204) {
-      return { data: undefined as T, headers: response.headers };
-    }
-
-    const data = (await response.json()) as T;
-    return { data, headers: response.headers };
+    return run;
   }
 
   private async request<T>(endpoint: string, init: RequestInit = {}): Promise<T> {
     const result = await this.requestWithResponse<T>(endpoint, init);
     return result.data;
+  }
+
+  async logout(): Promise<{ status: string }> {
+    try {
+      const res = await this.request<{ status: string }>("/auth/logout", {
+        method: "POST",
+        body: JSON.stringify({}),
+      });
+      this.expiresAt = null;
+      this.markSessionStatus("required");
+      return res;
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 401) {
+        this.expiresAt = null;
+        this.markSessionStatus("required");
+        return { status: "logged_out" };
+      }
+      throw err;
+    }
   }
 
   getHealth(): Promise<HealthResponse> {
@@ -159,9 +422,14 @@ class ApiClient {
     return this.request<SystemCapabilities>("/capabilities");
   }
 
-  getActivityAnalytics(range: ActivityTimeRange): Promise<ActivityAnalyticsResponse> {
+  getActivityAnalytics(
+    range: ActivityTimeRange,
+    signal?: AbortSignal,
+  ): Promise<ActivityAnalyticsResponse> {
     const params = new URLSearchParams({ range });
-    return this.request<ActivityAnalyticsResponse>(`/analytics/activity?${params.toString()}`);
+    return this.request<ActivityAnalyticsResponse>(`/analytics/activity?${params.toString()}`, {
+      signal,
+    });
   }
 
   async listEventsPaginated(params: {
@@ -239,6 +507,12 @@ class ApiClient {
   }
 
   createDatabaseBackup(filename?: string): Promise<DatabaseBackupResponse> {
+    if (filename !== undefined && filename.length > 0) {
+      const err = validateBackupFilename(filename);
+      if (err) {
+        return Promise.reject(new ApiError(400, err));
+      }
+    }
     const payload = filename?.trim() ? { filename: filename.trim() } : {};
     return this.request<DatabaseBackupResponse>("/database/backup", {
       method: "POST",
@@ -247,6 +521,10 @@ class ApiClient {
   }
 
   restoreDatabaseBackup(filename: string): Promise<DatabaseRestoreResponse> {
+    const err = validateBackupFilename(filename);
+    if (err) {
+      return Promise.reject(new ApiError(400, err));
+    }
     return this.request<DatabaseRestoreResponse>("/database/restore", {
       method: "POST",
       body: JSON.stringify({ filename }),
@@ -264,10 +542,18 @@ class ApiClient {
     });
   }
 
-  blockDevice(deviceId: string, reason: string): Promise<DeviceActionResponse> {
+  blockDevice(
+    deviceId: string,
+    reason: string,
+    options?: { confirmConsoleHid?: boolean },
+  ): Promise<DeviceActionResponse> {
     return this.request<DeviceActionResponse>("/devices/block", {
       method: "POST",
-      body: JSON.stringify({ device_id: deviceId, reason }),
+      body: JSON.stringify({
+        device_id: deviceId,
+        reason,
+        ...(options?.confirmConsoleHid ? { confirm_console_hid: true } : {}),
+      }),
     });
   }
 
@@ -378,28 +664,12 @@ class ApiClient {
       ? endpointOrUrl
       : `${API_BASE}${endpointOrUrl.startsWith("/") ? endpointOrUrl : `/${endpointOrUrl}`}`;
 
-    const fetchWithAuth = async (retried = false): Promise<Response> => {
-      await this.ensureSession();
-      const headers = new Headers();
-      if (this.csrfToken) {
-        headers.set("X-CSRF-Token", this.csrfToken);
-      }
-      const response = await fetch(url, {
-        method: "GET",
-        credentials: "same-origin",
-        cache: "no-store",
-        headers,
-      });
-      if (response.status === 401 && !retried) {
-        await this.bootstrapSession(true);
-        return fetchWithAuth(true);
-      }
-      return response;
-    };
-
-    const response = await fetchWithAuth(false);
+    const response = await this.fetchWithSession(url, {
+      method: "GET",
+      headers: { Accept: "*/*" },
+    });
     if (!response.ok) {
-      const detail = await this.readErrorMessage(response);
+      const detail = await readErrorMessage(response);
       throw new ApiError(response.status, detail);
     }
 

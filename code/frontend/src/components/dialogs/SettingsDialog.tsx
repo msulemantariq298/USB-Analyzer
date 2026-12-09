@@ -4,6 +4,7 @@ import {
   Eye,
   FileJson,
   FileText,
+  LogOut,
   Monitor,
   Moon,
   RotateCcw,
@@ -14,22 +15,33 @@ import {
   Table,
   Trash2,
 } from "lucide-react";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { REPORT_DOWNLOAD_URLS, apiClient } from "../../api/client";
 import type {
   DatabaseBackupItem,
   EventsIntegrityResponse,
   PolicyMode,
+  PolicyStatusResponse,
   SystemCapabilities,
   ThemePreference,
 } from "../../types/api";
-import { formatBytes, formatDateTime, getCapabilityPresentation } from "../../utils/format";
+import {
+  formatBytes,
+  formatDateTime,
+  getCapabilityPresentation,
+  validateBackupFilename,
+} from "../../utils/format";
+import { describeConsoleProtection } from "../../utils/status";
 import { CustomMenu, type MenuOptionItem } from "../CustomMenu";
 import { ModalDialog } from "../ModalDialog";
+import { ConfirmActionDialog } from "./ConfirmActionDialog";
+
+const BACKUP_LIST_LIMIT = 6;
 
 interface SettingsDialogProps {
   open: boolean;
   policyMode: PolicyMode;
+  policyStatus?: PolicyStatusResponse | null;
   soundEnabled: boolean;
   themePreference: ThemePreference;
   capabilities: SystemCapabilities | null;
@@ -38,10 +50,11 @@ interface SettingsDialogProps {
   onSaveSettings: (mode: PolicyMode, soundEnabled: boolean) => Promise<void>;
   onThemeChange: (nextTheme: ThemePreference) => void;
   onVerifyIntegrity: () => Promise<void>;
-  onCreateBackup: () => Promise<void>;
+  onCreateBackup: (filename?: string) => Promise<void>;
   onRestoreBackup: (filename: string) => Promise<void>;
   onPurgeRetention: (days: number) => Promise<void>;
   onDownloadReport: (url: string, label: string) => void;
+  onLogout?: () => Promise<void>;
 }
 
 const SETTINGS_POLICY_ITEMS: MenuOptionItem[] = [
@@ -68,6 +81,7 @@ const SETTINGS_POLICY_ITEMS: MenuOptionItem[] = [
 export function SettingsDialog({
   open,
   policyMode,
+  policyStatus = null,
   soundEnabled,
   themePreference,
   capabilities,
@@ -80,37 +94,81 @@ export function SettingsDialog({
   onRestoreBackup,
   onPurgeRetention,
   onDownloadReport,
+  onLogout,
 }: SettingsDialogProps) {
   const [draftMode, setDraftMode] = useState<PolicyMode>(policyMode);
   const [draftSound, setDraftSound] = useState(soundEnabled);
   const [saving, setSaving] = useState(false);
+  const [loggingOut, setLoggingOut] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [backups, setBackups] = useState<DatabaseBackupItem[]>([]);
   const [loadingBackups, setLoadingBackups] = useState(false);
+  const [backupFilename, setBackupFilename] = useState("");
   const [restoringName, setRestoringName] = useState<string | null>(null);
   const [retentionDays, setRetentionDays] = useState("90");
   const [purging, setPurging] = useState(false);
+  const [backupsError, setBackupsError] = useState<string | null>(null);
+  const [pendingConfirm, setPendingConfirm] = useState<
+    { kind: "purge"; days: number } | { kind: "restore"; filename: string } | null
+  >(null);
+  const wasOpenRef = useRef(false);
+  const latestPropsRef = useRef({ policyMode, soundEnabled });
+  latestPropsRef.current = { policyMode, soundEnabled };
 
   const loadBackups = useCallback(async () => {
     setLoadingBackups(true);
+    setBackupsError(null);
     try {
       const list = await apiClient.listDatabaseBackups();
       setBackups(list);
-    } catch {
+    } catch (err) {
+      // A failed listing must not look like "no backups exist".
       setBackups([]);
+      setBackupsError(err instanceof Error ? err.message : "Failed to list backups");
     } finally {
       setLoadingBackups(false);
     }
   }, []);
 
+  // Drafts are initialized when the dialog opens, not on every background policy push.
   useEffect(() => {
-    if (open) {
-      setDraftMode(policyMode);
-      setDraftSound(soundEnabled);
-      setErrorMsg(null);
-      void loadBackups();
+    if (!open) {
+      wasOpenRef.current = false;
+      return;
     }
-  }, [open, policyMode, soundEnabled, loadBackups]);
+    if (wasOpenRef.current) return;
+    wasOpenRef.current = true;
+    setDraftMode(latestPropsRef.current.policyMode);
+    setDraftSound(latestPropsRef.current.soundEnabled);
+    setBackupFilename("");
+    setErrorMsg(null);
+    setPendingConfirm(null);
+    void loadBackups();
+  }, [open, loadBackups]);
+
+  const runPurge = async (days: number) => {
+    setPurging(true);
+    setErrorMsg(null);
+    try {
+      await onPurgeRetention(days);
+    } finally {
+      setPurging(false);
+    }
+  };
+
+  const runRestore = async (filename: string) => {
+    setRestoringName(filename);
+    setErrorMsg(null);
+    try {
+      await onRestoreBackup(filename);
+      await loadBackups();
+    } finally {
+      setRestoringName(null);
+    }
+  };
+
+  const backupFilenameError =
+    backupFilename.length > 0 ? validateBackupFilename(backupFilename) : null;
 
   const selectedOption =
     SETTINGS_POLICY_ITEMS.find((i) => i.value === draftMode) ?? SETTINGS_POLICY_ITEMS[0];
@@ -204,6 +262,9 @@ export function SettingsDialog({
             ? "Host process has Administrator/root privileges for hardware port enforcement."
             : "Current API process is non-elevated; port disablement requires Administrator/root privileges."}
         </span>
+        {policyStatus ? (
+          <span className="field-hint">{describeConsoleProtection(policyStatus)}</span>
+        ) : null}
       </div>
 
       <div className="form-field">
@@ -306,10 +367,13 @@ export function SettingsDialog({
           <button
             type="button"
             className="btn-secondary btn-sm"
+            disabled={backupFilenameError !== null}
             onClick={async () => {
+              if (backupFilenameError) return;
               setErrorMsg(null);
               try {
-                await onCreateBackup();
+                await onCreateBackup(backupFilename.trim() || undefined);
+                setBackupFilename("");
                 await loadBackups();
               } catch (err) {
                 setErrorMsg(err instanceof Error ? err.message : "Database backup failed");
@@ -320,6 +384,26 @@ export function SettingsDialog({
             <span>Create SQLite Backup</span>
           </button>
         </div>
+
+        <div className="settings-retention-row">
+          <label htmlFor="settings-backup-filename" className="form-label">
+            Custom Backup Filename (Optional .db):
+          </label>
+          <input
+            id="settings-backup-filename"
+            type="text"
+            className="form-input form-input-compact mono-cell"
+            placeholder="Auto-generated timestamp (.db)"
+            value={backupFilename}
+            aria-invalid={backupFilenameError !== null}
+            onChange={(e) => setBackupFilename(e.target.value)}
+          />
+        </div>
+        {backupFilenameError ? (
+          <span className="field-hint mismatch-text" role="alert">
+            {backupFilenameError}
+          </span>
+        ) : null}
 
         <div className="settings-retention-row">
           <label htmlFor="settings-retention-days" className="form-label">
@@ -338,21 +422,14 @@ export function SettingsDialog({
             type="button"
             className="btn-secondary btn-danger-ghost btn-sm"
             disabled={purging}
-            onClick={async () => {
+            onClick={() => {
               const parsed = Number.parseInt(retentionDays, 10);
               if (!Number.isFinite(parsed) || parsed < 1 || parsed > 3650) {
                 setErrorMsg("Enter a valid retention window between 1 and 3650 days.");
                 return;
               }
-              setPurging(true);
               setErrorMsg(null);
-              try {
-                await onPurgeRetention(parsed);
-              } catch (err) {
-                setErrorMsg(err instanceof Error ? err.message : "Retention cleanup failed");
-              } finally {
-                setPurging(false);
-              }
+              setPendingConfirm({ kind: "purge", days: parsed });
             }}
           >
             <Trash2 size={13} aria-hidden="true" />
@@ -363,14 +440,37 @@ export function SettingsDialog({
         <div className="settings-backup-list" aria-label="Available SQLite database backups">
           {loadingBackups ? (
             <span className="field-hint">Loading backups...</span>
+          ) : backupsError ? (
+            <div className="inline-danger-banner" role="alert">
+              <AlertTriangle size={16} aria-hidden="true" />
+              <div className="inline-banner-copy">
+                <strong>Unable to List Backups</strong>
+                <span>{backupsError}</span>
+              </div>
+              <button
+                type="button"
+                className="btn-secondary btn-sm"
+                onClick={() => void loadBackups()}
+              >
+                Retry
+              </button>
+            </div>
           ) : backups.length === 0 ? (
             <span className="field-hint">No local SQLite backups stored yet.</span>
           ) : (
-            backups.slice(0, 6).map((b) => (
+            backups.slice(0, BACKUP_LIST_LIMIT).map((b) => (
               <div key={b.filename} className="capability-row">
                 <div className="capability-text-col">
                   <div className="capability-text">
                     <strong className="mono-cell">{b.filename}</strong>
+                    {b.filename.startsWith("pre_restore_") ? (
+                      <span
+                        className="badge-status badge-muted"
+                        title="Automatic safety backup taken before a restore"
+                      >
+                        SAFETY
+                      </span>
+                    ) : null}
                     <span
                       className={`badge-status ${
                         b.integrity.toLowerCase() === "ok" ? "badge-safe" : "badge-danger"
@@ -388,17 +488,9 @@ export function SettingsDialog({
                   type="button"
                   className="btn-secondary btn-sm"
                   disabled={restoringName !== null || b.integrity.toLowerCase() !== "ok"}
-                  onClick={async () => {
-                    setRestoringName(b.filename);
+                  onClick={() => {
                     setErrorMsg(null);
-                    try {
-                      await onRestoreBackup(b.filename);
-                      await loadBackups();
-                    } catch (err) {
-                      setErrorMsg(err instanceof Error ? err.message : "Database restore failed");
-                    } finally {
-                      setRestoringName(null);
-                    }
+                    setPendingConfirm({ kind: "restore", filename: b.filename });
                   }}
                 >
                   <RotateCcw size={13} aria-hidden="true" />
@@ -407,6 +499,12 @@ export function SettingsDialog({
               </div>
             ))
           )}
+          {!loadingBackups && !backupsError && backups.length > BACKUP_LIST_LIMIT ? (
+            <span className="field-hint">
+              Showing the {BACKUP_LIST_LIMIT} most recent of {backups.length} backups. Older backups
+              remain on disk in the backups folder and are not deleted.
+            </span>
+          ) : null}
         </div>
       </div>
 
@@ -443,6 +541,69 @@ export function SettingsDialog({
           </button>
         </div>
       </div>
+
+      {onLogout ? (
+        <div className="form-field settings-export-divider">
+          <span className="form-label">Dashboard Session</span>
+          <p className="field-hint">
+            Revoke this browser session cookie and close the live telemetry WebSocket stream.
+          </p>
+          <div className="modal-footer-actions">
+            <button
+              type="button"
+              className="btn-secondary btn-danger-ghost btn-sm"
+              id="settings-logout-btn"
+              disabled={loggingOut}
+              onClick={async () => {
+                setLoggingOut(true);
+                setErrorMsg(null);
+                try {
+                  await onLogout();
+                } catch (err) {
+                  setErrorMsg(err instanceof Error ? err.message : "Logout failed");
+                } finally {
+                  setLoggingOut(false);
+                }
+              }}
+            >
+              <LogOut size={14} aria-hidden="true" />
+              <span>{loggingOut ? "Signing Out..." : "Log Out"}</span>
+            </button>
+          </div>
+        </div>
+      ) : null}
+
+      <ConfirmActionDialog
+        open={pendingConfirm !== null}
+        title={
+          pendingConfirm?.kind === "restore" ? "Restore Database Backup?" : "Purge Old Events?"
+        }
+        confirmLabel={pendingConfirm?.kind === "restore" ? "Restore Backup" : "Purge Events"}
+        busyLabel={pendingConfirm?.kind === "restore" ? "Restoring..." : "Purging..."}
+        onClose={() => setPendingConfirm(null)}
+        onConfirm={async () => {
+          if (!pendingConfirm) return;
+          if (pendingConfirm.kind === "restore") {
+            await runRestore(pendingConfirm.filename);
+          } else {
+            await runPurge(pendingConfirm.days);
+          }
+        }}
+      >
+        {pendingConfirm?.kind === "restore" ? (
+          <>
+            Replace the live event database with <strong>{pendingConfirm.filename}</strong>? A
+            safety backup of the current database is taken first; events recorded after this backup
+            will no longer be shown.
+          </>
+        ) : pendingConfirm?.kind === "purge" ? (
+          <>
+            Permanently delete all telemetry events older than{" "}
+            <strong>{pendingConfirm.days}</strong> day(s)? This cannot be undone without a SQLite
+            backup.
+          </>
+        ) : null}
+      </ConfirmActionDialog>
     </ModalDialog>
   );
 }

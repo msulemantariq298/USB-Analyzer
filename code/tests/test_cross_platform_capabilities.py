@@ -51,6 +51,8 @@ def _make_settings(tmp_path: Path, *, policy_mode: str = "enforce") -> Settings:
         spool_dir=tmp_path / "spool",
         auth_token_path=tmp_path / ".api_token",
         policy_mode=policy_mode,
+        # conftest enables dry-run process-wide; capability truth for REAL enforcement is tested here.
+        enforcement_dry_run=False,
     )
 
 
@@ -123,7 +125,9 @@ def test_collect_system_capabilities_windows_honest_states(
     )
     assert caps_non_admin.os_platform == "windows"
     assert caps_non_admin.is_admin is False
-    assert caps_non_admin.device_monitoring.status == cap_mod.CapabilityState.ACTIVE
+    # Libraries are present but no monitor is watching: on-demand inventory only => DEGRADED.
+    assert caps_non_admin.device_monitoring.status == cap_mod.CapabilityState.DEGRADED
+    assert caps_non_admin.device_monitoring.metadata["monitor_state"] == "absent"
     assert caps_non_admin.storage_scanner.status == cap_mod.CapabilityState.ACTIVE
     assert caps_non_admin.hid_monitoring.status == cap_mod.CapabilityState.INACTIVE
     assert caps_non_admin.hid_monitoring.per_device_attribution is False
@@ -147,8 +151,10 @@ def test_collect_system_capabilities_windows_honest_states(
     assert caps_audit.enforcement.status == cap_mod.CapabilityState.INACTIVE
     assert caps_audit.enforcement.can_block_ports is False
     assert caps_audit.quarantine.status == cap_mod.CapabilityState.INACTIVE
+    assert caps_audit.device_monitoring.status == cap_mod.CapabilityState.ACTIVE
     assert caps_audit.hid_monitoring.status == cap_mod.CapabilityState.DEGRADED
-    assert caps_audit.hid_monitoring.per_device_attribution is True
+    # No heartbeat evidence: per-device attribution is never claimed.
+    assert caps_audit.hid_monitoring.per_device_attribution is False
 
     # 3. Admin + enforce + active HID detector + missing pnputil
     class _ActiveHid:
@@ -241,7 +247,7 @@ def test_collect_system_capabilities_linux_and_unsupported_states(
         monitor_active=False,
     )
     assert linux_root.os_platform == "linux"
-    assert linux_root.device_monitoring.status == cap_mod.CapabilityState.ACTIVE
+    assert linux_root.device_monitoring.status == cap_mod.CapabilityState.DEGRADED  # monitor_active=False
     assert linux_root.enforcement.status == cap_mod.CapabilityState.ACTIVE
     assert linux_root.enforcement.can_block_ports is True
     assert linux_root.hid_monitoring.status == cap_mod.CapabilityState.INACTIVE
@@ -605,11 +611,11 @@ def test_linux_monitor_startup_and_teardown_contract(
     # Signal handler helper works cleanly and restores original handlers
     test_stop = threading.Event()
     prev = linux_mon._install_signal_handlers(test_stop)
-    if signal.SIGINT in prev:
-        handler = signal.getsignal(signal.SIGINT)
-        if callable(handler):
-            handler(signal.SIGINT, None)
-            assert test_stop.is_set()
+    assert signal.SIGINT in prev
+    handler = signal.getsignal(signal.SIGINT)
+    assert callable(handler)
+    handler(signal.SIGINT, None)
+    assert test_stop.is_set()
     linux_mon._restore_signal_handlers(prev)
 
     monkeypatch.setattr(sys, "argv", ["linux_monitor", "--interval", "0.25"])
@@ -718,7 +724,7 @@ def test_win32_ctypes_helpers_cross_platform(monkeypatch: pytest.MonkeyPatch) ->
         SimpleNamespace(),
     )
     assert get_last_win32_error() == 0
-    with pytest.raises(OSError):
+    with pytest.raises(OSError, match=r"WinDLL is unavailable.*kernel32"):
         load_windll("kernel32")
 
     # Simulate Windows ctypes where WinDLL and get_last_error exist.

@@ -21,7 +21,12 @@ import type {
   SummaryResponse,
   SystemCapabilities,
 } from "../types/api";
-import { formatPolicyModeLabel, getCapabilityPresentation } from "../utils/format";
+import {
+  formatPolicyModeLabel,
+  getCapabilityPresentation,
+  prefersReducedMotion,
+} from "../utils/format";
+import { type ScanGapSummary, isConfirmedBlocked, resolveDeviceEnforcement } from "../utils/status";
 
 Chart.register(DoughnutController, ArcElement, ChartTooltip);
 
@@ -35,6 +40,12 @@ interface OverviewSectionProps {
   onVerifyIntegrity: () => void;
   onCreateBackup: () => void;
   backupBusy: boolean;
+  /** False when the last core-data refresh failed (API unreachable). */
+  apiOnline?: boolean;
+  /** Aggregated scan-gap warnings across stored scans. */
+  scanGaps?: ScanGapSummary | null;
+  /** From GET /scanner/rules; null when not loaded. */
+  yaraActive?: boolean | null;
 }
 
 interface TooltipState {
@@ -59,6 +70,9 @@ export function OverviewSection({
   onVerifyIntegrity,
   onCreateBackup,
   backupBusy,
+  apiOnline = true,
+  scanGaps = null,
+  yaraActive = null,
 }: OverviewSectionProps) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const chartRef = useRef<Chart<"doughnut", number[], string> | null>(null);
@@ -78,7 +92,27 @@ export function OverviewSection({
   const warningDevices = summary?.warning_devices ?? 0;
   const blockedDevices = summary?.blocked_devices ?? 0;
   const totalPostureDevices = safeDevices + warningDevices + blockedDevices;
-  const healthScorePct = summary?.health_score_pct ?? 100;
+  // "Blocked" now means OS-confirmed port disable; other threat devices are "Threats".
+  const confirmedBlockedDevices = (summary?.devices ?? []).filter((d) =>
+    isConfirmedBlocked(resolveDeviceEnforcement(d)),
+  ).length;
+  const unconfirmedThreatDevices = Math.max(0, blockedDevices - confirmedBlockedDevices);
+  const scansIncomplete = Boolean(scanGaps?.incomplete);
+  const rawHealthPct = summary?.health_score_pct;
+  // Never claim a perfect ratio without data, while offline, or with incomplete scans.
+  const healthScoreText =
+    !summary || !apiOnline || totalPostureDevices === 0 || typeof rawHealthPct !== "number"
+      ? "—"
+      : scansIncomplete && rawHealthPct >= 100
+        ? "—"
+        : `${rawHealthPct}%`;
+  const healthScoreSub = !apiOnline
+    ? "API Unreachable"
+    : !summary || totalPostureDevices === 0
+      ? "No Device Data"
+      : scansIncomplete && typeof rawHealthPct === "number" && rawHealthPct >= 100
+        ? "Scans Incomplete"
+        : "Safe Ratio";
 
   useEffect(() => {
     const canvas = canvasRef.current;
@@ -91,7 +125,7 @@ export function OverviewSection({
         datasets: [
           {
             data: [1],
-            backgroundColor: ["rgba(252, 251, 248, 0.25)"],
+            backgroundColor: ["rgba(252, 251, 248, 0.45)"],
             borderColor: "#122B1D",
             borderWidth: 2,
             borderRadius: 4,
@@ -102,10 +136,7 @@ export function OverviewSection({
       options: {
         responsive: true,
         maintainAspectRatio: false,
-        animation: {
-          duration: 600,
-          easing: "easeOutQuart",
-        },
+        animation: prefersReducedMotion() ? false : { duration: 750, easing: "easeOutQuart" },
         cutout: "76%",
         plugins: {
           legend: { display: false },
@@ -158,35 +189,44 @@ export function OverviewSection({
     if (totalPostureDevices === 0) {
       chart.data.labels = ["No Active Devices"];
       dataset.data = [1];
-      dataset.backgroundColor = ["rgba(252, 251, 248, 0.25)"];
+      dataset.backgroundColor = ["rgba(252, 251, 248, 0.45)"];
     } else {
-      chart.data.labels = ["Safe", "Warnings", "Blocked"];
+      chart.data.labels = ["Safe", "Warnings", "Threats"];
       dataset.data = [safeDevices, warningDevices, blockedDevices];
       dataset.backgroundColor = ["#8AD4AC", "#F59E0B", "#F0422A"];
     }
-    chart.update();
+    chart.update(prefersReducedMotion() ? "none" : undefined);
   }, [safeDevices, warningDevices, blockedDevices, totalPostureDevices]);
 
-  const healthBadgeState =
-    blockedDevices > 0
-      ? { cls: "is-danger", text: "Threats Contained" }
-      : warningDevices > 0
-        ? { cls: "is-warning", text: "Needs Review" }
-        : { cls: "", text: "Healthy" };
+  const healthBadgeState = !apiOnline
+    ? { cls: "is-warning", text: "API Unreachable" }
+    : !summary
+      ? { cls: "is-warning", text: "Awaiting Data" }
+      : blockedDevices > 0
+        ? unconfirmedThreatDevices === 0
+          ? { cls: "is-danger", text: "Threats Contained" }
+          : { cls: "is-danger", text: "Threats Detected" }
+        : warningDevices > 0 || scansIncomplete
+          ? { cls: "is-warning", text: "Needs Review" }
+          : { cls: "", text: "Healthy" };
 
   const policyFootText =
     policyMode === "audit_only"
       ? "Audit-only posture: logging telemetry without port blocking."
       : policyMode === "balanced"
         ? "Balanced posture: known peripherals allowed; storage & anomalies checked."
-        : "Enforce posture: unapproved or malicious USB ports isolated.";
+        : "Enforce posture: block attempted on unapproved or malicious USB ports.";
 
   const blockedFootText =
-    policyMode === "audit_only"
-      ? "Audit Only (log only)"
-      : capabilities && !capabilities.enforcement.can_block_ports
-        ? "Elevation needed for port lock"
-        : "Ports isolated";
+    unconfirmedThreatDevices > 0
+      ? `${unconfirmedThreatDevices} threat device(s) not port-blocked`
+      : policyMode === "audit_only"
+        ? "Audit Only (log only)"
+        : capabilities && !capabilities.enforcement.can_block_ports
+          ? "Elevation needed for port lock"
+          : confirmedBlockedDevices > 0
+            ? "Ports disabled (OS-confirmed)"
+            : "No ports disabled";
 
   const capabilityItems = capabilities
     ? [
@@ -200,7 +240,11 @@ export function OverviewSection({
           key: "storage_scanner",
           title: "YARA-X Scanner",
           item: capabilities.storage_scanner,
-          sub: `${capabilities.storage_scanner.rule_count} rules · ${capabilities.storage_scanner.hash_ioc_count} IOCs`,
+          sub: `${
+            (yaraActive ?? capabilities.storage_scanner.yara_x_active)
+              ? `${capabilities.storage_scanner.rule_count} rules`
+              : "YARA-X inactive · heuristics"
+          } · ${capabilities.storage_scanner.hash_ioc_count} IOCs`,
         },
         {
           key: "hid_monitoring",
@@ -262,13 +306,29 @@ export function OverviewSection({
               integrity ? (integrity.valid ? "btn-safe-outline" : "btn-danger-ghost") : ""
             }`.trim()}
             onClick={onVerifyIntegrity}
+            title={
+              integrity
+                ? [
+                    integrity.valid ? "Event hash chain valid" : "Event hash chain broken",
+                    integrity.anchored_gaps ? `${integrity.anchored_gaps} anchored gap(s)` : null,
+                    integrity.first_broken_id ? `First broken: ${integrity.first_broken_id}` : null,
+                    integrity.errors?.length ? `${integrity.errors.length} error(s)` : null,
+                  ]
+                    .filter(Boolean)
+                    .join(" · ")
+                : "Verify SQLite event hash chain"
+            }
           >
             <ShieldCheck size={14} aria-hidden="true" />
             <span>
               {integrity
                 ? integrity.valid
-                  ? `Chain Verified (${integrity.checked_count})`
-                  : `Chain Alert (${integrity.broken_ids.length})`
+                  ? `Chain Verified (${integrity.checked_count}${
+                      integrity.anchored_gaps ? `, ${integrity.anchored_gaps} gap(s)` : ""
+                    })`
+                  : `Chain Alert (${integrity.broken_ids.length}${
+                      integrity.errors?.length ? `, ${integrity.errors.length} err` : ""
+                    })`
                 : "Verify Chain"}
             </span>
           </button>
@@ -293,7 +353,11 @@ export function OverviewSection({
               Connect a USB drive or peripheral, or run a manual scan below.{" "}
               {capabilities?.is_admin
                 ? "Running with elevated Administrator/root privileges — automatic port lock is ready."
-                : "Running in Standard User mode — real-time YARA-X file inspection & HID monitoring work, while hardware port disablement requires Administrator/root elevation."}
+                : `Running in Standard User mode — ${
+                    (yaraActive ?? capabilities?.storage_scanner.yara_x_active)
+                      ? "YARA-X file inspection is available"
+                      : "file inspection runs without YARA-X (heuristics and hash IOCs only)"
+                  }; hardware port disablement requires Administrator/root elevation.`}
             </span>
           </div>
           <div className="onboarding-actions">
@@ -337,9 +401,9 @@ export function OverviewSection({
               />
               <div className="donut-center-stack">
                 <div className="donut-center-metric tabular-num" id="overview-health-score">
-                  {healthScorePct}%
+                  {healthScoreText}
                 </div>
-                <div className="donut-center-sub">Safe Ratio</div>
+                <div className="donut-center-sub">{healthScoreSub}</div>
               </div>
               <div
                 id="donut-tooltip"
@@ -370,9 +434,11 @@ export function OverviewSection({
                 className={`healthy-badge ${healthBadgeState.cls}`.trim()}
                 id="health-status-badge"
               >
-                {blockedDevices > 0 ? (
+                {!apiOnline || !summary ? (
+                  <AlertTriangle size={13} aria-hidden="true" />
+                ) : blockedDevices > 0 ? (
                   <ShieldAlert size={13} aria-hidden="true" />
-                ) : warningDevices > 0 ? (
+                ) : warningDevices > 0 || scansIncomplete ? (
                   <AlertTriangle size={13} aria-hidden="true" />
                 ) : (
                   <ShieldCheck size={13} aria-hidden="true" />
@@ -421,7 +487,7 @@ export function OverviewSection({
               </div>
 
               <div className="hero-mini-card hero-mini-block">
-                <span className="hero-mini-label">Blocked</span>
+                <span className="hero-mini-label">Threats</span>
                 <strong className="hero-mini-val tabular-num" id="legend-blocked-count">
                   {blockedDevices}
                 </strong>
@@ -494,7 +560,7 @@ export function OverviewSection({
               </span>
             </div>
             <div className="kpi-number tabular-num" id="devices-blocked">
-              {blockedDevices}
+              {confirmedBlockedDevices}
             </div>
             <div className="kpi-foot">{blockedFootText}</div>
           </div>
@@ -541,8 +607,11 @@ export function OverviewSection({
             <span className="capability-strip-title">
               Authoritative Host Capabilities
               <span className="capability-strip-meta">
-                {capabilities?.os_platform.toUpperCase()} · Python {capabilities?.python_version} ·{" "}
-                {capabilities?.is_admin ? "Elevated Admin/Root" : "Standard User (Non-Admin)"}
+                {apiOnline
+                  ? `${capabilities?.os_platform.toUpperCase()} · Python ${capabilities?.python_version} · ${
+                      capabilities?.is_admin ? "Elevated Admin/Root" : "Standard User (Non-Admin)"
+                    }`
+                  : "API offline — live host capabilities unavailable"}
               </span>
             </span>
             <div className="capability-strip-links">
@@ -556,20 +625,25 @@ export function OverviewSection({
           </div>
           <div className="capability-pills-grid">
             {capabilityItems.map((cap) => {
-              const pres = getCapabilityPresentation(cap.item.status);
+              // Capabilities fetched before the API went offline are stale: show Unknown.
+              const pres = apiOnline
+                ? getCapabilityPresentation(cap.item.status)
+                : { label: "Unknown", badgeClass: "badge-muted" as const };
               return (
                 <button
                   key={cap.key}
                   type="button"
                   className="capability-chip-btn"
-                  title={cap.item.detail}
+                  title={apiOnline ? cap.item.detail : "API unreachable — last known state hidden"}
                   onClick={onOpenSettings}
                 >
                   <div className="capability-chip-top">
                     <span className="capability-chip-name">{cap.title}</span>
                     <span className={`badge-status ${pres.badgeClass}`}>{pres.label}</span>
                   </div>
-                  <span className="capability-chip-sub">{cap.sub}</span>
+                  <span className="capability-chip-sub">
+                    {apiOnline ? cap.sub : "Unavailable (API offline)"}
+                  </span>
                 </button>
               );
             })}
