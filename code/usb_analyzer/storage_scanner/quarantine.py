@@ -40,13 +40,16 @@ deletes the only verified copy, and reports orphan vault files without deleting 
 
 from __future__ import annotations
 
+import ctypes
 import errno
 import hashlib
 import json
 import logging
 import os
+import re
 import sqlite3
 import stat
+import threading
 import time
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from contextlib import contextmanager, suppress
@@ -131,25 +134,147 @@ def _os_error_to_operation_error(exc: OSError, what: str) -> QuarantineOperation
 _WIN_EXTENDED_PREFIX = "\\\\?\\"
 _WIN_DEVICE_PREFIX = "\\\\.\\"
 _WIN_EXTENDED_UNC_PREFIX = "\\\\?\\UNC\\"
+_WIN_NT_PREFIX = "\\??\\"
+_WIN_NT_UNC_PREFIX = "\\??\\UNC\\"
+_DRIVE_REMOVABLE = 2
+_VOLUME_GUID_RE = re.compile(r"^\\\\\?\\Volume\{[0-9a-fA-F-]+\}\\$")
+_VOLUME_GUID_PREFIX_RE = re.compile(r"^\\\\\?\\Volume\{[0-9a-fA-F-]+\}\\", re.IGNORECASE)
 
 
 def _strip_win_namespace_prefix(text: str) -> str:
-    """Drop the ``\\\\?\\`` / ``\\\\.\\`` namespace prefix so one directory has one spelling.
+    """Drop the ``\\\\?\\`` / ``\\\\.\\`` / ``\\??\\`` namespace prefix so one directory has one spelling.
 
     ``\\\\?\\C:\\Windows`` and ``C:\\Windows`` name the same directory, but a plain prefix
     comparison treats them as different, which let a restore target slip past the
     protected-directory check.
     """
-    if text[:8].upper() == _WIN_EXTENDED_UNC_PREFIX:
-        return "\\\\" + text[8:]
-    if text.startswith((_WIN_EXTENDED_PREFIX, _WIN_DEVICE_PREFIX)):
-        return text[4:]
-    return text
+    norm = text.replace("/", "\\") if os.name == "nt" else text
+    upper = norm[:8].upper()
+    if upper in {_WIN_EXTENDED_UNC_PREFIX, _WIN_NT_UNC_PREFIX}:
+        return "\\\\" + norm[8:]
+    if norm.startswith((_WIN_EXTENDED_PREFIX, _WIN_DEVICE_PREFIX, _WIN_NT_PREFIX)):
+        return norm[4:]
+    return norm
 
 
 def _is_non_local_windows_path(text: str) -> bool:
-    """True for UNC (network/admin-share), extended-length and device paths on Windows."""
-    return os.name == "nt" and text.startswith("\\\\")
+    """True for UNC (network/admin-share), extended-length, NT, and device paths on Windows."""
+    if os.name != "nt":
+        return False
+    normalized = text.lstrip().replace("/", "\\")
+    return normalized.startswith(("\\\\", _WIN_NT_PREFIX))
+
+
+def _has_mixed_windows_slashes(text: str) -> bool:
+    """True when a Windows path mixes forward slashes and backslashes."""
+    if os.name != "nt":
+        return False
+    return "/" in text and "\\" in text
+
+
+def _is_drive_relative_windows_path(text: str) -> bool:
+    """True for drive-relative Windows paths like ``C:foo`` or ``C:`` lacking a root slash."""
+    if os.name != "nt":
+        return False
+    try:
+        parsed = Path(text)
+    except (TypeError, ValueError):
+        return False
+    return bool(parsed.drive and not parsed.root)
+
+
+def _get_volume_name_for_mount_point(path: Path) -> str | None:
+    """Return ``\\\\?\\Volume{...}\\`` if ``path`` is a real Windows volume mount point."""
+    if os.name != "nt":
+        return None
+    win_dll = getattr(ctypes, "WinDLL", None)
+    if win_dll is None:
+        return None
+    kernel32 = win_dll("kernel32", use_last_error=True)
+    get_vol = kernel32.GetVolumeNameForVolumeMountPointW
+    get_vol.argtypes = [ctypes.c_wchar_p, ctypes.c_wchar_p, ctypes.c_uint32]
+    get_vol.restype = ctypes.c_int
+
+    mount_str = str(path).rstrip("\\/") + "\\"
+    buf = ctypes.create_unicode_buffer(260)
+    if not get_vol(mount_str, buf, len(buf)):
+        return None
+    vol_name = buf.value
+    if not _VOLUME_GUID_RE.match(vol_name):
+        return None
+    return vol_name
+
+
+def _get_windows_drive_type(root_or_volume: str) -> int:
+    if os.name != "nt":
+        return 0
+    win_dll = getattr(ctypes, "WinDLL", None)
+    if win_dll is None:
+        return 0
+    kernel32 = win_dll("kernel32", use_last_error=True)
+    get_drive_type = kernel32.GetDriveTypeW
+    get_drive_type.argtypes = [ctypes.c_wchar_p]
+    get_drive_type.restype = ctypes.c_uint
+    return int(get_drive_type(root_or_volume))
+
+
+def _is_removable_volume_mount_point(path: Path) -> bool:
+    """True ONLY when ``path`` is a Windows volume mount point targeting a DRIVE_REMOVABLE volume."""
+    if os.name != "nt":
+        return False
+    try:
+        meta = path.lstat()
+    except OSError:
+        return False
+    if stat.S_ISLNK(meta.st_mode) or not stat.S_ISDIR(meta.st_mode):
+        return False
+    vol_name = _get_volume_name_for_mount_point(path)
+    if not vol_name:
+        return False
+    return _get_windows_drive_type(vol_name) == _DRIVE_REMOVABLE
+
+
+def _is_disallowed_reparse_point(path: Path, *, allow_removable_mount_points: bool = True) -> bool:
+    if not _is_reparse_point(path):
+        return False
+    return not (allow_removable_mount_points and _is_removable_volume_mount_point(path))
+
+
+def _resolve_mount_safe(path: Path) -> Path:
+    """Resolve ``path`` while keeping a local mount-point spelling if Windows returns ``\\\\?\\Volume{...}\\``."""
+    resolved = path.resolve(strict=True)
+    if os.name == "nt" and _VOLUME_GUID_PREFIX_RE.match(str(resolved)):
+        return Path(os.path.normpath(str(path)))
+    return resolved
+
+
+def _has_reparse_point_component(
+    path: Path,
+    stop_root: Path | None = None,
+    *,
+    allow_removable_mount_points: bool = True,
+) -> bool:
+    """Return True if ``path`` or any ancestor (down to ``stop_root`` if given) is a disallowed reparse point."""
+    cur = path
+    while True:
+        try:
+            if _is_disallowed_reparse_point(cur, allow_removable_mount_points=allow_removable_mount_points):
+                return True
+        except FileNotFoundError:
+            pass
+        except OSError:
+            return True
+        if stop_root is not None:
+            try:
+                if cur.exists() and _resolve_mount_safe(cur) == stop_root:
+                    break
+            except OSError:
+                return True
+        parent = cur.parent
+        if parent == cur:
+            break
+        cur = parent
+    return False
 
 
 def _normcase(path: Path | str) -> str:
@@ -256,6 +381,7 @@ class QuarantineVault:
         self.protected_dirs = [Path(p) for p in protected_dirs]
         self.db_retry_attempts = 4
         self.db_retry_delay = 0.05
+        self._op_lock = threading.RLock()
         self._restrict_directory_permissions(self.quarantine_dir)
         self._initialize()
         self.last_reconcile_report: dict[str, Any] | None = None
@@ -299,31 +425,100 @@ class QuarantineVault:
 
     @staticmethod
     def _resolve_allowed_roots(allowed_roots: Iterable[Path | str]) -> list[Path]:
-        """Resolve existing, non-reparse directory roots (may legitimately be empty)."""
+        """Resolve existing, non-reparse (or verified removable mount-point) directory roots."""
         resolved: list[Path] = []
         for raw in allowed_roots:
             root = Path(raw)
             if not root.exists():
                 continue
-            if _is_reparse_point(root):
+            if _is_disallowed_reparse_point(root):
                 raise ValueError(f"Allowed root must not be a symlink or reparse point: {root}")
             if not root.is_dir():
                 continue
-            resolved.append(root.resolve(strict=True))
+            resolved.append(_resolve_mount_safe(root))
         return resolved
 
     @staticmethod
     def _assert_no_intermediate_reparse(path: Path, stop_root: Path) -> None:
-        cur = path
-        while True:
-            if (cur.exists() or cur.is_symlink()) and _is_reparse_point(cur):
-                raise ValueError(f"Refusing path containing symlink or reparse point: {cur}")
-            if cur.exists() and cur.resolve(strict=True) == stop_root:
-                break
-            parent = cur.parent
-            if parent == cur:
-                break
-            cur = parent
+        if _has_reparse_point_component(path, stop_root=stop_root):
+            raise ValueError(f"Refusing path containing symlink or reparse point: {path}")
+
+    def _resolve_vault_file(self, path_str: str) -> Path | None:
+        """Validate ``path_str`` is a safe, local ``.quar`` file path strictly inside the vault."""
+        if not path_str or not isinstance(path_str, str) or "\x00" in path_str:
+            return None
+        normalized = path_str.replace("/", "\\") if os.name == "nt" else path_str
+        if _is_non_local_windows_path(normalized) or _is_drive_relative_windows_path(normalized):
+            return None
+        try:
+            raw = Path(normalized)
+        except (TypeError, ValueError):
+            return None
+        if ".." in raw.parts:
+            return None
+        if self.quarantine_dir.is_absolute() and not raw.is_absolute():
+            return None
+        if raw.suffix != ".quar" or raw.name == ".quar":
+            return None
+        if os.name == "nt" and any(
+            p.endswith((" ", ".")) for p in raw.parts if p not in {raw.drive + "\\", "\\"}
+        ):
+            return None
+        try:
+            if _is_reparse_point(self.quarantine_dir):
+                return None
+            resolved_vault = self.quarantine_dir.resolve(strict=True)
+        except OSError:
+            return None
+        candidate = raw if raw.is_absolute() else Path(os.path.abspath(raw))
+        if _has_reparse_point_component(candidate, stop_root=resolved_vault, allow_removable_mount_points=False):
+            return None
+        try:
+            resolved = candidate.resolve(strict=False)
+        except OSError:
+            return None
+        if resolved == resolved_vault or not resolved.is_relative_to(resolved_vault):
+            return None
+        if resolved.suffix != ".quar":
+            return None
+        try:
+            if resolved.exists() and not resolved.is_file():
+                return None
+        except OSError:
+            return None
+        return resolved
+
+    def _validate_reconcile_restore_target(self, raw_target: str) -> Path | None:
+        """Validate a restore target recorded on a ``restoring`` row before probing or unlinking."""
+        if not raw_target or not isinstance(raw_target, str) or "\x00" in raw_target:
+            return None
+        if _is_non_local_windows_path(raw_target) or _has_mixed_windows_slashes(raw_target):
+            return None
+        if _is_drive_relative_windows_path(raw_target):
+            return None
+        normalized = raw_target.replace("/", "\\") if os.name == "nt" else raw_target
+        try:
+            target = Path(normalized)
+        except (TypeError, ValueError):
+            return None
+        if ".." in target.parts or not target.is_absolute():
+            return None
+        if os.name == "nt" and any(
+            p.endswith((" ", ".")) for p in target.parts if p not in {target.drive + "\\", "\\"}
+        ):
+            return None
+        if self._is_protected(target) or self._is_protected(target.parent):
+            return None
+        if _has_reparse_point_component(target):
+            return None
+        try:
+            resolved_target = target.resolve(strict=False)
+            resolved_parent = target.parent.resolve(strict=False)
+        except OSError:
+            return None
+        if self._is_protected(resolved_target) or self._is_protected(resolved_parent):
+            return None
+        return resolved_target
 
     def _protected_locations(self, extra: Iterable[Path | str] = ()) -> list[Path]:
         locations = [self.quarantine_dir, self.database_path, *self.protected_dirs, *(Path(p) for p in extra)]
@@ -646,10 +841,12 @@ class QuarantineVault:
             volume = Path(volume_raw)
             candidate = Path(raw_rel) if Path(raw_rel).is_absolute() else volume.joinpath(*rel.parts)
             try:
-                if not volume.exists() or _is_reparse_point(volume) or not volume.is_dir():
+                if not volume.exists() or _is_disallowed_reparse_point(volume) or not volume.is_dir():
                     continue
-                resolved_volume = volume.resolve(strict=True)
+                resolved_volume = _resolve_mount_safe(volume)
                 resolved_candidate = candidate.resolve(strict=False)
+                if os.name == "nt" and _VOLUME_GUID_PREFIX_RE.match(str(resolved_candidate)):
+                    resolved_candidate = Path(os.path.normpath(str(candidate)))
             except OSError:
                 continue
             if _normcase(resolved_candidate) != _normcase(resolved_src):
@@ -683,12 +880,53 @@ class QuarantineVault:
         remove_source: bool = True,
     ) -> QuarantineRecord:
         """Safely isolate a suspicious USB file into the quarantine vault (see module docstring)."""
+        with self._op_lock:
+            return self._quarantine_file_locked(
+                source_path=source_path,
+                allowed_roots=allowed_roots,
+                device_id=device_id,
+                reason=reason,
+                classification=classification,
+                confidence=confidence,
+                evidence=evidence,
+                policy_mode=policy_mode,
+                actor=actor,
+                scan_id=scan_id,
+                file_analysis_id=file_analysis_id,
+                protected_dirs=protected_dirs,
+                remove_source=remove_source,
+            )
+
+    def _quarantine_file_locked(
+        self,
+        *,
+        source_path: Path | str,
+        allowed_roots: Iterable[Path | str],
+        device_id: str,
+        reason: str,
+        classification: str,
+        confidence: str,
+        evidence: Sequence[dict[str, Any]] | None,
+        policy_mode: PolicyMode | str,
+        actor: str,
+        scan_id: str | None,
+        file_analysis_id: str | None,
+        protected_dirs: Iterable[Path | str],
+        remove_source: bool,
+    ) -> QuarantineRecord:
         mode = self._normalize_policy_mode(policy_mode)
         if mode == "audit_only":
             raise PermissionError("Quarantine operations are prohibited in audit_only policy mode")
 
         protected_extra = list(protected_dirs)
         resolved_roots = self._resolve_allowed_roots(allowed_roots)
+        raw_str = str(source_path)
+        if "\x00" in raw_str or _is_non_local_windows_path(raw_str):
+            raise ValueError(f"Unsafe source path: {source_path}")
+        if _has_mixed_windows_slashes(raw_str):
+            raise ValueError(f"Source path must not mix forward and backslashes: {source_path}")
+        if _is_drive_relative_windows_path(raw_str):
+            raise ValueError(f"Drive-relative source path rejected: {source_path}")
         raw_input = Path(source_path)
         if ".." in raw_input.parts:
             raise ValueError(f"Path traversal sequence '..' rejected: {source_path}")
@@ -700,11 +938,11 @@ class QuarantineVault:
         if not stat.S_ISREG(src_lstat.st_mode):
             raise ValueError(f"Only regular files can be quarantined: {raw_src}")
 
-        resolved_src = raw_src.resolve(strict=True)
+        resolved_src = _resolve_mount_safe(raw_src)
         resolved_vault = self.quarantine_dir.resolve(strict=True)
         if resolved_src.is_relative_to(resolved_vault):
             raise ValueError("Refusing to quarantine a file already inside the quarantine directory")
-        if self._is_protected(resolved_src, protected_extra):
+        if self._is_protected(raw_src, protected_extra) or self._is_protected(resolved_src, protected_extra):
             raise ValueError(f"Refusing to quarantine a file in a protected location (outside allowed roots): {resolved_src}")
 
         matching_roots = [r for r in resolved_roots if resolved_src != r and resolved_src.is_relative_to(r)]
@@ -873,27 +1111,54 @@ class QuarantineVault:
 
     # ------------------------------------------------------------------ restore
     def _validate_restore_dir(self, target_dir: Path | str, protected_dirs: Iterable[Path | str]) -> Path:
-        if _is_non_local_windows_path(str(target_dir)):
-            # UNC, admin-share (\\localhost\C$), extended-length (\\?\) and device (\\.\) spellings can
-            # name a protected local directory in a form the prefix comparison does not recognise, and a
-            # network share is not a place a restored threat should be written. Require a local drive path.
+        raw_str = str(target_dir)
+        if "\x00" in raw_str:
+            raise RestoreTargetError("Restore directory contains invalid characters", code="invalid_target_dir")
+        if _is_non_local_windows_path(raw_str):
+            # UNC, admin-share (\\localhost\C$), extended-length (\\?\), NT (\??\) and device (\\.\)
+            # spellings can name a protected local directory in a form the prefix comparison does not
+            # recognise, and a network share is not a place a restored threat should be written.
             raise RestoreTargetError(
                 "Restore directory must be a local drive path; UNC, network, extended-length and device "
                 "paths are not allowed",
                 code="target_dir_not_local",
             )
+        if _has_mixed_windows_slashes(raw_str):
+            raise RestoreTargetError(
+                "Restore directory must not mix forward and backslashes",
+                code="invalid_target_dir",
+            )
+        if _is_drive_relative_windows_path(raw_str):
+            raise RestoreTargetError(
+                "Restore directory must be an absolute path; drive-relative paths are not allowed",
+                code="target_dir_not_absolute",
+            )
         raw = Path(target_dir)
         if ".." in raw.parts:
             raise ValueError(f"Unsafe alternate restore directory: {target_dir}")
+        if os.name == "nt" and any(
+            p.endswith((" ", ".")) for p in raw.parts if p not in {raw.drive + "\\", "\\"}
+        ):
+            raise RestoreTargetError(
+                "Restore directory path contains a trailing space or dot segment",
+                code="invalid_target_dir",
+            )
         if not raw.is_absolute():
             raise RestoreTargetError("Restore directory must be an absolute path", code="target_dir_not_absolute")
-        if not raw.exists() and not raw.is_symlink():
+        if self._is_protected(raw, protected_dirs):
+            raise ValueError(
+                "Unsafe alternate restore directory: inside the quarantine vault, application data, "
+                "or a system directory"
+            )
+        if _has_reparse_point_component(raw) or raw.is_symlink():
+            raise ValueError(
+                f"Alternate restore directory must not contain a symlink or reparse point: {target_dir}"
+            )
+        if not raw.exists():
             raise RestoreTargetError("Restore directory does not exist", code="target_dir_missing", http_status=404)
-        if _is_reparse_point(raw) or raw.is_symlink():
-            raise ValueError(f"Alternate restore directory must not be a symlink or reparse point: {target_dir}")
         if not raw.is_dir():
             raise RestoreTargetError("Restore destination is not a directory", code="target_dir_not_directory")
-        resolved = raw.resolve(strict=True)
+        resolved = _resolve_mount_safe(raw)
         if self._is_protected(resolved, protected_dirs):
             raise ValueError(
                 "Unsafe alternate restore directory: inside the quarantine vault, application data, "
@@ -939,22 +1204,36 @@ class QuarantineVault:
         protected_dirs: Iterable[Path | str] = (),
     ) -> QuarantineRecord:
         """Verify and restore a quarantined artifact without ever overwriting or losing a copy."""
+        with self._op_lock:
+            return self._restore_file_locked(
+                record_id=record_id,
+                allowed_roots=allowed_roots,
+                target_dir=target_dir,
+                actor=actor,
+                protected_dirs=protected_dirs,
+            )
+
+    def _restore_file_locked(
+        self,
+        *,
+        record_id: str,
+        allowed_roots: Iterable[Path | str],
+        target_dir: Path | str | None,
+        actor: str,
+        protected_dirs: Iterable[Path | str],
+    ) -> QuarantineRecord:
         record = self.get_record(record_id)
         if record is None:
             raise ValueError(f"Quarantine record not found: {record_id}")
         if record.status != QuarantineState.QUARANTINED.value:
             raise QuarantineStateConflictError(f"Record {record_id} cannot be restored (status={record.status})")
 
-        quar_path = Path(record.quarantine_path)
-        if not quar_path.exists():
-            raise FileNotFoundError(f"Quarantined artifact missing on disk: {quar_path.name}")
-        if _is_reparse_point(quar_path):
-            raise ValueError(f"Refusing reparse point inside quarantine vault: {quar_path}")
-
-        resolved_quar = quar_path.resolve(strict=True)
-        resolved_vault = self.quarantine_dir.resolve(strict=True)
-        if not resolved_quar.is_relative_to(resolved_vault):
+        resolved_quar = self._resolve_vault_file(record.quarantine_path)
+        if resolved_quar is None:
             raise ValueError("Quarantine record points outside the configured quarantine directory")
+        if not resolved_quar.exists():
+            raise FileNotFoundError(f"Quarantined artifact missing on disk: {resolved_quar.name}")
+        resolved_vault = self.quarantine_dir.resolve(strict=True)
 
         actual_sha256 = sha256_file(resolved_quar)
         if actual_sha256 != record.sha256:
@@ -974,10 +1253,19 @@ class QuarantineVault:
                 rel_sub = Path(Path(record.original_filename).name)
             target = stop_root / rel_sub
         else:
+            if (
+                "\x00" in record.original_path
+                or _is_non_local_windows_path(record.original_path)
+                or _has_mixed_windows_slashes(record.original_path)
+                or _is_drive_relative_windows_path(record.original_path)
+            ):
+                raise ValueError(f"Unsafe restore target path: {record.original_path}")
             target = Path(record.original_path)
-            if ".." in target.parts:
+            if ".." in target.parts or not target.is_absolute():
                 raise ValueError(f"Unsafe restore target path: {target}")
             resolved_target = target.resolve(strict=False)
+            if os.name == "nt" and _VOLUME_GUID_PREFIX_RE.match(str(resolved_target)):
+                resolved_target = Path(os.path.normpath(str(target)))
             matching_roots = [r for r in resolved_roots if resolved_target != r and resolved_target.is_relative_to(r)]
             if not matching_roots:
                 raise RestoreDestinationRequiredError(
@@ -990,7 +1278,7 @@ class QuarantineVault:
             raise ValueError(f"Unsafe restore target path: {target}")
         if target.exists() or target.is_symlink():
             raise FileExistsError(f"Refusing to overwrite existing target file: {target}")
-        if self._is_protected(target.resolve(strict=False), protected_extra):
+        if self._is_protected(target, protected_extra) or self._is_protected(target.resolve(strict=False), protected_extra):
             raise ValueError("Unsafe restore target path: inside a protected location")
         self._assert_no_intermediate_reparse(target.parent, stop_root)
 
@@ -1107,50 +1395,65 @@ class QuarantineVault:
     # ------------------------------------------------------------------ delete
     def delete_record(self, record_id: str, *, actor: str = "operator") -> QuarantineRecord:
         """Explicitly purge a quarantined ``.quar`` artifact from the vault (never touches original paths)."""
-        record = self.get_record(record_id)
-        if record is None:
-            raise ValueError(f"Quarantine record not found: {record_id}")
-        if record.status == QuarantineState.RESTORED.value:
-            raise ValueError(f"Cannot delete restored quarantine record {record_id}")
-        if record.status == QuarantineState.DELETED.value:
-            return record
-        if record.status in {QuarantineState.PENDING.value, QuarantineState.RESTORING.value}:
-            raise QuarantineStateConflictError(
-                f"Cannot delete quarantine record {record_id} while it is {record.status}"
-            )
+        with self._op_lock:
+            record = self.get_record(record_id)
+            if record is None:
+                raise ValueError(f"Quarantine record not found: {record_id}")
+            if record.status == QuarantineState.RESTORED.value:
+                raise ValueError(f"Cannot delete restored quarantine record {record_id}")
+            if record.status == QuarantineState.DELETED.value:
+                return record
+            if record.status in {QuarantineState.PENDING.value, QuarantineState.RESTORING.value}:
+                raise QuarantineStateConflictError(
+                    f"Cannot delete quarantine record {record_id} while it is {record.status}"
+                )
 
-        quar_path = Path(record.quarantine_path)
-        if quar_path.exists() or quar_path.is_symlink():
-            if _is_reparse_point(quar_path):
-                raise ValueError(f"Refusing to delete symlink/reparse point: {quar_path}")
-            resolved_quar = quar_path.resolve(strict=True)
-            resolved_vault = self.quarantine_dir.resolve(strict=True)
-            if not resolved_quar.is_relative_to(resolved_vault):
-                raise ValueError("Refusing to delete file outside quarantine directory")
-            self._unlink_file(resolved_quar)
+            resolved_quar = self._resolve_vault_file(record.quarantine_path)
+            if resolved_quar is None:
+                raise ValueError("Refusing to delete file outside the configured quarantine directory")
 
-        deleted_at = _utc_now_iso()
-        try:
-            self._transition(
-                record_id,
-                from_states=[QuarantineState.QUARANTINED, QuarantineState.FAILED],
-                to_state=QuarantineState.DELETED,
-                actor=actor,
-                action="quarantine.delete",
-                details={"quarantine_path": record.quarantine_path, "sha256": record.sha256},
-                fields={"deleted_at": deleted_at},
-            )
-        except sqlite3.Error as exc:
-            raise QuarantineOperationError(
-                "Vault file was purged but the record could not be updated; it will be reported by reconciliation",
-                code="database_unavailable",
-                http_status=503,
-            ) from exc
+            deleted_at = _utc_now_iso()
+            try:
+                self._transition(
+                    record_id,
+                    from_states=[QuarantineState.QUARANTINED, QuarantineState.FAILED],
+                    to_state=QuarantineState.DELETED,
+                    actor=actor,
+                    action="quarantine.delete",
+                    details={"quarantine_path": record.quarantine_path, "sha256": record.sha256},
+                    fields={"deleted_at": deleted_at},
+                )
+            except sqlite3.Error as exc:
+                raise QuarantineOperationError(
+                    "Quarantine record could not be marked deleted; the vault file was preserved",
+                    code="database_unavailable",
+                    http_status=503,
+                ) from exc
 
-        refreshed = self.get_record(record_id)
-        if refreshed is not None:
-            return refreshed
-        return record.model_copy(update={"status": QuarantineState.DELETED.value, "deleted_at": deleted_at})
+            unlink_target = self._resolve_vault_file(str(resolved_quar))
+            if unlink_target is not None and unlink_target.exists():
+                try:
+                    self._unlink_file(unlink_target)
+                    self._fsync_dir(self.quarantine_dir.resolve(strict=True))
+                except OSError as exc:
+                    message = f"vault copy could not be removed after delete ({type(exc).__name__})"
+                    logger.warning("Quarantine %s: %s", record_id, message)
+                    with suppress(sqlite3.Error, QuarantineStateConflictError):
+                        self._transition(
+                            record_id,
+                            from_states=[QuarantineState.DELETED],
+                            to_state=None,
+                            actor=actor,
+                            action="quarantine.vault_cleanup_failed",
+                            audit_status="failed",
+                            details={"error": message},
+                            fields={"last_error": message},
+                        )
+
+            refreshed = self.get_record(record_id)
+            if refreshed is not None:
+                return refreshed
+            return record.model_copy(update={"status": QuarantineState.DELETED.value, "deleted_at": deleted_at})
 
     def delete_quarantined(self, record_id: str, *, actor: str = "operator") -> QuarantineRecord:
         """Alias for ``delete_record`` matching shared API/service contract naming."""
@@ -1168,6 +1471,20 @@ class QuarantineVault:
         except OSError:
             return False
 
+    def _fail_invalid_vault_path(self, rec: QuarantineRecord, *, actor: str, report: dict[str, Any]) -> None:
+        reason = "invalid or unsafe quarantine_path outside vault"
+        self._transition(
+            rec.id,
+            from_states=[QuarantineState(rec.status)],
+            to_state=QuarantineState.FAILED,
+            actor=actor,
+            action="quarantine.reconcile",
+            audit_status="failed",
+            details={"reason": reason, "quarantine_path": rec.quarantine_path},
+            fields={"last_error": f"Reconciliation rejected quarantine_path: {reason}"},
+        )
+        report["errors"].append({"id": rec.id, "error": "invalid_quarantine_path"})
+
     def reconcile(self, *, actor: str = "system") -> dict[str, Any]:
         """Resolve interrupted operations using filesystem evidence; report inconsistencies.
 
@@ -1179,59 +1496,76 @@ class QuarantineVault:
           still have a vault file are reported only.
         * Vault files without a record are reported as orphans, never deleted.
         """
-        report: dict[str, Any] = {
-            "checked": 0,
-            "resolved": [],
-            "missing_artifacts": [],
-            "stale_vault_copies": [],
-            "orphan_vault_files": [],
-            "errors": [],
-        }
-        with self._connect() as conn:
-            rows = conn.execute("SELECT * FROM quarantine_records").fetchall()
-        records = [self._row_to_record(row) for row in rows]
-        report["checked"] = len(records)
-        known_files = {_normcase(Path(r.quarantine_path).name) for r in records}
+        with self._op_lock:
+            report: dict[str, Any] = {
+                "checked": 0,
+                "resolved": [],
+                "missing_artifacts": [],
+                "stale_vault_copies": [],
+                "orphan_vault_files": [],
+                "errors": [],
+            }
+            with self._connect() as conn:
+                rows = conn.execute("SELECT * FROM quarantine_records").fetchall()
+            records = [self._row_to_record(row) for row in rows]
+            report["checked"] = len(records)
 
-        for rec in records:
+            validated_paths: dict[str, Path | None] = {}
+            known_files: set[str] = set()
+            for rec in records:
+                vpath = self._resolve_vault_file(rec.quarantine_path)
+                validated_paths[rec.id] = vpath
+                if vpath is not None:
+                    known_files.add(_normcase(vpath.name))
+
+            for rec in records:
+                try:
+                    if rec.status == QuarantineState.PENDING.value:
+                        self._reconcile_pending(rec, actor=actor, report=report)
+                    elif rec.status == QuarantineState.RESTORING.value:
+                        self._reconcile_restoring(rec, actor=actor, report=report)
+                    elif rec.status == QuarantineState.QUARANTINED.value:
+                        vault_file = validated_paths[rec.id]
+                        if vault_file is None:
+                            self._fail_invalid_vault_path(rec, actor=actor, report=report)
+                        elif not vault_file.exists():
+                            report["missing_artifacts"].append(rec.id)
+                    elif rec.status in {QuarantineState.RESTORED.value, QuarantineState.DELETED.value}:
+                        vault_file = validated_paths[rec.id]
+                        if vault_file is None:
+                            report["errors"].append({"id": rec.id, "error": "invalid_quarantine_path"})
+                        elif vault_file.exists():
+                            report["stale_vault_copies"].append(rec.id)
+                except (OSError, sqlite3.Error, ValueError) as exc:
+                    report["errors"].append({"id": rec.id, "error": type(exc).__name__})
+                    logger.error("Reconciliation of quarantine record %s failed: %s", rec.id, exc)
+
             try:
-                if rec.status == QuarantineState.PENDING.value:
-                    self._reconcile_pending(rec, actor=actor, report=report)
-                elif rec.status == QuarantineState.RESTORING.value:
-                    self._reconcile_restoring(rec, actor=actor, report=report)
-                elif rec.status == QuarantineState.QUARANTINED.value:
-                    if not Path(rec.quarantine_path).exists():
-                        report["missing_artifacts"].append(rec.id)
-                elif (
-                    rec.status in {QuarantineState.RESTORED.value, QuarantineState.DELETED.value}
-                    and Path(rec.quarantine_path).exists()
-                ):
-                    report["stale_vault_copies"].append(rec.id)
-            except (OSError, sqlite3.Error, ValueError) as exc:
-                report["errors"].append({"id": rec.id, "error": type(exc).__name__})
-                logger.error("Reconciliation of quarantine record %s failed: %s", rec.id, exc)
+                for entry in sorted(self.quarantine_dir.iterdir()):
+                    name = entry.name
+                    base = name[: -len(_PARTIAL_SUFFIX)] if name.endswith(_PARTIAL_SUFFIX) else name
+                    if not base.endswith(".quar"):
+                        continue
+                    if _normcase(base) not in known_files:
+                        report["orphan_vault_files"].append(name)
+            except OSError as exc:
+                report["errors"].append({"id": None, "error": type(exc).__name__})
 
-        try:
-            for entry in sorted(self.quarantine_dir.iterdir()):
-                name = entry.name
-                base = name[: -len(_PARTIAL_SUFFIX)] if name.endswith(_PARTIAL_SUFFIX) else name
-                if not base.endswith(".quar"):
-                    continue
-                if _normcase(base) not in known_files:
-                    report["orphan_vault_files"].append(name)
-        except OSError as exc:
-            report["errors"].append({"id": None, "error": type(exc).__name__})
-
-        if report["resolved"] or report["missing_artifacts"] or report["orphan_vault_files"] or report["errors"]:
-            logger.warning("Quarantine reconciliation report: %s", report)
-        return report
+            if report["resolved"] or report["missing_artifacts"] or report["orphan_vault_files"] or report["errors"]:
+                logger.warning("Quarantine reconciliation report: %s", report)
+            return report
 
     def _reconcile_pending(self, rec: QuarantineRecord, *, actor: str, report: dict[str, Any]) -> None:
-        vault_file = Path(rec.quarantine_path)
+        vault_file = self._resolve_vault_file(rec.quarantine_path)
+        if vault_file is None:
+            self._fail_invalid_vault_path(rec, actor=actor, report=report)
+            return
+
         partial = vault_file.with_name(vault_file.name + _PARTIAL_SUFFIX)
         if self._file_matches(vault_file, rec.sha256, rec.size_bytes):
             with suppress(OSError):
-                partial.unlink(missing_ok=True)
+                if (partial.exists() or partial.is_symlink()) and not _is_reparse_point(partial):
+                    partial.unlink(missing_ok=True)
             reason = "verified vault copy found; original was not removed"
             self._transition(
                 rec.id,
@@ -1247,7 +1581,8 @@ class QuarantineVault:
 
         # Source is never touched before QUARANTINED is committed, so no verified copy is lost here.
         with suppress(OSError):
-            partial.unlink(missing_ok=True)
+            if (partial.exists() or partial.is_symlink()) and not _is_reparse_point(partial):
+                partial.unlink(missing_ok=True)
         if vault_file.exists():
             report["orphan_vault_files"].append(vault_file.name)
         reason = "no verified vault copy; original left untouched"
@@ -1264,10 +1599,40 @@ class QuarantineVault:
         report["resolved"].append({"id": rec.id, "from": "pending", "to": "failed", "reason": reason})
 
     def _reconcile_restoring(self, rec: QuarantineRecord, *, actor: str, report: dict[str, Any]) -> None:
-        vault_file = Path(rec.quarantine_path)
-        target = Path(rec.restore_target or rec.original_path)
+        vault_file = self._resolve_vault_file(rec.quarantine_path)
+        if vault_file is None:
+            self._fail_invalid_vault_path(rec, actor=actor, report=report)
+            return
+
+        raw_target = rec.restore_target or rec.original_path
+        target = self._validate_reconcile_restore_target(raw_target)
+        if target is None:
+            vault_ok = self._file_matches(vault_file, rec.sha256, rec.size_bytes)
+            report["errors"].append({"id": rec.id, "error": "invalid_restore_target"})
+            if vault_ok:
+                reason = "unsafe restore target rejected; verified vault copy preserved"
+                to_state = QuarantineState.QUARANTINED
+            else:
+                reason = "unsafe restore target rejected and no verified vault copy was found"
+                to_state = QuarantineState.FAILED
+                report["missing_artifacts"].append(rec.id)
+            self._transition(
+                rec.id,
+                from_states=[QuarantineState.RESTORING],
+                to_state=to_state,
+                actor=actor,
+                action="quarantine.reconcile",
+                audit_status="failed",
+                details={"reason": reason, "restore_target": raw_target},
+                fields={"last_error": f"Reconciliation rejected restore target: {reason}"},
+            )
+            report["resolved"].append({"id": rec.id, "from": "restoring", "to": to_state.value, "reason": reason})
+            return
+
+        temp_path = self.restore_temp_path(target, rec.id)
         with suppress(OSError):
-            self.restore_temp_path(target, rec.id).unlink(missing_ok=True)
+            if (temp_path.exists() or temp_path.is_symlink()) and not _is_reparse_point(temp_path):
+                temp_path.unlink(missing_ok=True)
         vault_ok = self._file_matches(vault_file, rec.sha256, rec.size_bytes)
         target_ok = self._file_matches(target, rec.sha256, rec.size_bytes)
 
