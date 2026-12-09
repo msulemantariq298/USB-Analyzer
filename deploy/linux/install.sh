@@ -211,16 +211,36 @@ if [[ -n "${WHEELHOUSE_DIR}" ]]; then
 else
   "${RELEASE}/venv/bin/python" -m pip install --disable-pip-version-check "${RELEASE}/code[linux]"
 fi
-"${RELEASE}/venv/bin/python" -c 'import fastapi, uvicorn, httpx, psutil, pydantic_settings, yara_x'
+"${RELEASE}/venv/bin/python" -c 'import fastapi, uvicorn, httpx, psutil, pydantic_settings, yara_x, usb_analyzer, usb_analyzer.core.config, usb_analyzer.core.database'
 "${RELEASE}/venv/bin/python" -m compileall -q "${RELEASE}/code/usb_analyzer"
 chown -R root:"${SERVICE_USER}" "${RELEASE}"
 chmod -R u+rwX,g+rX,g-w,o+rX,o-w "${RELEASE}"
 trap - ERR
 echo "[+] Built release ${RELEASE}"
 
-# --- 3. configuration (single source of truth) -------------------------------------------------
+# --- 3. stage configuration + units (no live writes until backup succeeds) ------------------
 mkdir -p "${DATA_DIR}" "${DATA_DIR}/quarantine" "${DATA_DIR}/spool" "${DATA_DIR}/backups" "${LOG_DIR}" "${CONFIG_DIR}"
 touch "${DATA_DIR}/.usb-analyzer-data" "${LOG_DIR}/.usb-analyzer-logs"
+
+STAGE_WORK="$(mktemp -d "${RELEASES_DIR}/.staging-${STAMP}.XXXXXX")"
+chmod 0700 "${STAGE_WORK}"
+LIVE_BACKUP="${STAGE_WORK}/backup"
+mkdir -p "${LIVE_BACKUP}"
+
+API_UNIT="${SYSTEMD_DIR}/usb-analyzer-api.service"
+MON_UNIT="${SYSTEMD_DIR}/usb-analyzer-monitor.service"
+UDEV_RULE="${UDEV_RULES_DIR}/99-usb-analyzer.rules"
+
+HAD_ENV_FILE=0
+HAD_INSTALL_CONF=0
+HAD_API_UNIT=0
+HAD_MON_UNIT=0
+HAD_UDEV_RULE=0
+[[ -f "${ENV_FILE}" ]] && { cp -a "${ENV_FILE}" "${LIVE_BACKUP}/usb-analyzer.env"; HAD_ENV_FILE=1; }
+[[ -f "${INSTALL_CONF}" ]] && { cp -a "${INSTALL_CONF}" "${LIVE_BACKUP}/install.conf"; HAD_INSTALL_CONF=1; }
+[[ -f "${API_UNIT}" ]] && { cp -a "${API_UNIT}" "${LIVE_BACKUP}/usb-analyzer-api.service"; HAD_API_UNIT=1; }
+[[ -f "${MON_UNIT}" ]] && { cp -a "${MON_UNIT}" "${LIVE_BACKUP}/usb-analyzer-monitor.service"; HAD_MON_UNIT=1; }
+[[ -f "${UDEV_RULE}" ]] && { cp -a "${UDEV_RULE}" "${LIVE_BACKUP}/99-usb-analyzer.rules"; HAD_UDEV_RULE=1; }
 
 render() {  # render TEMPLATE DEST
   sed -e "s|@INSTALL_DIR@|${INSTALL_DIR}|g" -e "s|@DATA_DIR@|${DATA_DIR}|g" -e "s|@LOG_DIR@|${LOG_DIR}|g" \
@@ -230,42 +250,47 @@ render() {  # render TEMPLATE DEST
   if grep -q '@[A-Z_]*@' "$2.tmp"; then rm -f "$2.tmp"; die "Unrendered placeholder in $2"; fi
   mv -f "$2.tmp" "$2"
 }
-set_env_key() {  # set_env_key KEY VALUE  (replace or append in ENV_FILE)
-  local tmp="${ENV_FILE}.tmp"
-  awk -v k="$1" -v v="$2" 'BEGIN{done=0} $0 ~ "^"k"=" {print k"="v; done=1; next} {print} END{if(!done) print k"="v}' "${ENV_FILE}" > "${tmp}"
-  mv -f "${tmp}" "${ENV_FILE}"
+set_env_key() {  # set_env_key TARGET_FILE KEY VALUE  (replace or append in TARGET_FILE)
+  local target="$1" k="$2" v="$3" tmp="${target}.tmp"
+  awk -v k="${k}" -v v="${v}" 'BEGIN{done=0} $0 ~ "^"k"=" {print k"="v; done=1; next} {print} END{if(!done) print k"="v}' "${target}" > "${tmp}"
+  mv -f "${tmp}" "${target}"
 }
 
-if [[ ! -f "${ENV_FILE}" ]]; then
-  render "${SOURCE_DIR}/deploy/linux/usb-analyzer.env.in" "${ENV_FILE}"
-  echo "[+] Created configuration ${ENV_FILE}"
+STAGED_ENV="${STAGE_WORK}/usb-analyzer.env.staged"
+STAGED_CONF="${STAGE_WORK}/install.conf.staged"
+STAGED_API_UNIT="${STAGE_WORK}/usb-analyzer-api.service.staged"
+STAGED_MON_UNIT="${STAGE_WORK}/usb-analyzer-monitor.service.staged"
+
+if [[ "${HAD_ENV_FILE}" -eq 0 ]]; then
+  render "${SOURCE_DIR}/deploy/linux/usb-analyzer.env.in" "${STAGED_ENV}"
 else
+  cp -a "${ENV_FILE}" "${STAGED_ENV}"
   # Explicit CLI choices win and are written back; everything else stays as the operator set it.
-  [[ -n "${API_PORT}" ]] && set_env_key USB_ANALYZER_API_PORT "${API_PORT}"
-  [[ -n "${POLICY_MODE}" ]] && set_env_key USB_ANALYZER_POLICY_MODE "${POLICY_MODE}"
-  set_env_key USB_ANALYZER_DATA_DIR "${DATA_DIR}"
-  set_env_key USB_ANALYZER_DATABASE_PATH "${DATA_DIR}/usb_analyzer.db"
-  set_env_key USB_ANALYZER_QUARANTINE_DIR "${DATA_DIR}/quarantine"
-  set_env_key USB_ANALYZER_SPOOL_DIR "${DATA_DIR}/spool"
-  set_env_key USB_ANALYZER_AUTH_TOKEN_PATH "${DATA_DIR}/.api_token"
-  set_env_key USB_ANALYZER_LOG_DIR "${LOG_DIR}"
-  grep -q '^USB_ANALYZER_API_HOST=' "${ENV_FILE}" || set_env_key USB_ANALYZER_API_HOST 127.0.0.1
-  grep -q '^USB_ANALYZER_API_PORT=' "${ENV_FILE}" || set_env_key USB_ANALYZER_API_PORT 8000
-  if grep -q '^USB_ANALYZER_API_BASE_URL=' "${ENV_FILE}"; then
-    sed -i '/^USB_ANALYZER_API_BASE_URL=/d' "${ENV_FILE}"
-    echo "[*] Removed USB_ANALYZER_API_BASE_URL from ${ENV_FILE}: it is derived from API_HOST/API_PORT (prevents port drift)."
+  [[ -n "${API_PORT}" ]] && set_env_key "${STAGED_ENV}" USB_ANALYZER_API_PORT "${API_PORT}"
+  [[ -n "${POLICY_MODE}" ]] && set_env_key "${STAGED_ENV}" USB_ANALYZER_POLICY_MODE "${POLICY_MODE}"
+  set_env_key "${STAGED_ENV}" USB_ANALYZER_DATA_DIR "${DATA_DIR}"
+  set_env_key "${STAGED_ENV}" USB_ANALYZER_DATABASE_PATH "${DATA_DIR}/usb_analyzer.db"
+  set_env_key "${STAGED_ENV}" USB_ANALYZER_QUARANTINE_DIR "${DATA_DIR}/quarantine"
+  set_env_key "${STAGED_ENV}" USB_ANALYZER_SPOOL_DIR "${DATA_DIR}/spool"
+  set_env_key "${STAGED_ENV}" USB_ANALYZER_AUTH_TOKEN_PATH "${DATA_DIR}/.api_token"
+  set_env_key "${STAGED_ENV}" USB_ANALYZER_LOG_DIR "${LOG_DIR}"
+  grep -q '^USB_ANALYZER_API_HOST=' "${STAGED_ENV}" || set_env_key "${STAGED_ENV}" USB_ANALYZER_API_HOST 127.0.0.1
+  grep -q '^USB_ANALYZER_API_PORT=' "${STAGED_ENV}" || set_env_key "${STAGED_ENV}" USB_ANALYZER_API_PORT 8000
+  grep -q '^USB_ANALYZER_SERVICE_MANAGED=' "${STAGED_ENV}" || set_env_key "${STAGED_ENV}" USB_ANALYZER_SERVICE_MANAGED true
+  if grep -q '^USB_ANALYZER_API_BASE_URL=' "${STAGED_ENV}"; then
+    sed -i '/^USB_ANALYZER_API_BASE_URL=/d' "${STAGED_ENV}"
+    echo "[*] Removed USB_ANALYZER_API_BASE_URL from staged ${ENV_FILE}: it is derived from API_HOST/API_PORT (prevents port drift)."
   fi
 fi
-chown root:"${SERVICE_USER}" "${ENV_FILE}"
-chmod 0640 "${ENV_FILE}"
-API_HOST="$(conf_get "${ENV_FILE}" USB_ANALYZER_API_HOST)"
-API_PORT="$(conf_get "${ENV_FILE}" USB_ANALYZER_API_PORT)"
-case "${API_HOST}" in 127.0.0.1|localhost) HEALTH_HOST="${API_HOST}" ;; ::1) HEALTH_HOST="[::1]" ;; *) die "USB_ANALYZER_API_HOST must be loopback (got '${API_HOST}')." ;; esac
+
+API_HOST="$(conf_get "${STAGED_ENV}" USB_ANALYZER_API_HOST)"
+API_PORT="$(conf_get "${STAGED_ENV}" USB_ANALYZER_API_PORT)"
+case "${API_HOST}" in 127.0.0.1|localhost) HEALTH_HOST="${API_HOST}" ;; ::1) HEALTH_HOST="[::1]" ;; *) rm -rf "${STAGE_WORK}"; die "USB_ANALYZER_API_HOST must be loopback (got '${API_HOST}')." ;; esac
 HEALTH_URL="http://${HEALTH_HOST}:${API_PORT}/api/v1/health"
 DB_PATH="${DATA_DIR}/usb_analyzer.db"
 TOKEN_PATH="${DATA_DIR}/.api_token"
 
-cat > "${INSTALL_CONF}.tmp" <<EOF
+cat > "${STAGED_CONF}" <<EOF
 # Written by deploy/linux/install.sh; read by install.sh (upgrades) and uninstall.sh.
 INSTALL_DIR=${INSTALL_DIR}
 DATA_DIR=${DATA_DIR}
@@ -274,12 +299,13 @@ CONFIG_DIR=${CONFIG_DIR}
 SERVICE_USER=${SERVICE_USER}
 SERVICE_GROUP=${SERVICE_GROUP}
 SYSTEMD_DIR=${SYSTEMD_DIR}
-UDEV_RULES_PATH=${UDEV_RULES_DIR}/99-usb-analyzer.rules
+UDEV_RULES_PATH=${UDEV_RULE}
 EOF
-mv -f "${INSTALL_CONF}.tmp" "${INSTALL_CONF}"
-chmod 0644 "${INSTALL_CONF}"
 
-# --- 4. stop -> backup -> switch ---------------------------------------------------------------
+render "${SOURCE_DIR}/deploy/linux/usb-analyzer-api.service.in" "${STAGED_API_UNIT}"
+render "${SOURCE_DIR}/deploy/linux/usb-analyzer-monitor.service.in" "${STAGED_MON_UNIT}"
+
+# --- 4. stop -> backup -> commit staged config -> switch ---------------------------------------
 have_systemctl=0; command -v systemctl >/dev/null 2>&1 && have_systemctl=1
 stop_services() {
   [[ "${have_systemctl}" -eq 1 ]] || return 0
@@ -296,8 +322,8 @@ SCHEMA_BEFORE="$("${RELEASE}/venv/bin/python" -I "${HELPER}" schema-version --db
 BACKUP_PATH="${DATA_DIR}/backups/usb_analyzer_pre_upgrade_${STAMP}.db"
 if ! "${RELEASE}/venv/bin/python" -I "${HELPER}" backup-db --db "${DB_PATH}" --dest "${BACKUP_PATH}" --allow-missing; then
   echo "[ERROR] Pre-upgrade backup failed; restarting the previous version unchanged." >&2
-  start_services
-  rm -rf "${RELEASE}"
+  start_services || true
+  rm -rf "${RELEASE}" "${STAGE_WORK}"
   exit 1
 fi
 [[ -f "${BACKUP_PATH}" ]] || BACKUP_PATH=""
@@ -318,29 +344,50 @@ switch_current() {
   ln -sfn "$1" "${INSTALL_DIR}/current.new"
   mv -Tf "${INSTALL_DIR}/current.new" "${INSTALL_DIR}/current"
 }
-switch_current "${RELEASE}"
-
-# --- 5. units + udev (rendered with the real paths) --------------------------------------------
-render "${SOURCE_DIR}/deploy/linux/usb-analyzer-api.service.in" "${SYSTEMD_DIR}/usb-analyzer-api.service"
-render "${SOURCE_DIR}/deploy/linux/usb-analyzer-monitor.service.in" "${SYSTEMD_DIR}/usb-analyzer-monitor.service"
-chmod 0644 "${SYSTEMD_DIR}/usb-analyzer-api.service" "${SYSTEMD_DIR}/usb-analyzer-monitor.service"
-install -m 0644 "${SOURCE_DIR}/deploy/linux/99-usb-analyzer.rules" "${UDEV_RULES_DIR}/99-usb-analyzer.rules"
-if command -v systemd-analyze >/dev/null 2>&1; then
-  systemd-analyze verify "${SYSTEMD_DIR}/usb-analyzer-api.service" "${SYSTEMD_DIR}/usb-analyzer-monitor.service" || true
-fi
-if command -v udevadm >/dev/null 2>&1; then
-  udevadm control --reload-rules
-  udevadm trigger --action=change --subsystem-match=usb --subsystem-match=input || true
-  udevadm settle --timeout=15 || echo "[WARN] udevadm settle timed out; device permissions may apply a moment later."
-fi
-[[ "${have_systemctl}" -eq 1 ]] && systemctl daemon-reload
 
 rollback() {
   echo "[ROLLBACK] $1" >&2
   stop_services
+  if [[ "${HAD_ENV_FILE}" -eq 1 && -f "${LIVE_BACKUP}/usb-analyzer.env" ]]; then
+    cp -a "${LIVE_BACKUP}/usb-analyzer.env" "${ENV_FILE}.rollback"
+    mv -f "${ENV_FILE}.rollback" "${ENV_FILE}"
+    chown root:"${SERVICE_USER}" "${ENV_FILE}" || true
+    chmod 0640 "${ENV_FILE}" || true
+  elif [[ "${HAD_ENV_FILE}" -eq 0 ]]; then
+    rm -f "${ENV_FILE}"
+  fi
+  if [[ "${HAD_INSTALL_CONF}" -eq 1 && -f "${LIVE_BACKUP}/install.conf" ]]; then
+    cp -a "${LIVE_BACKUP}/install.conf" "${INSTALL_CONF}.rollback"
+    mv -f "${INSTALL_CONF}.rollback" "${INSTALL_CONF}"
+    chmod 0644 "${INSTALL_CONF}" || true
+  elif [[ "${HAD_INSTALL_CONF}" -eq 0 ]]; then
+    rm -f "${INSTALL_CONF}"
+  fi
+  if [[ "${HAD_API_UNIT}" -eq 1 && -f "${LIVE_BACKUP}/usb-analyzer-api.service" ]]; then
+    install -m 0644 "${LIVE_BACKUP}/usb-analyzer-api.service" "${API_UNIT}"
+  elif [[ "${HAD_API_UNIT}" -eq 0 ]]; then
+    rm -f "${API_UNIT}"
+  fi
+  if [[ "${HAD_MON_UNIT}" -eq 1 && -f "${LIVE_BACKUP}/usb-analyzer-monitor.service" ]]; then
+    install -m 0644 "${LIVE_BACKUP}/usb-analyzer-monitor.service" "${MON_UNIT}"
+  elif [[ "${HAD_MON_UNIT}" -eq 0 ]]; then
+    rm -f "${MON_UNIT}"
+  fi
+  [[ "${have_systemctl}" -eq 1 ]] && systemctl daemon-reload || true
+  if [[ "${HAD_UDEV_RULE}" -eq 1 && -f "${LIVE_BACKUP}/99-usb-analyzer.rules" ]]; then
+    install -m 0644 "${LIVE_BACKUP}/99-usb-analyzer.rules" "${UDEV_RULE}"
+  elif [[ "${HAD_UDEV_RULE}" -eq 0 ]]; then
+    rm -f "${UDEV_RULE}"
+  fi
+  if command -v udevadm >/dev/null 2>&1; then
+    udevadm control --reload-rules || true
+    udevadm trigger --action=change --subsystem-match=usb --subsystem-match=input || true
+  fi
   if [[ -n "${PREVIOUS}" && -d "${PREVIOUS}" ]]; then
     switch_current "${PREVIOUS}"
     echo "[ROLLBACK] 'current' points back to ${PREVIOUS}" >&2
+  elif [[ -L "${INSTALL_DIR}/current" ]]; then
+    rm -f "${INSTALL_DIR}/current"
   fi
   local schema_now
   schema_now="$("${RELEASE}/venv/bin/python" -I "${HELPER}" schema-version --db "${DB_PATH}" | sed -n 's/.*"user_version": \([0-9]*\).*/\1/p')"
@@ -352,8 +399,37 @@ rollback() {
     start_services || true
     echo "[ROLLBACK] Previous release restarted; new release kept for inspection at ${RELEASE}" >&2
   fi
+  rm -rf "${STAGE_WORK}"
   exit 1
 }
+
+trap 'rollback "Cutover step failed unexpectedly."' ERR
+mv -f "${STAGED_ENV}" "${ENV_FILE}"
+chown root:"${SERVICE_USER}" "${ENV_FILE}"
+chmod 0640 "${ENV_FILE}"
+if [[ "${HAD_ENV_FILE}" -eq 0 ]]; then
+  echo "[+] Created configuration ${ENV_FILE}"
+fi
+mv -f "${STAGED_CONF}" "${INSTALL_CONF}"
+chmod 0644 "${INSTALL_CONF}"
+
+switch_current "${RELEASE}"
+
+# --- 5. units + udev (installed from validated staged renders) ---------------------------------
+install -m 0644 "${STAGED_API_UNIT}" "${API_UNIT}"
+install -m 0644 "${STAGED_MON_UNIT}" "${MON_UNIT}"
+chmod 0644 "${API_UNIT}" "${MON_UNIT}"
+install -m 0644 "${SOURCE_DIR}/deploy/linux/99-usb-analyzer.rules" "${UDEV_RULE}"
+if command -v systemd-analyze >/dev/null 2>&1; then
+  systemd-analyze verify "${API_UNIT}" "${MON_UNIT}" || true
+fi
+if command -v udevadm >/dev/null 2>&1; then
+  udevadm control --reload-rules
+  udevadm trigger --action=change --subsystem-match=usb --subsystem-match=input || true
+  udevadm settle --timeout=15 || echo "[WARN] udevadm settle timed out; device permissions may apply a moment later."
+fi
+[[ "${have_systemctl}" -eq 1 ]] && systemctl daemon-reload
+trap - ERR
 
 # --- 6. migrate + token with the new code (writers are stopped) --------------------------------
 if ! env PYTHONPATH="${RELEASE}/code" USB_ANALYZER_DATA_DIR="${DATA_DIR}" USB_ANALYZER_DATABASE_PATH="${DB_PATH}" \
@@ -376,7 +452,7 @@ version = store.get_schema_version()
 chain = store.verify_chain()
 print("[DB-READY]   ", json.dumps({"path": str(cfg.database_path), "schema_version": version,
       "integrity": integrity, "hash_chain_valid": chain["valid"], "checked_events": chain["checked_count"]}))
-if not ok or version < 3:
+if not ok or version < 4:
     sys.exit(2)
 PY
 then
@@ -419,6 +495,7 @@ for rel in "${ALL_RELEASES[@]}"; do
   rm -rf -- "${rel}"
   echo "[*] Pruned old release ${rel}"
 done
+rm -rf "${STAGE_WORK}"
 
 echo "[OK] USB Analyzer ${VERSION} installed."
 echo "     Install dir : ${INSTALL_DIR} (current -> ${CURRENT_REAL})"
@@ -427,6 +504,6 @@ echo "     Log dir     : ${LOG_DIR}"
 echo "     Config file : ${ENV_FILE}"
 echo "     API         : ${HEALTH_URL%/api/v1/health}"
 echo "     Dashboard   : mint a one-time launch URL (never visit the bare URL; it cannot create a session):"
-echo "                   sudo -u ${SERVICE_USER} env \$(grep -v '^#' ${ENV_FILE} | xargs) ${INSTALL_DIR}/current/venv/bin/usb-analyzer launch-url"
-echo "                   then open the printed http://127.0.0.1:${API_PORT}/#launch=... URL in the desktop browser within its TTL."
+echo "                   sudo -u ${SERVICE_USER} ${INSTALL_DIR}/current/venv/bin/python -c 'import os,subprocess,sys; env=os.environ.copy(); fh=open(sys.argv[1],encoding=\"utf-8\"); [env.__setitem__(k.strip(), (lambda v: v[1:-1] if len(v)>=2 and v[0]==v[-1] and v[0] in \"\\x27\\x22\" else v)(v.strip())) for l in fh if l.strip() and not l.lstrip().startswith(\"#\") and \"=\" in l for k,v in [l.split(\"=\",1)]]; fh.close(); sys.exit(subprocess.call([sys.argv[2],\"launch-url\"],env=env))' \"${ENV_FILE}\" \"${INSTALL_DIR}/current/venv/bin/usb-analyzer\""
+echo "                   then open the printed ${HEALTH_URL%/api/v1/health}/#launch=... URL in the desktop browser within its TTL."
 echo "     Notice      : validate udev/sysfs/evdev permissions on target hardware via /api/v1/capabilities."

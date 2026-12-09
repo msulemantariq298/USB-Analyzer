@@ -9,6 +9,7 @@ Modes:
   --expect-running   wait for API health (database_ok) and a fresh monitor heartbeat
   --expect-stopped   exit 1 if the API still answers or tracked processes are alive
   --print-log-dir    print the resolved log directory
+  --print-epoch      print current UTC Unix epoch seconds (for --since)
 """
 
 from __future__ import annotations
@@ -21,9 +22,8 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-import deploy_helpers  # noqa: E402  (stdlib-only sibling module)
-
-from usb_analyzer.core.config import get_settings  # noqa: E402
+import deploy_helpers
+from usb_analyzer.core.config import get_settings
 
 
 def _log_files(log_dir: Path) -> list[str]:
@@ -45,9 +45,14 @@ def main(argv: list[str] | None = None) -> int:
     mode.add_argument("--expect-running", action="store_true")
     mode.add_argument("--expect-stopped", action="store_true")
     mode.add_argument("--print-log-dir", action="store_true")
+    mode.add_argument("--print-epoch", action="store_true")
     parser.add_argument("--timeout", type=float, default=20.0)
     parser.add_argument("--since", type=float, default=0.0)
     args = parser.parse_args(argv)
+
+    if args.print_epoch:
+        print(int(time.time()))
+        return 0
 
     cfg = get_settings()
     health_url = f"{cfg.api_base_url.rstrip('/')}{cfg.api_prefix.rstrip('/')}/health"

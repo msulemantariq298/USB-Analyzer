@@ -1,4 +1,4 @@
-import { render, screen } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 import type { FileAnalysisRecord } from "../../types/api";
 import { FileForensicDialog } from "./FileForensicDialog";
@@ -73,5 +73,104 @@ describe("FileForensicDialog (C4 evidence)", () => {
     render(<FileForensicDialog {...base} file={file} />);
     expect(document.body.textContent).not.toMatch(/\bCLEAN\b/);
     expect(screen.getByText(/Scan Coverage Incomplete/)).toBeTruthy();
+  });
+
+  it("clears isolateError when dismissed via footer Close or View Host USB Device", async () => {
+    const onIsolateFile = vi.fn(async () => {
+      throw new Error("Vault write failed");
+    });
+    const onClose = vi.fn();
+    const onInspectParentDevice = vi.fn();
+    const file: FileAnalysisRecord = {
+      path: "E:\\payload.exe",
+      device_id: "USB\\VID_1234&PID_5678\\1",
+      volume_path: "E:\\",
+      risk_score: 75,
+      classification: "suspicious",
+    };
+
+    const { rerender } = render(
+      <FileForensicDialog
+        {...base}
+        file={file}
+        onClose={onClose}
+        onInspectParentDevice={onInspectParentDevice}
+        onIsolateFile={onIsolateFile}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: /Isolate to Quarantine/ }));
+    await screen.findByText("Vault write failed");
+
+    fireEvent.click(screen.getByRole("button", { name: "Close" }));
+    expect(onClose).toHaveBeenCalledTimes(1);
+    expect(screen.queryByText("Vault write failed")).toBeNull();
+
+    // Also verify View Host USB Device resets isolateError
+    fireEvent.click(screen.getByRole("button", { name: /Isolate to Quarantine/ }));
+    await screen.findByText("Vault write failed");
+    fireEvent.click(screen.getByRole("button", { name: "View Host USB Device" }));
+    expect(onInspectParentDevice).toHaveBeenCalledWith("USB\\VID_1234&PID_5678\\1");
+    expect(screen.queryByText("Vault write failed")).toBeNull();
+
+    rerender(
+      <FileForensicDialog
+        {...base}
+        open={false}
+        file={file}
+        onClose={onClose}
+        onInspectParentDevice={onInspectParentDevice}
+        onIsolateFile={onIsolateFile}
+      />,
+    );
+    await waitFor(() => expect(screen.queryByText("Vault write failed")).toBeNull());
+  });
+
+  it("disables Isolate on unable_to_scan, unreadable sha256, and missing-path files", () => {
+    const { rerender } = render(
+      <FileForensicDialog
+        {...base}
+        file={{
+          path: "E:\\locked.bin",
+          device_id: "USB\\1",
+          volume_path: "E:\\",
+          risk_score: 40,
+          classification: "unable_to_scan",
+        }}
+      />,
+    );
+    expect(
+      (screen.getByRole("button", { name: /Isolate to Quarantine/ }) as HTMLButtonElement).disabled,
+    ).toBe(true);
+
+    rerender(
+      <FileForensicDialog
+        {...base}
+        file={{
+          path: "E:\\locked2.bin",
+          device_id: "USB\\1",
+          volume_path: "E:\\",
+          risk_score: 40,
+          sha256: "(unreadable)",
+        }}
+      />,
+    );
+    expect(
+      (screen.getByRole("button", { name: /Isolate to Quarantine/ }) as HTMLButtonElement).disabled,
+    ).toBe(true);
+
+    rerender(
+      <FileForensicDialog
+        {...base}
+        file={{
+          path: "relative-without-volume.bin",
+          device_id: "USB\\1",
+          risk_score: 40,
+        }}
+      />,
+    );
+    expect(
+      (screen.getByRole("button", { name: /Isolate to Quarantine/ }) as HTMLButtonElement).disabled,
+    ).toBe(true);
   });
 });

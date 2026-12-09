@@ -12,7 +12,6 @@ export interface WhitelistPrefill {
   vendorId?: string;
   productId?: string;
   serialNumber?: string;
-  deviceClass?: string;
 }
 
 interface ConnectedPickerItem {
@@ -52,7 +51,6 @@ export function WhitelistDialog({
   const [pid, setPid] = useState("");
   const [serialNumber, setSerialNumber] = useState("");
   const [deviceId, setDeviceId] = useState("");
-  const [deviceClass, setDeviceClass] = useState("");
   const [notes, setNotes] = useState("");
   const [submitting, setSubmitting] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
@@ -120,7 +118,6 @@ export function WhitelistDialog({
     setPid(dev.product_id.slice(0, 4));
     setSerialNumber(dev.serial_number || "");
     setDeviceId(dev.device_id);
-    setDeviceClass(dev.device_class || dev.device_type || "");
   }, []);
 
   const loadConnected = useCallback(
@@ -214,7 +211,6 @@ export function WhitelistDialog({
       setPid((initial.productId ?? "").slice(0, 4));
       setSerialNumber(initial.serialNumber ?? "");
       setDeviceId(initial.deviceId ?? "");
-      setDeviceClass(initial.deviceClass ?? "");
       setSelectedDeviceId(initial.deviceId ?? null);
       selectedRef.current = initial.deviceId ?? null;
       void loadConnected(initial.deviceId);
@@ -226,7 +222,6 @@ export function WhitelistDialog({
       setPid("");
       setSerialNumber("");
       setDeviceId("");
-      setDeviceClass("");
       setSelectedDeviceId(null);
       selectedRef.current = null;
       void loadConnected();
@@ -306,7 +301,6 @@ export function WhitelistDialog({
     const trimmedPid = pid.trim();
     const trimmedSerial = serialNumber.trim();
     const trimmedDevId = deviceId.trim();
-    const trimmedClass = deviceClass.trim();
 
     if (!trimmedName) {
       setErrorMsg("Friendly Device Name is required.");
@@ -325,7 +319,6 @@ export function WhitelistDialog({
         product_id: trimmedPid || null,
         serial_number: trimmedSerial || null,
         device_id: trimmedDevId || null,
-        device_class: trimmedClass || null,
         notes: notes.trim(),
       });
       onClose();
@@ -561,41 +554,22 @@ export function WhitelistDialog({
             </div>
           </div>
 
-          <div className="form-row-2">
-            <div className="form-field">
-              <label htmlFor="wl-serial" className="form-label">
-                Hardware Serial Number (Recommended)
-              </label>
-              <input
-                id="wl-serial"
-                type="text"
-                className="form-input tabular-num"
-                placeholder="e.g. 4C530001234567"
-                readOnly={mode === "connected"}
-                value={serialNumber}
-                onChange={(e) => {
-                  markDirty();
-                  setSerialNumber(e.target.value);
-                }}
-              />
-            </div>
-
-            <div className="form-field">
-              <label htmlFor="wl-device-class" className="form-label">
-                Device Class (Optional)
-              </label>
-              <input
-                id="wl-device-class"
-                type="text"
-                className="form-input"
-                placeholder="e.g. USB Mass Storage Drive"
-                value={deviceClass}
-                onChange={(e) => {
-                  markDirty();
-                  setDeviceClass(e.target.value);
-                }}
-              />
-            </div>
+          <div className="form-field">
+            <label htmlFor="wl-serial" className="form-label">
+              Hardware Serial Number (Recommended)
+            </label>
+            <input
+              id="wl-serial"
+              type="text"
+              className="form-input tabular-num"
+              placeholder="e.g. 4C530001234567"
+              readOnly={mode === "connected"}
+              value={serialNumber}
+              onChange={(e) => {
+                markDirty();
+                setSerialNumber(e.target.value);
+              }}
+            />
           </div>
 
           <div className="form-field">

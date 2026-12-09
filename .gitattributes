@@ -23,3 +23,6 @@
 *.ico binary
 *.db binary
 *.whl binary
+
+# Built frontend bundle: preserve exact Vite LF output without Windows CRLF conversion.
+code/usb_analyzer/api/static/dist/** -text

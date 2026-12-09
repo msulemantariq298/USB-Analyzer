@@ -1,6 +1,12 @@
 import { AlertTriangle, RefreshCw, ShieldAlert, X } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
-import { ApiError, type SessionStatus, apiClient, isAbortError } from "./api/client";
+import {
+  ApiError,
+  type SessionStatus,
+  apiClient,
+  isAbortError,
+  isConsoleHidConfirmationError,
+} from "./api/client";
 import { ActivityTimelineCard } from "./components/ActivityTimelineCard";
 import { type ActiveNavSection, CommandSidebar } from "./components/CommandSidebar";
 import {
@@ -27,6 +33,7 @@ import type {
   ActivityTimeRange,
   AuditLogRecord,
   DatabaseBackupResponse,
+  DatabaseRestoreResponse,
   DeviceEvent,
   EventsIntegrityResponse,
   FileAnalysisRecord,
@@ -47,6 +54,7 @@ import type {
 } from "./types/api";
 import {
   getFileVolumePath,
+  isFileAlreadyQuarantined,
   normalizePolicyMode,
   prefersReducedMotion,
   resolveFullSourcePath,
@@ -140,6 +148,25 @@ function isMobileViewport(): boolean {
   return typeof window !== "undefined" && window.innerWidth <= 1024;
 }
 
+export function defaultToastTitle(severity: ToastItem["severity"]): string {
+  switch (severity) {
+    case "safe":
+      return "Action Complete";
+    case "danger":
+      return "Error";
+    case "warning":
+      return "Warning";
+    default:
+      return "Notice";
+  }
+}
+
+function formatApiError(err: unknown, fallback: string): string {
+  if (err instanceof ApiError) return err.message;
+  if (err instanceof Error && err.message) return err.message;
+  return fallback;
+}
+
 export function App() {
   const [sessionReady, setSessionReady] = useState(false);
   const [sessionStatus, setSessionStatus] = useState<SessionStatus>(() =>
@@ -188,6 +215,7 @@ export function App() {
       return false;
     }
   });
+  const [mobileViewport, setMobileViewport] = useState<boolean>(() => isMobileViewport());
   const [activeSection, setActiveSection] = useState<ActiveNavSection>("overview");
   const [activeTab, setActiveTab] = useState<InspectionTab>("devices");
   const [verdictFilter, setVerdictFilter] = useState<VerdictFilterValue>("all");
@@ -221,12 +249,16 @@ export function App() {
     deviceId: string;
     title: string;
     message: string;
+    initialConsoleHidConfirm?: boolean;
   } | null>(null);
   const [whitelistModalOpen, setWhitelistModalOpen] = useState(false);
   const [whitelistPrefill, setWhitelistPrefill] = useState<WhitelistPrefill | null>(null);
   const [mitreOpen, setMitreOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [backupModalData, setBackupModalData] = useState<DatabaseBackupResponse | null>(null);
+  const [restoreModalData, setRestoreModalData] = useState<DatabaseRestoreResponse | null>(null);
+  const mainWrapRef = useRef<HTMLDivElement>(null);
+  const latestStorageScansCountRef = useRef<number | null>(null);
 
   // Toasts
   const [toasts, setToasts] = useState<ToastItem[]>([]);
@@ -256,14 +288,7 @@ export function App() {
             ? rawSev
             : "info";
 
-      const defaultTitle =
-        sev === "safe"
-          ? "Verified Safe"
-          : sev === "danger"
-            ? "Threat Intercepted"
-            : sev === "warning"
-              ? "Containment Alert"
-              : "System Notice";
+      const defaultTitle = defaultToastTitle(sev);
 
       const ttl = normalized.durationMs ?? (sev === "warning" || sev === "danger" ? 7500 : 4200);
 
@@ -283,12 +308,6 @@ export function App() {
   const dismissToast = useCallback((id: string) => {
     setToasts((prev) => prev.filter((t) => t.id !== id));
   }, []);
-
-  const formatApiError = (err: unknown, fallback: string): string => {
-    if (err instanceof ApiError) return err.message;
-    if (err instanceof Error && err.message) return err.message;
-    return fallback;
-  };
 
   // --- Data Fetchers ---
   // Each events request gets a sequence number; only the newest request whose query
@@ -382,10 +401,14 @@ export function App() {
     if (healthRes.status === "fulfilled") setHealth(healthRes.value);
     if (analyticsRes.status === "fulfilled") setAnalytics(analyticsRes.value);
     if (storageRes.status === "fulfilled") {
-      setFileScans(Array.isArray(storageRes.value.scans) ? storageRes.value.scans : []);
+      const scans = Array.isArray(storageRes.value.scans) ? storageRes.value.scans : [];
+      latestStorageScansCountRef.current = scans.length;
+      setFileScans(scans);
       setFileAnalyses(
         Array.isArray(storageRes.value.file_analyses) ? storageRes.value.file_analyses : [],
       );
+    } else {
+      latestStorageScansCountRef.current = null;
     }
     if (rulesRes.status === "fulfilled") setScannerRules(rulesRes.value);
     if (quarantineRes.status === "fulfilled") setQuarantineRecords(quarantineRes.value);
@@ -452,6 +475,44 @@ export function App() {
     }
   }, [refreshCoreData, fetchPaginatedEvents]);
 
+  const refreshInBackground = useCallback(
+    (pageOverride?: number) => {
+      const task =
+        pageOverride !== undefined
+          ? Promise.allSettled([
+              refreshCoreData(),
+              fetchPaginatedEvents(pageOverride, verdictFilter, searchTerm, eventTypeFilter),
+            ])
+          : refreshAll();
+      void task.catch((err: unknown) => {
+        pushToast({
+          title: "Refresh Warning",
+          message: `Background refresh failed: ${formatApiError(err, "Network error")}`,
+          severity: "warning",
+        });
+      });
+    },
+    [
+      refreshAll,
+      refreshCoreData,
+      fetchPaginatedEvents,
+      verdictFilter,
+      searchTerm,
+      eventTypeFilter,
+      pushToast,
+    ],
+  );
+
+  const refreshCoreInBackground = useCallback(() => {
+    void refreshCoreData().catch((err: unknown) => {
+      pushToast({
+        title: "Refresh Warning",
+        message: `Background refresh failed: ${formatApiError(err, "Network error")}`,
+        severity: "warning",
+      });
+    });
+  }, [refreshCoreData, pushToast]);
+
   // Debounced refresh for WebSocket telemetry bursts
   const wsRefreshTimerRef = useRef<number | null>(null);
   const scheduleWsRefresh = useCallback(() => {
@@ -515,14 +576,13 @@ export function App() {
       const hasMountedVolume = Boolean(
         syncRes?.devices?.some((d) => Array.isArray(d.volume_paths) && d.volume_paths.length > 0),
       );
-      try {
-        const existingStorage = await apiClient.getStorageResults({ scansLimit: 1, filesLimit: 1 });
-        if (hasMountedVolume && existingStorage.scans.length === 0) {
+      if (hasMountedVolume && latestStorageScansCountRef.current === 0) {
+        try {
           await apiClient.scanUsbStorage({});
           await refreshAllRef.current();
+        } catch {
+          // Non-blocking initial volume check
         }
-      } catch {
-        // Non-blocking initial volume check
       }
     };
 
@@ -609,11 +669,15 @@ export function App() {
         if (sev === "critical") {
           soundEngine.playThreatAlert(soundEnabledRef.current);
           if (p.device_id) {
-            setThreatDecision({
-              deviceId: p.device_id,
-              title: p.title || "Critical Hardware Threat Detected",
-              message: p.message || "Unauthorized or malicious USB activity intercepted.",
-            });
+            const targetId = p.device_id;
+            setThreatDecision(
+              (prev) =>
+                prev ?? {
+                  deviceId: targetId,
+                  title: p.title || "Critical Hardware Threat Detected",
+                  message: p.message || "Unauthorized or malicious USB activity intercepted.",
+                },
+            );
           }
         } else if (sev === "safe") {
           soundEngine.playSuccessChime(soundEnabledRef.current);
@@ -651,6 +715,7 @@ export function App() {
   const { wsConnected, wsState } = useTelemetryWebSocket({
     enabled: sessionReady && sessionStatus !== "required" && sessionStatus !== "forbidden",
     onFrame: handleWsFrame,
+    getCsrfToken: () => apiClient.getCsrfToken(),
     renewSession: () =>
       apiClient.refreshSession().then(
         () => true,
@@ -684,13 +749,23 @@ export function App() {
   // --- Responsive Sidebar Resize Listener ---
   useEffect(() => {
     const onResize = () => {
-      if (isMobileViewport()) {
+      const mobile = isMobileViewport();
+      setMobileViewport(mobile);
+      if (mobile) {
         setSidebarCollapsed(true);
       }
     };
     window.addEventListener("resize", onResize);
     return () => window.removeEventListener("resize", onResize);
   }, []);
+
+  const mobileDrawerOpen = !sidebarCollapsed && mobileViewport;
+  useEffect(() => {
+    const el = mainWrapRef.current as (HTMLDivElement & { inert: boolean }) | null;
+    if (el) {
+      el.inert = mobileDrawerOpen;
+    }
+  }, [mobileDrawerOpen]);
 
   const toggleSidebar = () => {
     setSidebarCollapsed((prev) => {
@@ -706,15 +781,62 @@ export function App() {
     });
   };
 
-  // --- Operator Action Handlers ---
-  const handleBlockDevice = async (deviceId: string, rethrow = false) => {
+  const handleLogout = useCallback(async () => {
     try {
-      const res = await apiClient.blockDevice(deviceId, "Manual containment by security officer");
+      await apiClient.logout();
+      setSessionReady(false);
+      setInspectDeviceId(null);
+      setInspectFile(null);
+      setQuarantinePrompt(null);
+      setClearLogOpen(false);
+      setThreatDecision(null);
+      setWhitelistModalOpen(false);
+      setMitreOpen(false);
+      setSettingsOpen(false);
+      setBackupModalData(null);
+      setRestoreModalData(null);
+      setCoreLoadError(null);
+      setEventsError(null);
+      pushToast({
+        title: "Signed Out",
+        message: "Your dashboard session has been closed.",
+        severity: "info",
+      });
+    } catch (err) {
+      pushToast({
+        title: "Sign Out Failed",
+        message: `Failed to sign out: ${formatApiError(err, "Request failed")}`,
+        severity: "danger",
+      });
+      throw err;
+    }
+  }, [pushToast]);
+
+  // --- Operator Action Handlers ---
+  const handleBlockDevice = async (
+    deviceId: string,
+    rethrow = false,
+    confirmConsoleHid = false,
+  ) => {
+    try {
+      const res = await apiClient.blockDevice(deviceId, "Manual containment by security officer", {
+        confirmConsoleHid,
+      });
       const outcome = deviceActionOutcome("block", res);
       if (outcome.confirmed) soundEngine.playThreatAlert(soundEnabled);
       pushToast({ title: outcome.title, message: outcome.message, severity: outcome.severity });
-      await refreshAll();
+      refreshInBackground();
     } catch (err) {
+      if (isConsoleHidConfirmationError(err)) {
+        if (rethrow) throw err;
+        setThreatDecision({
+          deviceId,
+          title: "Confirm Console Input Device Block",
+          message: err.message,
+          initialConsoleHidConfirm: true,
+        });
+        return;
+      }
       pushToast(`Failed to block device: ${formatApiError(err, "Request failed")}`, "danger");
       if (rethrow) throw err;
     }
@@ -726,7 +848,7 @@ export function App() {
       const outcome = deviceActionOutcome("allow", res);
       if (outcome.severity === "safe") soundEngine.playSuccessChime(soundEnabled);
       pushToast({ title: outcome.title, message: outcome.message, severity: outcome.severity });
-      await refreshAll();
+      refreshInBackground();
     } catch (err) {
       pushToast(`Failed to allow device: ${formatApiError(err, "Request failed")}`, "danger");
       if (rethrow) throw err;
@@ -803,8 +925,8 @@ export function App() {
       setEventsTotalCount(0);
       setEventsPage(0);
       setDismissedBlockedSignature(null);
-      await refreshAll();
       pushToast(`Cleared ${res.deleted} telemetry event(s) from database.`, "safe");
+      refreshInBackground(0);
     } catch (err) {
       pushToast(`Clear log failed: ${formatApiError(err, "Clear error")}`, "danger");
       throw err;
@@ -859,7 +981,7 @@ export function App() {
           "safe",
         );
       }
-      await refreshAll();
+      refreshInBackground();
     } catch (err) {
       const message =
         err instanceof ApiError && err.status === 409
@@ -884,7 +1006,7 @@ export function App() {
         await apiClient.deleteQuarantine(record.id);
         pushToast(`Permanently deleted '${record.original_filename}' from vault.`, "warning");
       }
-      await refreshAll();
+      refreshInBackground();
     } catch (err) {
       pushToast(`Quarantine ${action} failed: ${formatApiError(err, "Action failed")}`, "danger");
       throw err;
@@ -898,7 +1020,7 @@ export function App() {
       setPolicyMode(updated);
       soundEngine.playSuccessChime(soundEnabled);
       pushToast(`Security policy updated to '${updated.toUpperCase()}'.`, "safe");
-      await refreshCoreData();
+      refreshCoreInBackground();
     } catch (err) {
       pushToast(`Failed to update policy: ${formatApiError(err, "Error")}`, "danger");
       if (rethrow) throw err;
@@ -909,7 +1031,7 @@ export function App() {
     await apiClient.addWhitelistEntry(entry);
     soundEngine.playSuccessChime(soundEnabled);
     pushToast(`Whitelisted device '${entry.name}'.`, "safe");
-    await refreshAll();
+    refreshInBackground();
   };
 
   const handleRevokeWhitelist = async (entry: WhitelistEntry) => {
@@ -917,7 +1039,7 @@ export function App() {
     try {
       await apiClient.deleteWhitelistEntry(entry.id);
       pushToast(`Revoked whitelist rule for '${entry.name}'.`, "warning");
-      await refreshAll();
+      refreshInBackground();
     } catch (err) {
       pushToast(`Revocation failed: ${formatApiError(err, "Error")}`, "danger");
     }
@@ -943,10 +1065,11 @@ export function App() {
     }
   };
 
-  const handleCreateBackup = async (rethrow = false) => {
+  const handleCreateBackup = async (rethrow = false, filename?: string) => {
     setBackupBusy(true);
     try {
-      const res = await apiClient.createDatabaseBackup();
+      const res = await apiClient.createDatabaseBackup(filename);
+      setRestoreModalData(null);
       setBackupModalData(res);
       const integrityOk =
         String(res.integrity ?? "")
@@ -958,7 +1081,7 @@ export function App() {
           : `Backup created but integrity is ${String(res.integrity ?? "not reported").toUpperCase()}: ${res.backup_file}`,
         integrityOk ? "safe" : "warning",
       );
-      await refreshCoreData();
+      refreshCoreInBackground();
     } catch (err) {
       pushToast(`Database backup failed: ${formatApiError(err, "Error")}`, "danger");
       if (rethrow) throw err;
@@ -970,16 +1093,23 @@ export function App() {
   const handleRestoreBackup = async (filename: string) => {
     try {
       const res = await apiClient.restoreDatabaseBackup(filename);
-      await refreshAll();
+      setBackupModalData(null);
+      setRestoreModalData(res);
+      refreshInBackground();
       const extras = [
         res.safety_backup ? `safety backup: ${res.safety_backup}` : "",
         res.migrated ? `migrated from schema v${res.source_schema_version ?? "?"}` : "",
+        res.chain_valid === false
+          ? `chain broken (${res.broken_event_ids?.length ?? 0} event(s))`
+          : typeof res.anchored_gaps === "number" && res.anchored_gaps > 0
+            ? `${res.anchored_gaps} anchored gap(s)`
+            : "",
       ].filter(Boolean);
       pushToast(
         `Restored SQLite database from '${res.restored_from}' (${res.event_count} events verified)${
           extras.length > 0 ? `; ${extras.join("; ")}` : ""
         }.`,
-        "safe",
+        res.chain_valid === false ? "warning" : "safe",
       );
     } catch (err) {
       const hints: Record<number, string> = {
@@ -999,7 +1129,8 @@ export function App() {
   const handlePurgeRetention = async (days: number) => {
     try {
       const res = await apiClient.purgeRetention(days);
-      await refreshAll();
+      setEventsPage(0);
+      refreshInBackground(0);
       pushToast(
         `Retention cleanup pruned ${res.deleted_events} event(s) older than ${res.retention_days} day(s).`,
         "safe",
@@ -1027,12 +1158,28 @@ export function App() {
       });
   };
 
+  const rangeSeqRef = useRef(0);
+  const rangeAbortRef = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    return () => {
+      rangeAbortRef.current?.abort();
+    };
+  }, []);
+
   const handleRangeChange = async (range: ActivityTimeRange) => {
     setActiveRange(range);
+    activeRangeRef.current = range;
+    rangeAbortRef.current?.abort();
+    const controller = new AbortController();
+    rangeAbortRef.current = controller;
+    const seq = ++rangeSeqRef.current;
     try {
-      const res = await apiClient.getActivityAnalytics(range);
+      const res = await apiClient.getActivityAnalytics(range, controller.signal);
+      if (seq !== rangeSeqRef.current || controller.signal.aborted) return;
       setAnalytics(res);
-    } catch {
+    } catch (err) {
+      if (isAbortError(err)) return;
       // Non-blocking chart update
     }
   };
@@ -1088,7 +1235,7 @@ export function App() {
 
       <CommandSidebar
         collapsed={sidebarCollapsed}
-        mobileOpen={!sidebarCollapsed && isMobileViewport()}
+        mobileOpen={mobileDrawerOpen}
         activeSection={activeSection}
         connectedDevicesCount={summary?.connected_devices ?? 0}
         quarantinedCount={summary?.quarantined_count ?? 0}
@@ -1110,13 +1257,14 @@ export function App() {
         }}
       />
 
-      <div className="app-main-wrap">
+      <div ref={mainWrapRef} id="app-main-wrap" className="app-main-wrap">
         <Topbar
           sidebarCollapsed={sidebarCollapsed}
           searchTerm={searchTerm}
           soundEnabled={soundEnabled}
           policyMode={policyMode}
           capabilities={capabilities}
+          canLogout={!sessionBlocked && sessionReady}
           onToggleSidebar={toggleSidebar}
           onSearchChange={(val) => {
             setSearchTerm(val);
@@ -1135,6 +1283,7 @@ export function App() {
             });
           }}
           onOpenSettings={() => setSettingsOpen(true)}
+          onLogout={() => void handleLogout()}
         />
 
         <main className="app-main" id="main-content" tabIndex={-1}>
@@ -1324,7 +1473,9 @@ export function App() {
         summaryDevice={inspectSummaryDevice}
         allScans={fileScans}
         onClose={() => setInspectDeviceId(null)}
-        onBlockDevice={(devId) => handleBlockDevice(devId, true)}
+        onBlockDevice={(devId, confirmConsoleHid) =>
+          handleBlockDevice(devId, true, Boolean(confirmConsoleHid))
+        }
         onAllowDevice={(devId) => handleAllowDevice(devId, true)}
         onOpenWhitelistPrefill={(prefill) => {
           setWhitelistPrefill(prefill);
@@ -1343,15 +1494,7 @@ export function App() {
         scans={fileScans}
         policyMode={policyMode}
         alreadyQuarantined={Boolean(
-          inspectFile &&
-            quarantineRecords.some((rec) => {
-              if (rec.status !== "quarantined") return false;
-              const fullSrc = resolveFullSourcePath(inspectFile, fileScans);
-              return (
-                (fullSrc !== null && rec.original_path.toLowerCase() === fullSrc.toLowerCase()) ||
-                (Boolean(inspectFile.sha256) && rec.sha256 === inspectFile.sha256)
-              );
-            }),
+          inspectFile && isFileAlreadyQuarantined(inspectFile, fileScans, quarantineRecords),
         )}
         onClose={() => setInspectFile(null)}
         onInspectParentDevice={(devId) => setInspectDeviceId(devId)}
@@ -1376,12 +1519,15 @@ export function App() {
       <ThreatAlertDecisionDialog
         open={threatDecision !== null}
         deviceId={threatDecision?.deviceId ?? null}
-        title={threatDecision?.title ?? "Real-Time Threat Decision"}
+        title={threatDecision?.title ?? "Post-Detection Threat Decision"}
         message={threatDecision?.message ?? ""}
+        initialConsoleHidConfirm={Boolean(threatDecision?.initialConsoleHidConfirm)}
         policyMode={policyMode}
         canBlockPorts={Boolean(capabilities?.enforcement.can_block_ports)}
         onClose={() => setThreatDecision(null)}
-        onBlockDevice={(devId) => handleBlockDevice(devId, true)}
+        onBlockDevice={(devId, confirmConsoleHid) =>
+          handleBlockDevice(devId, true, Boolean(confirmConsoleHid))
+        }
         onAllowDevice={(devId) => handleAllowDevice(devId, true)}
         onInspectDevice={(devId) => setInspectDeviceId(devId)}
       />
@@ -1428,16 +1574,21 @@ export function App() {
           applyThemePreference(nextTheme, true);
         }}
         onVerifyIntegrity={handleVerifyIntegrity}
-        onCreateBackup={() => handleCreateBackup(true)}
+        onCreateBackup={(filename) => handleCreateBackup(true, filename)}
         onRestoreBackup={handleRestoreBackup}
         onPurgeRetention={handlePurgeRetention}
         onDownloadReport={handleDownloadReport}
+        onLogout={handleLogout}
       />
 
       <BackupResultDialog
-        open={backupModalData !== null}
+        open={backupModalData !== null || restoreModalData !== null}
         backup={backupModalData}
-        onClose={() => setBackupModalData(null)}
+        restore={restoreModalData}
+        onClose={() => {
+          setBackupModalData(null);
+          setRestoreModalData(null);
+        }}
       />
 
       <ToastStack

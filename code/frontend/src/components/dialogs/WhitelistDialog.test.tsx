@@ -1,7 +1,7 @@
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { apiClient } from "../../api/client";
-import type { SummaryDeviceItem } from "../../types/api";
+import type { SummaryDeviceItem, WhitelistEntry } from "../../types/api";
 import { WhitelistDialog } from "./WhitelistDialog";
 
 const live = [
@@ -86,5 +86,18 @@ describe("WhitelistDialog (NEW-06)", () => {
     expect(document.activeElement).toBe(manual);
     fireEvent.keyDown(manual, { key: "Home" });
     await waitFor(() => expect(connected.getAttribute("aria-selected")).toBe("true"));
+  });
+
+  it("omits phantom device_class input and field from submission", async () => {
+    const onSubmitWhitelist = vi.fn(async (_entry: WhitelistEntry) => {});
+    render(<WhitelistDialog {...props({ onSubmitWhitelist })} />);
+    await waitFor(() => expect(nameInput().value).toBe("SanDisk Ultra"));
+    expect(document.getElementById("wl-device-class")).toBeNull();
+
+    fireEvent.click(document.getElementById("submit-whitelist-btn") as HTMLButtonElement);
+    await waitFor(() => expect(onSubmitWhitelist).toHaveBeenCalledTimes(1));
+    const submitted = onSubmitWhitelist.mock.calls[0]?.[0];
+    expect(submitted).toBeDefined();
+    expect(submitted).not.toHaveProperty("device_class");
   });
 });

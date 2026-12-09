@@ -19,7 +19,7 @@
       service/task runs in Session 0 and cannot observe per-user input, so by default the tasks
       run AtLogOn as the interactive user with RunLevel Highest (pnputil port isolation needs the
       user to be a local administrator).  -RunAsSystem registers NT AUTHORITY\SYSTEM AtStartup:
-      HID/BadUSB timing capture is then UNAVAILABLE (reported via the monitor heartbeat).
+      HID/BadUSB timing capture is then DEGRADED (reported via the monitor heartbeat).
 
     UAC account mismatch:
       When a standard user elevates with a *different* administrator account, this script runs as
@@ -174,7 +174,7 @@ function New-ComponentAction {
 }
 
 if ($RunAsSystem) {
-    Write-Warning "Installing with -RunAsSystem (Session 0). Windows Raw Input WM_INPUT keyboard timing capture is unavailable in Session 0; BadUSB HID timing detection will report UNAVAILABLE."
+    Write-Warning "Installing with -RunAsSystem (Session 0). Windows Raw Input WM_INPUT keyboard timing capture is unavailable in Session 0; BadUSB HID timing detection will report DEGRADED."
     $principal = New-ScheduledTaskPrincipal -UserId "NT AUTHORITY\SYSTEM" -LogonType ServiceAccount -RunLevel Highest
     $trigger = New-ScheduledTaskTrigger -AtStartup
 } else {
@@ -198,7 +198,8 @@ $taskSettings = New-ScheduledTaskSettingsSet `
     -RestartCount 3 `
     -RestartInterval (New-TimeSpan -Minutes 1)
 
-$apiBaseUrl = "http://${ApiHost}:${ApiPort}"
+$urlHost = if ($ApiHost -match ':' -and -not ($ApiHost.StartsWith('[') -and $ApiHost.EndsWith(']'))) { "[$ApiHost]" } else { $ApiHost }
+$apiBaseUrl = "http://${urlHost}:${ApiPort}"
 $tasks = @(
     @{ Name = "USBAnalyzerAPI"; Description = "USB Analyzer FastAPI security API and local web console ($apiBaseUrl)"; Action = (New-ComponentAction -Component "api") },
     @{ Name = "USBAnalyzerMonitor"; Description = "USB Analyzer Windows hardware, Raw Input HID, and YARA-X storage monitor"; Action = (New-ComponentAction -Component "monitor") }

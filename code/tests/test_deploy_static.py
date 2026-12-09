@@ -19,6 +19,7 @@ from pathlib import Path
 import pytest
 
 from usb_analyzer.core.config import Settings
+from usb_analyzer.core.migrations import SCHEMA_VERSION
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 DEPLOY = REPO_ROOT / "deploy"
@@ -110,6 +111,12 @@ def test_shell_scripts_are_strict(script: Path) -> None:
     assert "set -euo pipefail" in text
 
 
+@pytest.mark.parametrize("asset", sorted(p for p in LINUX.iterdir() if p.is_file()), ids=lambda p: p.name)
+def test_linux_deploy_files_use_lf_line_endings(asset: Path) -> None:
+    raw = asset.read_bytes()
+    assert b"\r\n" not in raw and b"\r" not in raw, f"CR byte found in {asset.name}"
+
+
 # --------------------------------------------------------------------------- env files
 def _env_keys(text: str, *, include_commented: bool) -> dict[str, str]:
     pattern = r"^\s*#?\s*(USB_ANALYZER_[A-Z0-9_]+)=(.*)$" if include_commented else r"^(USB_ANALYZER_[A-Z0-9_]+)=(.*)$"
@@ -153,6 +160,7 @@ def test_linux_env_template_is_single_source_of_truth() -> None:
     assert set(keys) <= SETTINGS_ENV_KEYS
     assert "USB_ANALYZER_API_BASE_URL" not in keys, "derived from host/port; pinning it causes port drift"
     assert keys["USB_ANALYZER_API_PORT"] == "@API_PORT@"
+    assert keys["USB_ANALYZER_SERVICE_MANAGED"] == "true"
     for key in ("DATA_DIR", "LOG_DIR", "DATABASE_PATH", "QUARANTINE_DIR", "SPOOL_DIR", "AUTH_TOKEN_PATH"):
         assert "@" in keys[f"USB_ANALYZER_{key}"], key
 
@@ -223,6 +231,50 @@ def test_installer_renders_every_template_placeholder() -> None:
     assert used <= rendered, sorted(used - rendered)
     assert "--prefix" in install and "udevadm settle" in install and "udevadm trigger" in install
     assert "switch_current" in install and "rollback" in install
+
+
+def test_schema_version_guards_match_current_schema() -> None:
+    assert SCHEMA_VERSION >= 4
+    psm1 = _read(WINDOWS / "UsbAnalyzerDeploy.psm1")
+    install = _read(LINUX / "install.sh")
+    assert "version < 4" in psm1 and "version < 3" not in psm1
+    assert "version < 4" in install and "version < 3" not in install
+
+
+def test_linux_installer_safe_env_parsing_and_atomic_rollback_order() -> None:
+    install = _read(LINUX / "install.sh")
+    assert "grep -v '^#'" not in install and "xargs" not in install
+    assert "subprocess.call" in install
+    assert 'grep -q \'^USB_ANALYZER_SERVICE_MANAGED=\'' in install
+
+    # Live backups and staged files must happen BEFORE live writes / switch_current.
+    backup_env_idx = install.index('cp -a "${ENV_FILE}" "${LIVE_BACKUP}/usb-analyzer.env"')
+    backup_conf_idx = install.index('cp -a "${INSTALL_CONF}" "${LIVE_BACKUP}/install.conf"')
+    backup_api_idx = install.index('cp -a "${API_UNIT}" "${LIVE_BACKUP}/usb-analyzer-api.service"')
+    backup_mon_idx = install.index('cp -a "${MON_UNIT}" "${LIVE_BACKUP}/usb-analyzer-monitor.service"')
+    backup_udev_idx = install.index('cp -a "${UDEV_RULE}" "${LIVE_BACKUP}/99-usb-analyzer.rules"')
+    staged_env_idx = install.index('STAGED_ENV="${STAGE_WORK}/usb-analyzer.env.staged"')
+    commit_env_idx = install.index('mv -f "${STAGED_ENV}" "${ENV_FILE}"')
+    commit_conf_idx = install.index('mv -f "${STAGED_CONF}" "${INSTALL_CONF}"')
+    switch_idx = install.index('switch_current "${RELEASE}"')
+
+    assert max(backup_env_idx, backup_conf_idx, backup_api_idx, backup_mon_idx, backup_udev_idx) < commit_env_idx
+    assert staged_env_idx < commit_env_idx < switch_idx
+    assert commit_conf_idx < switch_idx
+
+    rollback_fn = install[install.index("rollback() {"):install.index('trap \'rollback')]
+    for marker in (
+        '${LIVE_BACKUP}/usb-analyzer.env',
+        '${LIVE_BACKUP}/install.conf',
+        '${LIVE_BACKUP}/usb-analyzer-api.service',
+        '${LIVE_BACKUP}/usb-analyzer-monitor.service',
+        '${LIVE_BACKUP}/99-usb-analyzer.rules',
+        "systemctl daemon-reload",
+        "udevadm control --reload-rules",
+        'switch_current "${PREVIOUS}"',
+        "restore-db",
+    ):
+        assert marker in rollback_fn, marker
 
 
 def test_uninstall_validates_paths_before_rm_rf() -> None:
@@ -299,6 +351,45 @@ def test_bat_launchers_resolve_paths_and_use_cli(bat: str) -> None:
             assert stripped.count('"', 0, match.start()) % 2 == 1, f"unquoted path: {stripped}"
     if bat.startswith("start"):
         assert "-m usb_analyzer.service open" in text
+        assert "--print-epoch" in text
+        assert "--since %SINCE_EPOCH%" in text
+
+
+def test_windows_deployment_scripts_static_guards() -> None:
+    install_ps1 = _read(WINDOWS / "install_service.ps1")
+    psm1 = _read(WINDOWS / "UsbAnalyzerDeploy.psm1")
+    bootstrap = _read(WINDOWS / "bootstrap_venv.ps1")
+    preinstall = _read(WINDOWS / "preinstall.ps1")
+    post_install = _read(WINDOWS / "post_install.ps1")
+    iss = _read(WINDOWS / "usb_analyzer.iss")
+
+    # IPv6 bracketing & Session-0 wording
+    assert "[$ApiHost]" in install_ps1
+    assert "DEGRADED" in install_ps1 and "UNAVAILABLE" not in install_ps1
+
+    # Layout file service_managed export
+    assert 'set "USB_ANALYZER_SERVICE_MANAGED=true"' in psm1
+
+    # Smoke imports include usb_analyzer package & core modules
+    assert "usb_analyzer" in bootstrap and "usb_analyzer.core.config" in bootstrap
+
+    # Rollback snapshot/restore wiring
+    assert "usb_analyzer_layout.cmd" in preinstall
+    assert "Save-UATaskXmlSnapshots" in preinstall
+    assert "schtasks" in psm1.lower() and "/Query" in psm1 and "/XML" in psm1
+    assert "usb_analyzer_layout.cmd" in post_install
+    assert "Restore-UATaskXmlSnapshots" in post_install
+
+    # Inno Setup Uninstall metadata & [Run] guard on post_install failure
+    for marker in (
+        "SnapshotUninstallMetadata",
+        "RestoreUninstallMetadata",
+        "PostInstallSucceeded",
+        "PostInstallFailed",
+        "Check: PostInstallSucceeded",
+        "CurPageChanged",
+    ):
+        assert marker in iss, marker
 
 
 # --------------------------------------------------------------------------- deploy_helpers (pure)
@@ -366,6 +457,13 @@ def test_helper_heartbeat_freshness_and_loopback_only(capsys: pytest.CaptureFixt
     now = datetime.now(UTC)
     fresh = {"status": "running", "updated_at": now.isoformat()}
     assert helpers.heartbeat_is_fresh(fresh, since_epoch=now.timestamp() - 5, max_age=30)
+    assert helpers.heartbeat_is_fresh({**fresh, "pid": os.getpid()}, since_epoch=now.timestamp() - 5, max_age=30)
+    assert helpers.heartbeat_is_fresh(
+        {**fresh, "pid": 4242}, since_epoch=now.timestamp() - 5, max_age=30, pid_alive=lambda p: p == 4242
+    )
+    assert not helpers.heartbeat_is_fresh(
+        {**fresh, "pid": 4242}, since_epoch=now.timestamp() - 5, max_age=30, pid_alive=lambda _p: False
+    )
     assert not helpers.heartbeat_is_fresh(fresh, since_epoch=now.timestamp() + 60, max_age=30)
     stale = {"status": "running", "updated_at": (now - timedelta(minutes=5)).isoformat()}
     assert not helpers.heartbeat_is_fresh(stale, since_epoch=0, max_age=30)

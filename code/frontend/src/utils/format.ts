@@ -4,6 +4,7 @@ import type {
   FileAnalysisRecord,
   FileScanSummary,
   PolicyMode,
+  QuarantineRecord,
   VerdictCategory,
 } from "../types/api";
 
@@ -278,6 +279,83 @@ export function getFileVolumePath(file: FileAnalysisRecord, scans: FileScanSumma
   if (file.volume_path?.trim()) return file.volume_path.trim();
   const matched = scans.find((s) => s.scan_id === file.scan_id);
   return matched?.volume_path?.trim() ?? "USB Volume";
+}
+
+export const EMPTY_FILE_SHA256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+const SHA256_HEX_RE = /^[0-9a-f]{64}$/i;
+
+export function isValidSha256Hex(value: unknown): value is string {
+  return typeof value === "string" && SHA256_HEX_RE.test(value.trim());
+}
+
+/**
+ * Matches a scanned file analysis against active quarantine records safely:
+ * non-hex placeholders like "(unreadable)" / "(locked...)" and empty-file SHA-256
+ * hashes never trigger a false `alreadyQuarantined` match.
+ */
+export function isFileAlreadyQuarantined(
+  file: FileAnalysisRecord,
+  scans: FileScanSummary[],
+  quarantineRecords: QuarantineRecord[],
+): boolean {
+  const fullPath = resolveFullSourcePath(file, scans);
+  const fileSha = typeof file.sha256 === "string" ? file.sha256.trim().toLowerCase() : "";
+  const validNonEmptySha = SHA256_HEX_RE.test(fileSha) && fileSha !== EMPTY_FILE_SHA256;
+
+  return quarantineRecords.some((rec) => {
+    if (rec.status !== "quarantined") return false;
+    if (fullPath !== null && rec.original_path.toLowerCase() === fullPath.toLowerCase()) {
+      return true;
+    }
+    if (!validNonEmptySha) return false;
+    const recSha = typeof rec.sha256 === "string" ? rec.sha256.trim().toLowerCase() : "";
+    return SHA256_HEX_RE.test(recSha) && recSha === fileSha;
+  });
+}
+
+const WINDOWS_RESERVED_BACKUP_NAMES = new Set([
+  "CON",
+  "PRN",
+  "AUX",
+  "NUL",
+  ...Array.from({ length: 9 }, (_, i) => `COM${i + 1}`),
+  ...Array.from({ length: 9 }, (_, i) => `LPT${i + 1}`),
+]);
+
+/**
+ * Mirrors `_resolve_safe_backup_path` in `usb_analyzer/api/main.py`:
+ * `.db` required, no path separators/colons/control chars/leading or trailing dots/spaces,
+ * and no Windows DOS reserved base names.
+ */
+export function validateBackupFilename(rawFilename: string): string | null {
+  if (!rawFilename) {
+    return "Backup filename is required.";
+  }
+  if (
+    rawFilename !== rawFilename.trim() ||
+    rawFilename.endsWith(" ") ||
+    rawFilename.endsWith(".") ||
+    Array.from(rawFilename).some((ch) => ch.charCodeAt(0) < 32)
+  ) {
+    return "Invalid backup filename (no leading/trailing spaces, trailing dots, or control characters).";
+  }
+  if (
+    rawFilename.includes(":") ||
+    rawFilename.includes("/") ||
+    rawFilename.includes("\\") ||
+    rawFilename.includes("..") ||
+    rawFilename.startsWith(".")
+  ) {
+    return "Invalid backup filename (no path separators, colons, '..', or leading dots).";
+  }
+  if (!rawFilename.toLowerCase().endsWith(".db")) {
+    return "Backup filename must end with .db.";
+  }
+  const basePart = rawFilename.split(".", 1)[0]?.trim().toUpperCase() ?? "";
+  if (!basePart || WINDOWS_RESERVED_BACKUP_NAMES.has(basePart)) {
+    return "Invalid backup filename (reserved system device name or empty base name).";
+  }
+  return null;
 }
 
 class SoundEngine {
