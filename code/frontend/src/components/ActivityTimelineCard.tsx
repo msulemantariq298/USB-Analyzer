@@ -9,9 +9,10 @@ import {
   LinearScale,
   PointElement,
 } from "chart.js";
-import { useEffect, useLayoutEffect, useRef } from "react";
+import { useEffect, useRef } from "react";
 import type { ActivityAnalyticsResponse, ActivityTimeRange } from "../types/api";
 import { prefersReducedMotion } from "../utils/format";
+import { useSegmentedGlider } from "../utils/useSegmentedGlider";
 
 Chart.register(
   LineController,
@@ -38,7 +39,9 @@ export function ActivityTimelineCard({
 }: ActivityTimelineCardProps) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const chartRef = useRef<Chart<"line", number[], string> | null>(null);
-  const switcherRef = useRef<HTMLFieldSetElement>(null);
+  const renderedRangeRef = useRef<ActivityTimeRange | null>(null);
+  const hasRenderedDataRef = useRef(false);
+  const switcherRef = useRef<HTMLDivElement>(null);
   const gliderRef = useRef<HTMLSpanElement>(null);
 
   useEffect(() => {
@@ -87,7 +90,9 @@ export function ActivityTimelineCard({
       options: {
         responsive: true,
         maintainAspectRatio: false,
-        animation: prefersReducedMotion() ? false : { duration: 400 },
+        animation: prefersReducedMotion()
+          ? { duration: 450, easing: "easeOutCubic" }
+          : { duration: 850, easing: "easeOutQuart" },
         scales: {
           x: {
             ticks: {
@@ -150,6 +155,8 @@ export function ActivityTimelineCard({
       mq.removeEventListener("change", applyThemeToChart);
       chart.destroy();
       chartRef.current = null;
+      renderedRangeRef.current = null;
+      hasRenderedDataRef.current = false;
     };
   }, []);
 
@@ -157,39 +164,23 @@ export function ActivityTimelineCard({
     const chart = chartRef.current;
     const dataset = chart?.data.datasets[0];
     if (!chart || !dataset || !analytics) return;
+
+    const isRangeTransition =
+      !hasRenderedDataRef.current || renderedRangeRef.current !== analytics.range;
     chart.data.labels = analytics.labels;
+
+    if (isRangeTransition && analytics.data.length > 0) {
+      dataset.data = analytics.data.map(() => 0);
+      chart.update("none");
+    }
+
     dataset.data = analytics.data;
-    chart.update(prefersReducedMotion() ? "none" : undefined);
+    chart.update();
+    renderedRangeRef.current = analytics.range;
+    hasRenderedDataRef.current = true;
   }, [analytics]);
 
-  useLayoutEffect(() => {
-    const container = switcherRef.current;
-    const glider = gliderRef.current;
-    if (!container || !glider) return;
-    const syncGlider = () => {
-      const activeBtn = container.querySelector<HTMLButtonElement>(`[data-range="${activeRange}"]`);
-      if (!activeBtn || activeBtn.offsetWidth === 0) {
-        glider.style.opacity = "0";
-        return;
-      }
-      glider.style.opacity = "1";
-      glider.style.width = `${activeBtn.offsetWidth}px`;
-      glider.style.transform = `translateX(${activeBtn.offsetLeft}px)`;
-    };
-    syncGlider();
-    const frame = window.requestAnimationFrame(syncGlider);
-    window.addEventListener("resize", syncGlider);
-    let observer: ResizeObserver | null = null;
-    if (typeof ResizeObserver !== "undefined") {
-      observer = new ResizeObserver(syncGlider);
-      observer.observe(container);
-    }
-    return () => {
-      window.cancelAnimationFrame(frame);
-      window.removeEventListener("resize", syncGlider);
-      observer?.disconnect();
-    };
-  }, [activeRange]);
+  useSegmentedGlider(switcherRef, gliderRef, `[data-range="${activeRange}"]`);
 
   return (
     <section className="console-band analytics-split-band" id="section-analytics">
@@ -199,12 +190,11 @@ export function ActivityTimelineCard({
           <p className="band-subtitle">USB event cadence &amp; threat spikes.</p>
         </div>
 
-        <fieldset
+        <div
           ref={switcherRef}
           className="time-range-switcher has-glider"
           aria-label="Analytics time range"
         >
-          <legend className="visually-hidden">Analytics time range</legend>
           <span ref={gliderRef} className="seg-glider" aria-hidden="true" />
           {RANGES.map((range) => (
             <button
@@ -218,7 +208,7 @@ export function ActivityTimelineCard({
               {range}
             </button>
           ))}
-        </fieldset>
+        </div>
       </div>
 
       <div className="analytics-card-body">

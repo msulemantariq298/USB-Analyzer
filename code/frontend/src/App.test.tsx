@@ -334,20 +334,38 @@ describe("Wave 3B operator & accessibility alignments", () => {
     expect(onBlockDevice).toHaveBeenNthCalledWith(2, "USB\\KBD", true);
   });
 
-  it("disables Chart.js animation in ActivityTimelineCard when prefers-reduced-motion matches", () => {
+  it("keeps Chart.js animation active in ActivityTimelineCard with shorter duration under prefers-reduced-motion", () => {
     chartConfigs.length = 0;
     const origMatchMedia = window.matchMedia;
-    window.matchMedia = vi.fn().mockImplementation((query: string) => ({
-      matches: query === "(prefers-reduced-motion: reduce)",
-      media: query,
-      addEventListener: vi.fn(),
-      removeEventListener: vi.fn(),
-    })) as unknown as typeof window.matchMedia;
-
     try {
+      window.matchMedia = vi.fn().mockImplementation((query: string) => ({
+        matches: query === "(prefers-reduced-motion: reduce)",
+        media: query,
+        addEventListener: vi.fn(),
+        removeEventListener: vi.fn(),
+      })) as unknown as typeof window.matchMedia;
+
       render(<ActivityTimelineCard analytics={null} activeRange="1h" onRangeChange={vi.fn()} />);
-      const lineConfig = chartConfigs.find((c) => c.type === "line");
-      expect((lineConfig?.options as { animation?: unknown })?.animation).toBe(false);
+      const reducedConfig = chartConfigs.find((c) => c.type === "line");
+      expect((reducedConfig?.options as { animation?: unknown })?.animation).toEqual({
+        duration: 450,
+        easing: "easeOutCubic",
+      });
+
+      chartConfigs.length = 0;
+      window.matchMedia = vi.fn().mockImplementation((query: string) => ({
+        matches: false,
+        media: query,
+        addEventListener: vi.fn(),
+        removeEventListener: vi.fn(),
+      })) as unknown as typeof window.matchMedia;
+
+      render(<ActivityTimelineCard analytics={null} activeRange="1h" onRangeChange={vi.fn()} />);
+      const fullConfig = chartConfigs.find((c) => c.type === "line");
+      expect((fullConfig?.options as { animation?: unknown })?.animation).toEqual({
+        duration: 850,
+        easing: "easeOutQuart",
+      });
     } finally {
       window.matchMedia = origMatchMedia;
     }
