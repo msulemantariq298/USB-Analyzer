@@ -37,5 +37,6 @@
 ### 4. Post-Red-Team Polish Addendum (`2026-12-09`)
 
 All 6 residual findings raised in Sections 2.1–2.4 above were subsequently fixed and covered by targeted regression tests (`task-4379`, `task-4390`), including UASP `POST /api/v1/storage/scan` -> `POST /api/v1/quarantine` canonicalization, ancestor reparse rejection, removal of the `fingerprint.py:423` raw synthesized-serial bypass (`1&deadbeef&0`), fail-closed `purge_older_than` hash-chain verification (`422 event_chain_invalid`), `EventsIntegrityResponse` metadata completeness, `wal_incomplete` detection in `verify_database()`, `_validate_restore_dir` trailing space/dot rejection, `LinuxEvdevBackend._read_loop` crash/dead-thread `ERROR` status reporting, and `DEPLOYMENT.md` / `TROUBLESHOOTING.md` / `.env.example` / `config.py` synchronization. Note: `get_summary()` Python-side `limit=10000` scan and physical OS/hardware/installer VM verification remain unchanged (`PARTIAL` / `NOT_TESTED_ENVIRONMENT`).
-- **Updated Software / Automated CI Gate:** **PASS (`797 passed, 7 skipped`, `E2E 1 passed`, `Vitest 122 passed`)**
-- **Updated Physical OS / Hardware / Installer VM Sign-Off:** **`NOT_TESTED_ENVIRONMENT`**
+- **Prior Baseline Audit Gate:** `797 passed, 7 skipped`, `E2E 1 passed`, `Vitest 122 passed`.
+- **Post-Remediation (`NEW-AUD2-001`..`016`) Gate (`win32`, runtime `venv`):** **`810 passed, 7 skipped`** (`--ignore=tests/test_e2e_browser.py`), **`123 passed`** Vitest (`8` files), `tsc` & `biome check` (`39` files) clean, `74` `static/dist` files SHA-256 matched; `playwright` E2E and `--extra dev` linters not installed in local `venv`.
+- **Physical OS / Hardware / Installer VM Sign-Off:** **`NOT_TESTED_ENVIRONMENT`**

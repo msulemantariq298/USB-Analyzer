@@ -41,6 +41,10 @@ usb-analyzer = "usb_analyzer.service:main"
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-ra"
+markers = [
+    "live_hardware: opt-in test interacting with physical/host USB or HID hardware",
+    "browser_e2e: headless Chromium end-to-end test suite",
+]
 
 [tool.ruff]
 line-length = 120

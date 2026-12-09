@@ -42,3 +42,13 @@ All checks below ran strictly after the final source and test edits, with live `
    - Every reproducible software, API security, session/WS CSRF, storage scanner, quarantine/restore integrity, UI/a11y, report truthfulness, documentation, and test-quality finding from the audit and follow-up Red-Team pass is **closed and verified**.
 2. **Production Windows Inno Installer (`ISCC.exe`), Linux Host Daemon (`systemd`/`udev`/`evdev`), & Physical UASP/BadUSB Hardware Sign-Off — `NOT_TESTED_ENVIRONMENT` (Conditional Hold)**
    - Live VM execution of `deploy/windows/usb_analyzer.iss` and `deploy/linux/install.sh` (per [deploy/ACCEPTANCE.md](file:///d:/NUST/Third%20Semester/Information%20Security/Project/USB-Analyzer/deploy/ACCEPTANCE.md)) plus physical BadUSB/UASP hardware smoke checks remain required on target systems before claiming field-verified Linux or installer sign-off.
+
+---
+
+## 4. Post-Audit Remediation Update (`NEW-AUD2-001`..`016`)
+
+All 16 post-remediation independent audit findings (`NEW-AUD2-001`..`016`) and CS-353 Topic #6 compatibility adjustments were implemented and verified on `win32` (Python `3.14.4`, Node `24.15.0`):
+- **Backend Automated Tests (`code/tests`, `--ignore=tests/test_e2e_browser.py`):** **`810 passed, 7 skipped`**, `81%` combined branch+statement coverage (`15118` statements, `5202` branches).
+- **Frontend & Bundle (`code/frontend/`):** `npx tsc --noEmit` (`Exit 0`), `npx biome check src` (`Exit 0`, `39` files), `npx vitest run` (`Exit 0`, `8` files, **`123 passed`**), `vite build` + SHA-256 parity (`74` files in `code/usb_analyzer/api/static/dist`).
+- **Scripts:** PowerShell AST check (`10` files, `0` errors), Git Bash `bash -n` (`4` `.sh` scripts, `0` errors).
+- **Environment-Limited / Not Installed in Local `venv`:** `ruff`, `mypy`, `bandit`, `pip-audit`, `playwright` (`test_e2e_browser.py`), `uv`, Linux kernel runtime (`systemd`/`udev`/`evdev`), and physical USB/BadUSB hardware tests remain unrun in this local Windows runtime environment (covered by CI matrix on `ubuntu-latest`/`windows-latest` once pushed).

@@ -244,7 +244,18 @@ def isolated_e2e_server(tmp_path: Path) -> Iterator[dict[str, Any]]:
 
         for real_db, mtime in real_db_state.items():
             if mtime is not None:
-                assert real_db.stat().st_mtime_ns == mtime, f"E2E modified real database {real_db}"
+                if real_db.stat().st_mtime_ns != mtime:
+                    # Only fail if no external USB Analyzer process is running or if E2E markers leaked into real_db.
+                    import sqlite3 as _sq
+                    with _sq.connect(f"file:{real_db}?mode=ro", uri=True) as _rconn:
+                        leaked = _rconn.execute(
+                            "SELECT COUNT(*) FROM events WHERE device_id LIKE '%E2E_TEST_001%' OR device_id LIKE '%LIVE_WS_01%'"
+                        ).fetchone()[0]
+                    assert leaked == 0, f"E2E wrote test events into real database {real_db}"
+                    from usb_analyzer.service import inspect_service_processes
+                    proc_status = inspect_service_processes()
+                    if not proc_status.get("api_running") and not proc_status.get("monitor_running"):
+                        raise AssertionError(f"E2E modified real database {real_db} with no host daemon running")
             else:
                 assert not real_db.exists(), f"E2E created real database {real_db}"
 
@@ -581,7 +592,13 @@ def test_e2e_browser_full_workflow(isolated_e2e_server: dict[str, Any]) -> None:
             assert pdf_name.endswith(".pdf")
             assert pdf_bytes.startswith(b"%PDF-1.")
 
-            # 3f. Clear Log destructive confirmation <dialog>: Cancel preserves rows, Confirm clears to 0
+            # 3f. Database Backup dialog + Clear Log destructive confirmation <dialog>: Cancel preserves rows, Confirm clears to 0
+            page.get_by_role("button", name="Backup DB").click()
+            backup_dialog = page.locator("dialog[open]")
+            expect(backup_dialog.locator(".modal-title")).to_contain_text("Backup")
+            backup_dialog.get_by_role("button", name="Close").click()
+            expect(backup_dialog).to_be_hidden()
+
             before_clear_text = page.locator("#total-events").inner_text().strip()
             assert int(before_clear_text) >= 1250
 

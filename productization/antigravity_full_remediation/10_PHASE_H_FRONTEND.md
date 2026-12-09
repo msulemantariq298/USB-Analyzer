@@ -12,11 +12,10 @@
   - Wired `DatabaseRestoreResponse` (`chain_valid`, `broken_event_ids`, `anchored_gaps`) into `BackupResultDialog` and synced backup filename validation (`format.ts`).
 - **`A11-12` Copy & `AUD-FE-002` Accessibility:**
   - Replaced misleading `"Verified and authorized..."`, `"Real-Time Threat Decision"`, blanket `pushToast` titles, `OverviewSection` offline `<ShieldCheck />`, and `MitreMatrixDialog` capability overclaims.
-  - Upgraded `console.css` contrast tokens to `>= 3:1` (light & dark), fixed WCAG 2.5.3 Label-in-Name in `InspectionSection` / `WhitelistPolicyCard`, added `inert` to `#app-main-wrap` when mobile drawer opens, wrapped raw `<pre>`/`WhitelistPolicyCard` in `ScrollRegion` (`tabIndex={0}`), and respected `prefers-reduced-motion` in `ActivityTimelineCard`.
+  - Upgraded `console.css` contrast tokens to `>= 3:1` (light & dark), fixed WCAG 2.5.3 Label-in-Name in `InspectionSection` / `WhitelistPolicyCard`, added `inert` to `#app-main-wrap` when mobile drawer opens, wrapped raw `<pre>`/`WhitelistPolicyCard` in `ScrollRegion` (`tabIndex={0}`), restored `<fieldset>`+`<legend className="visually-hidden">` on `.time-range-switcher`, observed child buttons in `ResizeObserver`, and disabled motion (`false` / `"none"` / `0ms` transitions + `.toast-progress` animation) when `prefers-reduced-motion: reduce` matches (`ActivityTimelineCard`, `OverviewSection`, `console.css`).
 
 ## Verification (`code/frontend/`)
 - `npx tsc --noEmit` -> Exit `0`
-- `npx biome check src` -> Exit `0` (`38` files)
-- `npx vitest run` -> Exit `0` (`8` files, **`122 passed`**)
-- `npm audit` -> Exit `0` (`0` vulnerabilities)
-- `npm run build` -> Exit `0` (`1,626` modules built into `code/usb_analyzer/api/static/dist/`)
+- `npx biome check src` -> Exit `0` (`39` files)
+- `npx vitest run` -> Exit `0` (`8` files, **`123 passed`**)
+- `npm run build` -> Exit `0` (`1,627` modules built into `code/usb_analyzer/api/static/dist/`, `74` files SHA-256 matched)

@@ -31,6 +31,12 @@ def _powershell() -> str | None:
     return shutil.which("powershell") or shutil.which("pwsh")
 
 
+requires_powershell = pytest.mark.skipif(
+    _powershell() is None,
+    reason="PowerShell is not available on this host",
+)
+
+
 def _run_ps(script: str, *, env: dict[str, str] | None = None, timeout: int = 120) -> subprocess.CompletedProcess[str]:
     exe = _powershell()
     if exe is None:
@@ -66,6 +72,7 @@ def _make_db(path: Path, version: int) -> None:
         conn.close()
 
 
+@requires_powershell
 def test_powershell_ast_contains_expected_rollback_and_deploy_functions() -> None:
     script = r"""
 $ErrorActionPreference = 'Stop'
@@ -104,6 +111,7 @@ $result | ConvertTo-Json -Depth 4 -Compress
     assert "Stop-UARuntime" in parsed["preinstall_calls"]
 
 
+@requires_powershell
 def test_write_ua_layout_file_exports_service_managed_in_isolation(tmp_path: Path) -> None:
     app_sched = tmp_path / "app_sched"
     app_inst = tmp_path / "app_inst"
@@ -138,6 +146,7 @@ Write-Output "$f1|$f2"
     assert 'set "USB_ANALYZER_LAYOUT_DATA_DIR=C:\\Data\\100%%Test"' in inst_text
 
 
+@requires_powershell
 def test_task_xml_snapshot_and_restore_isolated_with_mock_schtasks(tmp_path: Path) -> None:
     mock_state = tmp_path / "mock_tasks"
     mock_state.mkdir()
@@ -221,6 +230,7 @@ $restored = @(Restore-UATaskXmlSnapshots -SnapshotDir $env:UA_SNAP_DIR -Expected
     assert not (mock_state / "USBAnalyzerMonitor.xml").exists(), "newly added task must be deleted on rollback"
 
 
+@requires_powershell
 def test_preinstall_and_post_install_rollback_simulation_in_temp_dir(tmp_path: Path) -> None:
     """Exercise real preinstall.ps1 snapshot + post_install.ps1 Invoke-Rollback strictly inside tmp_path."""
     app_dir = tmp_path / "USB Analyzer"
@@ -307,6 +317,7 @@ def test_preinstall_and_post_install_rollback_simulation_in_temp_dir(tmp_path: P
         conn.close()
 
 
+@requires_powershell
 def test_windows_ipv6_url_bracketing_and_loopback_validation(capsys: pytest.CaptureFixture[str]) -> None:
     ps = r"""
 $ErrorActionPreference = 'Stop'

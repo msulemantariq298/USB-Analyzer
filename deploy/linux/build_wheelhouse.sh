@@ -70,6 +70,7 @@ if [[ ! -f "${DIST_INDEX}" ]]; then
 fi
 
 mkdir -p "${OUT_DIR}"
+rm -rf "${REPO_ROOT}/code/build" "${REPO_ROOT}/code"/*.egg-info
 echo "[*] Building USB Analyzer Linux wheelhouse at ${OUT_DIR}..."
 "${PYTHON_BIN}" -m pip wheel --wheel-dir "${OUT_DIR}" "${REPO_ROOT}/code[linux]"
 

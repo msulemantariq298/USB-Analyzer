@@ -160,6 +160,19 @@ export function BackupResultDialog({
               </div>
             </div>
           ) : null}
+          {restore.quarantine_reconciliation ? (
+            <div className="detail-meta-cell detail-cell-span2">
+              <div className="detail-label">QUARANTINE RECONCILIATION</div>
+              <div className="detail-value tabular-num">
+                Checked {restore.quarantine_reconciliation.checked ?? 0} · Resolved{" "}
+                {restore.quarantine_reconciliation.resolved?.length ?? 0} · Missing{" "}
+                {restore.quarantine_reconciliation.missing_artifacts?.length ?? 0} · Stale{" "}
+                {restore.quarantine_reconciliation.stale_vault_copies?.length ?? 0} · Orphans{" "}
+                {restore.quarantine_reconciliation.orphan_vault_files?.length ?? 0} · Errors{" "}
+                {restore.quarantine_reconciliation.errors?.length ?? 0}
+              </div>
+            </div>
+          ) : null}
         </div>
       ) : backup ? (
         <div className="detail-meta-grid">

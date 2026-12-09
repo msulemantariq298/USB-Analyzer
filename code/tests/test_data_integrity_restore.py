@@ -264,16 +264,26 @@ def test_post_replace_verification_failure_rolls_back(env: dict[str, object], mo
 
 
 def test_uncheckpointed_wal_sidecar_is_captured_in_safety_backup(env: dict[str, object]) -> None:
-    live, mgr, store = env["live"], env["mgr"], env["store"]
-    assert isinstance(live, Path) and isinstance(mgr, DatabaseBackupManager) and isinstance(store, EventStore)
+    live, mgr, store, backups = env["live"], env["mgr"], env["store"], env["backups"]
+    assert (
+        isinstance(live, Path)
+        and isinstance(mgr, DatabaseBackupManager)
+        and isinstance(store, EventStore)
+        and isinstance(backups, Path)
+    )
     wal_only = _event("wal-only")
     wal_copy = live.with_name("saved-wal")
     with closing(sqlite3.connect(live)) as keeper:
         keeper.execute("PRAGMA wal_autocheckpoint=0")
+        keeper.execute("BEGIN")
         keeper.execute("SELECT COUNT(*) FROM events").fetchone()
         store.add(wal_only)
+        assert Path(f"{live}-wal").stat().st_size > 0
+        # Live backup while keeper holds an active transaction must read committed WAL frames directly
+        live_safety = mgr._create_safety_backup(backups)
+        assert str(wal_only.id) in _event_ids(live_safety)
         shutil.copyfile(f"{live}-wal", wal_copy)
-    shutil.copyfile(wal_copy, f"{live}-wal")  # simulate a crash that left committed WAL frames
+    shutil.copyfile(wal_copy, f"{live}-wal")  # also verify crash-left WAL frames during restore
     assert Path(f"{live}-wal").stat().st_size > 0
     assert str(wal_only.id) in _event_ids(live)
 

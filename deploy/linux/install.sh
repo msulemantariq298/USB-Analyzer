@@ -18,7 +18,9 @@ set -euo pipefail
 SOURCE_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 INSTALL_DIR="${PREFIX:-}"
 DATA_DIR=""
+DATA_DIR_EXPLICIT=0
 LOG_DIR=""
+LOG_DIR_EXPLICIT=0
 CONFIG_DIR="/etc/usb-analyzer"
 SYSTEMD_DIR="/etc/systemd/system"
 UDEV_RULES_DIR="/etc/udev/rules.d"
@@ -60,8 +62,8 @@ while [[ $# -gt 0 ]]; do
   case "$1" in
     --source-dir) SOURCE_DIR="$2"; shift 2 ;;
     --prefix|--install-dir) INSTALL_DIR="$2"; shift 2 ;;
-    --data-dir) DATA_DIR="$2"; shift 2 ;;
-    --log-dir) LOG_DIR="$2"; shift 2 ;;
+    --data-dir) DATA_DIR="$2"; DATA_DIR_EXPLICIT=1; shift 2 ;;
+    --log-dir) LOG_DIR="$2"; LOG_DIR_EXPLICIT=1; shift 2 ;;
     --config-dir) CONFIG_DIR="$2"; shift 2 ;;
     --api-port) API_PORT="$2"; shift 2 ;;
     --policy-mode) POLICY_MODE="$2"; shift 2 ;;
@@ -265,15 +267,27 @@ if [[ "${HAD_ENV_FILE}" -eq 0 ]]; then
   render "${SOURCE_DIR}/deploy/linux/usb-analyzer.env.in" "${STAGED_ENV}"
 else
   cp -a "${ENV_FILE}" "${STAGED_ENV}"
-  # Explicit CLI choices win and are written back; everything else stays as the operator set it.
+  # Explicit CLI choices win and are written back; custom operator paths/subpaths stay intact on upgrade.
   [[ -n "${API_PORT}" ]] && set_env_key "${STAGED_ENV}" USB_ANALYZER_API_PORT "${API_PORT}"
   [[ -n "${POLICY_MODE}" ]] && set_env_key "${STAGED_ENV}" USB_ANALYZER_POLICY_MODE "${POLICY_MODE}"
-  set_env_key "${STAGED_ENV}" USB_ANALYZER_DATA_DIR "${DATA_DIR}"
-  set_env_key "${STAGED_ENV}" USB_ANALYZER_DATABASE_PATH "${DATA_DIR}/usb_analyzer.db"
-  set_env_key "${STAGED_ENV}" USB_ANALYZER_QUARANTINE_DIR "${DATA_DIR}/quarantine"
-  set_env_key "${STAGED_ENV}" USB_ANALYZER_SPOOL_DIR "${DATA_DIR}/spool"
-  set_env_key "${STAGED_ENV}" USB_ANALYZER_AUTH_TOKEN_PATH "${DATA_DIR}/.api_token"
-  set_env_key "${STAGED_ENV}" USB_ANALYZER_LOG_DIR "${LOG_DIR}"
+  if [[ "${DATA_DIR_EXPLICIT}" -eq 1 ]]; then
+    set_env_key "${STAGED_ENV}" USB_ANALYZER_DATA_DIR "${DATA_DIR}"
+    set_env_key "${STAGED_ENV}" USB_ANALYZER_DATABASE_PATH "${DATA_DIR}/usb_analyzer.db"
+    set_env_key "${STAGED_ENV}" USB_ANALYZER_QUARANTINE_DIR "${DATA_DIR}/quarantine"
+    set_env_key "${STAGED_ENV}" USB_ANALYZER_SPOOL_DIR "${DATA_DIR}/spool"
+    set_env_key "${STAGED_ENV}" USB_ANALYZER_AUTH_TOKEN_PATH "${DATA_DIR}/.api_token"
+  else
+    grep -q '^USB_ANALYZER_DATA_DIR=' "${STAGED_ENV}" || set_env_key "${STAGED_ENV}" USB_ANALYZER_DATA_DIR "${DATA_DIR}"
+    grep -q '^USB_ANALYZER_DATABASE_PATH=' "${STAGED_ENV}" || set_env_key "${STAGED_ENV}" USB_ANALYZER_DATABASE_PATH "${DATA_DIR}/usb_analyzer.db"
+    grep -q '^USB_ANALYZER_QUARANTINE_DIR=' "${STAGED_ENV}" || set_env_key "${STAGED_ENV}" USB_ANALYZER_QUARANTINE_DIR "${DATA_DIR}/quarantine"
+    grep -q '^USB_ANALYZER_SPOOL_DIR=' "${STAGED_ENV}" || set_env_key "${STAGED_ENV}" USB_ANALYZER_SPOOL_DIR "${DATA_DIR}/spool"
+    grep -q '^USB_ANALYZER_AUTH_TOKEN_PATH=' "${STAGED_ENV}" || set_env_key "${STAGED_ENV}" USB_ANALYZER_AUTH_TOKEN_PATH "${DATA_DIR}/.api_token"
+  fi
+  if [[ "${LOG_DIR_EXPLICIT}" -eq 1 ]]; then
+    set_env_key "${STAGED_ENV}" USB_ANALYZER_LOG_DIR "${LOG_DIR}"
+  else
+    grep -q '^USB_ANALYZER_LOG_DIR=' "${STAGED_ENV}" || set_env_key "${STAGED_ENV}" USB_ANALYZER_LOG_DIR "${LOG_DIR}"
+  fi
   grep -q '^USB_ANALYZER_API_HOST=' "${STAGED_ENV}" || set_env_key "${STAGED_ENV}" USB_ANALYZER_API_HOST 127.0.0.1
   grep -q '^USB_ANALYZER_API_PORT=' "${STAGED_ENV}" || set_env_key "${STAGED_ENV}" USB_ANALYZER_API_PORT 8000
   grep -q '^USB_ANALYZER_SERVICE_MANAGED=' "${STAGED_ENV}" || set_env_key "${STAGED_ENV}" USB_ANALYZER_SERVICE_MANAGED true
@@ -393,8 +407,8 @@ rollback() {
   schema_now="$("${RELEASE}/venv/bin/python" -I "${HELPER}" schema-version --db "${DB_PATH}" | sed -n 's/.*"user_version": \([0-9]*\).*/\1/p')"
   if [[ -n "${BACKUP_PATH}" && "${schema_now}" != "${SCHEMA_BEFORE}" ]]; then
     "${RELEASE}/venv/bin/python" -I "${HELPER}" restore-db --db "${DB_PATH}" --backup "${BACKUP_PATH}" || true
-    chown -R "${SERVICE_USER}:${SERVICE_USER}" "${DATA_DIR}"
   fi
+  chown -R "${SERVICE_USER}:${SERVICE_USER}" "${DATA_DIR}" "${LOG_DIR}" || true
   if [[ -n "${PREVIOUS}" ]]; then
     start_services || true
     echo "[ROLLBACK] Previous release restarted; new release kept for inspection at ${RELEASE}" >&2

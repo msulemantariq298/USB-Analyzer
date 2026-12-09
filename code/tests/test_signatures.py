@@ -69,12 +69,22 @@ def test_signature_engine_rules():
 def test_disguised_pe_executable(tmp_path: Path):
     engine = SignatureEngine()
     fake_image = tmp_path / "avatar.jpg"
-    # Create fake PE file (MZ header at offset 0, valid size)
-    pe_header = b"MZ" + b"\x00" * 58 + b"\x80\x00\x00\x00" + b"\x00" * 68 + b"PE\x00\x00" + b"\x00" * 100
+    # Create valid PE header (MZ at 0, e_lfanew=0x80 at 0x3C, PE\0\0 at 0x80)
+    pe_header = b"MZ" + b"\x00" * 58 + b"\x80\x00\x00\x00" + b"\x00" * 64 + b"PE\x00\x00" + b"\x00" * 100
     fake_image.write_bytes(pe_header)
 
     flags = engine.scan_file(fake_image, sha256="abc123")
     assert "yara:Disguised_PE_Executable" in flags
+
+    # Benign .txt starting with MZ\x00\x00 (without valid PE\0\0 at e_lfanew) must NOT trigger Disguised_PE_Executable.
+    benign_txt = tmp_path / "notes.txt"
+    benign_txt.write_bytes(b"MZ\x00\x00" + b"A" * 120)
+    assert "yara:Disguised_PE_Executable" not in engine.scan_file(benign_txt, sha256="def456")
+
+    # Legitimate .pyd / .node extensions must NOT be flagged as disguised PE executables.
+    pyd = tmp_path / "native.pyd"
+    pyd.write_bytes(pe_header)
+    assert "yara:Disguised_PE_Executable" not in engine.scan_file(pyd, sha256="ghi789")
 
 
 def test_scenario_2_infected_drive_scan(tmp_path: Path):

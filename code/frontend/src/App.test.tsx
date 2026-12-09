@@ -334,7 +334,7 @@ describe("Wave 3B operator & accessibility alignments", () => {
     expect(onBlockDevice).toHaveBeenNthCalledWith(2, "USB\\KBD", true);
   });
 
-  it("keeps Chart.js animation active in ActivityTimelineCard with shorter duration under prefers-reduced-motion", () => {
+  it("disables Chart.js animation under prefers-reduced-motion and exposes role=group on range switcher", () => {
     chartConfigs.length = 0;
     const origMatchMedia = window.matchMedia;
     try {
@@ -345,12 +345,13 @@ describe("Wave 3B operator & accessibility alignments", () => {
         removeEventListener: vi.fn(),
       })) as unknown as typeof window.matchMedia;
 
-      render(<ActivityTimelineCard analytics={null} activeRange="1h" onRangeChange={vi.fn()} />);
+      const { unmount } = render(
+        <ActivityTimelineCard analytics={null} activeRange="1h" onRangeChange={vi.fn()} />,
+      );
       const reducedConfig = chartConfigs.find((c) => c.type === "line");
-      expect((reducedConfig?.options as { animation?: unknown })?.animation).toEqual({
-        duration: 450,
-        easing: "easeOutCubic",
-      });
+      expect((reducedConfig?.options as { animation?: unknown })?.animation).toBe(false);
+      expect(screen.getByRole("group", { name: "Analytics time range" })).toBeTruthy();
+      unmount();
 
       chartConfigs.length = 0;
       window.matchMedia = vi.fn().mockImplementation((query: string) => ({
@@ -667,6 +668,74 @@ describe("Wave 3B operator & accessibility alignments", () => {
       await waitFor(() => expect(mainWrap.inert).toBe(true));
     } finally {
       Object.defineProperty(window, "innerWidth", { value: origWidth, configurable: true });
+    }
+  });
+
+  it("drops stale background range analytics if operator switches range while poll is in flight", async () => {
+    let resolveSlowPoll!: (val: {
+      range: string;
+      labels: string[];
+      data: number[];
+      total_events: number;
+      suspicious_events: number;
+    }) => void;
+    const slowPollPromise = new Promise<{
+      range: string;
+      labels: string[];
+      data: number[];
+      total_events: number;
+      suspicious_events: number;
+    }>((resolve) => {
+      resolveSlowPoll = resolve;
+    });
+
+    const analyticsMock = api.client.getActivityAnalytics as unknown as {
+      mockImplementation: (
+        fn: (range: string) => Promise<{
+          range: string;
+          labels: string[];
+          data: number[];
+          total_events: number;
+          suspicious_events: number;
+        }>,
+      ) => void;
+    };
+    try {
+      analyticsMock.mockImplementation((range: string) => {
+        if (range === "1h") return slowPollPromise;
+        return Promise.resolve({
+          range: "24h",
+          labels: ["00:00", "24:00"],
+          data: [7, 9],
+          total_events: 16,
+          suspicious_events: 2,
+        });
+      });
+
+      render(<App />);
+      await waitFor(() => expect(api.client.getActivityAnalytics).toHaveBeenCalledWith("1h"));
+
+      const btn24h = screen.getByRole("button", { name: "24h" });
+      fireEvent.click(btn24h);
+      await waitFor(() => {
+        const el = document.getElementById("analytics-total-events");
+        expect(el?.textContent?.trim()).toBe("16");
+      });
+
+      await act(async () => {
+        resolveSlowPoll({
+          range: "1h",
+          labels: ["10:00"],
+          data: [1],
+          total_events: 999,
+          suspicious_events: 0,
+        });
+        await Promise.resolve();
+      });
+
+      expect(document.getElementById("analytics-total-events")?.textContent?.trim()).toBe("16");
+    } finally {
+      analyticsMock.mockImplementation(() => Promise.reject(new Error("Network down")));
     }
   });
 });

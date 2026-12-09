@@ -58,9 +58,9 @@ def _resolve_canonical_usb_id(device: UsbDevice | None) -> str | None:
 
 
 def _storage_scan_target_id(device_id: str, device: UsbDevice | None) -> str:
-    """Use physical USB parent ID for UASP SCSI disk scans so scans/blocks/quarantine share one ID."""
+    """Use physical USB parent ID for USBSTOR / UASP SCSI disk scans so scans/blocks/quarantine share one ID."""
     canonical_id = _resolve_canonical_usb_id(device)
-    if device_id.upper().startswith("SCSI\\DISK") and canonical_id:
+    if device_id.upper().startswith(("SCSI\\DISK", "USBSTOR\\")) and canonical_id:
         return canonical_id
     return device_id
 
@@ -682,6 +682,29 @@ class DeviceMonitor:
         else:
             trusted_list = self.policy_engine.store.list()
         is_spoofed, spoof_reason, spoof_details = detect_spoofed_identity(fp, trusted_list)
+        if is_spoofed and self.policy_engine.mode == PolicyMode.BALANCED:
+            # In BALANCED mode, an unwhitelisted twin or serial mismatch is logged as an
+            # advisory warning and routed through normal balanced policy evaluation rather
+            # than triggering an unconditional CRITICAL spoof block.
+            self._emit_event(
+                DeviceEvent(
+                    device_id=event.device_id,
+                    source="device-monitor",
+                    severity=EventSeverity.WARNING,
+                    event_type="policy.violation",
+                    details={
+                        **event.details,
+                        **spoof_details,
+                        "violation": "unregistered_serial_for_trusted_vid_pid",
+                        "spoof_advisory": True,
+                        "reason": spoof_reason,
+                        "mode": self.policy_engine.mode.value,
+                        "suppress_toast": True,
+                        "summary": f"{dev_label} ({dev_type}) — WARNING: {spoof_reason}",
+                    },
+                )
+            )
+            is_spoofed = False
         is_attacker, attacker_reason = (False, None) if is_spoofed else is_known_attacker_hardware(fp)
         if is_spoofed or is_attacker:
             if is_spoofed:

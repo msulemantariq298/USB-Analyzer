@@ -768,12 +768,72 @@ class EventStore:
             distinct_devices = int(
                 connection.execute("SELECT COUNT(DISTINCT device_id) FROM events").fetchone()[0]
             )
+            try:
+                flagged_row = connection.execute(
+                    """
+                    SELECT COALESCE(SUM(
+                        CASE
+                            WHEN event_type = 'scan.completed' THEN COALESCE(
+                                CASE WHEN json_type(details, '$.flagged') = 'array' THEN json_array_length(details, '$.flagged') END,
+                                CAST(json_extract(details, '$.flagged_count') AS INTEGER),
+                                0
+                            )
+                            WHEN event_type = 'scan.threat_detected' THEN COALESCE(
+                                CASE WHEN json_type(details, '$.flagged_files') = 'array' THEN json_array_length(details, '$.flagged_files') END,
+                                1
+                            )
+                            ELSE 0
+                        END
+                    ), 0)
+                    FROM events
+                    WHERE event_type IN ('scan.completed', 'scan.threat_detected')
+                    """
+                ).fetchone()
+                flagged_files = int(flagged_row[0]) if flagged_row is not None else 0
+            except sqlite3.OperationalError:
+                flagged_files = 0
+                for row in connection.execute(
+                    "SELECT event_type, details FROM events WHERE event_type IN ('scan.completed', 'scan.threat_detected')"
+                ).fetchall():
+                    det = json.loads(row["details"]) if row["details"] else {}
+                    if row["event_type"] == "scan.completed":
+                        if isinstance(det.get("flagged"), list):
+                            flagged_files += len(det["flagged"])
+                        elif isinstance(det.get("flagged_count"), int):
+                            flagged_files += int(det["flagged_count"])
+                    else:
+                        flagged_files += len(det["flagged_files"]) if isinstance(det.get("flagged_files"), list) else 1
         return {
             "total_events": total_events,
             "distinct_devices": distinct_devices,
+            "flagged_files": flagged_files,
             "by_severity": {str(r["sev"]): int(r["cnt"]) for r in sev_rows},
             "by_event_type": {str(r["event_type"]): int(r["cnt"]) for r in type_rows},
         }
+
+    def list_device_summary_events(self) -> builtins.list[DeviceEvent]:
+        """Return per-device latest and verdict-relevant events across all devices (bounded in SQL)."""
+        with sqlite_connection(self.database_path) as connection:
+            rows = connection.execute(
+                """
+                WITH ranked AS (
+                    SELECT id, time, device_id, source, severity, event_type, details,
+                           ROW_NUMBER() OVER (PARTITION BY device_id ORDER BY time DESC, rowid DESC) AS rn_dev,
+                           ROW_NUMBER() OVER (PARTITION BY device_id, event_type ORDER BY time DESC, rowid DESC) AS rn_type
+                    FROM events
+                )
+                SELECT id, time, device_id, source, severity, event_type, details
+                FROM ranked
+                WHERE rn_dev = 1
+                   OR (rn_type = 1 AND event_type IN (
+                       'device.connected', 'device.disconnected', 'device.allowed', 'policy.allowed',
+                       'device.blocked', 'device.spoofed_identity', 'device.attack_hardware',
+                       'hid.injection_detected', 'policy.violation', 'device.suspicious', 'scan.completed'
+                   ))
+                ORDER BY time DESC, id DESC
+                """
+            ).fetchall()
+        return [self._row_to_event(row) for row in rows]
 
     def add_many(
         self,
@@ -1241,9 +1301,13 @@ class DatabaseBackupManager:
             raise InvalidBackupError(f"Backup '{name}' is not readable") from exc
         if len(header) < 100 or not header.startswith(SQLITE_HEADER):
             raise InvalidBackupError(f"Backup '{name}' is not a SQLite database")
-        wal = Path(f"{source}-wal")
-        if wal.exists() and wal.stat().st_size > 0:
-            raise InvalidBackupError(f"Backup '{name}' has an uncheckpointed WAL sidecar and is incomplete")
+        for suffix, label in (("-wal", "uncheckpointed WAL sidecar"), ("-journal", "uncheckpointed rollback journal sidecar")):
+            sidecar = Path(f"{source}{suffix}")
+            try:
+                if sidecar.exists() and sidecar.stat().st_size > 0:
+                    raise InvalidBackupError(f"Backup '{name}' has an {label} and is incomplete")
+            except OSError as exc:
+                raise InvalidBackupError(f"Backup '{name}' has an unreadable {suffix} sidecar") from exc
 
         try:
             with closing(self._connect_readonly(source)) as conn:

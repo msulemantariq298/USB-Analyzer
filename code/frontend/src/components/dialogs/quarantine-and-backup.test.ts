@@ -28,6 +28,15 @@ describe("quarantine restore helpers (C5 & AUD-SEC-002)", () => {
     expect(validateRestoreTargetDir("Recovered")).toMatch(/absolute/);
     expect(validateRestoreTargetDir("E:\\safe/mixed")).toMatch(/mix/);
     expect(validateRestoreTargetDir("E:\\safe\\..\\Windows")).toMatch(/\.\./);
+    expect(validateRestoreTargetDir("E:\\safe\\trailingdot.")).toMatch(/dot or trailing space/i);
+    expect(validateRestoreTargetDir("E:\\safe\\trailingdot.\\sub")).toMatch(
+      /dot or trailing space/i,
+    );
+    expect(validateRestoreTargetDir("E:\\safe\\trailingspace \\sub")).toMatch(
+      /dot or trailing space/i,
+    );
+    expect(validateRestoreTargetDir("/foo/bar", "windows")).toMatch(/Windows drive/i);
+    expect(validateRestoreTargetDir("E:\\Recovered", "windows")).toBeNull();
   });
 
   it("asks for a destination on 409 target_dir and maps other codes", () => {

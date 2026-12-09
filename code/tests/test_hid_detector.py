@@ -1,3 +1,5 @@
+import os
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -383,17 +385,15 @@ def test_linux_evdev_backend_hotplug_discovery():
     assert backend.get_status()["status"] == "INACTIVE"
 
 
+@pytest.mark.live_hardware
+@pytest.mark.skipif(
+    sys.platform != "win32" or os.environ.get("USB_ANALYZER_LIVE_HID_TESTS") != "1",
+    reason=(
+        "Windows Raw Input live HID test requires Windows and "
+        "USB_ANALYZER_LIVE_HID_TESTS=1"
+    ),
+)
 def test_windows_raw_input_backend_live_start_stop():
-    import os
-    import sys
-
-    if sys.platform != "win32":
-        pytest.skip("Windows Raw Input backend only exists on Windows")
-    if os.environ.get("USB_ANALYZER_LIVE_HID_TESTS") != "1":
-        pytest.skip(
-            "Live Raw Input test is opt-in (USB_ANALYZER_LIVE_HID_TESTS=1): it registers a sink on the "
-            "operator's real desktop keyboard (observe-only, RIDEV_INPUTSINK, never blocks input)"
-        )
     from usb_analyzer.hid_detector.detector import WindowsRawInputBackend
 
     backend = WindowsRawInputBackend()

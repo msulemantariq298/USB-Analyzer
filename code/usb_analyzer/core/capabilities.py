@@ -269,12 +269,9 @@ def _monitor_hint(liveness: MonitorLiveness | None) -> str:
 
 
 def _find_pnputil_path() -> str | None:
-    which_hit = shutil.which("pnputil")
-    if which_hit:
-        return which_hit
-    system_root = Path(os.environ.get("SYSTEMROOT", r"C:\Windows"))
-    candidate = system_root / "System32" / "pnputil.exe"
-    return str(candidate) if candidate.is_file() else None
+    from usb_analyzer.core.win32_ctypes import resolve_system32_executable
+
+    return resolve_system32_executable("pnputil")
 
 
 _INVENTORY_DEGRADED = frozenset({"partial", "fallback_used"})
@@ -1098,17 +1095,19 @@ def _probe_antivirus(
     )
 
 
-def _readonly_sqlite_uri(path: Path) -> str:
+def _readonly_sqlite_uri(path: Path, *, allow_immutable: bool = False) -> str:
     uri = f"{path.resolve().as_uri()}?mode=ro"
-    wal_path = Path(f"{path}-wal")
-    if not wal_path.exists():
-        try:
-            with open(path, "rb") as handle:
-                header = handle.read(20)
-            if len(header) >= 20 and (header[18] == 2 or header[19] == 2):
-                uri += "&immutable=1"
-        except OSError:
-            pass
+    if allow_immutable:
+        wal_path = Path(f"{path}-wal")
+        shm_path = Path(f"{path}-shm")
+        if not wal_path.exists() and not shm_path.exists():
+            try:
+                with open(path, "rb") as handle:
+                    header = handle.read(20)
+                if len(header) >= 20 and (header[18] == 2 or header[19] == 2):
+                    uri += "&immutable=1"
+            except OSError:
+                pass
     return uri
 
 
@@ -1185,7 +1184,9 @@ def _probe_database_health(
 
 
 def _count_spooled_events_readonly(spool_db: Path) -> int:
-    with closing(sqlite3.connect(_readonly_sqlite_uri(spool_db), uri=True, timeout=2.0)) as conn:
+    with closing(
+        sqlite3.connect(_readonly_sqlite_uri(spool_db, allow_immutable=True), uri=True, timeout=2.0)
+    ) as conn:
         table = conn.execute(
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name='spooled_events'"
         ).fetchone()

@@ -99,6 +99,11 @@ def test_stop_service_and_status_cli_json(
     monkeypatch.setattr(service, "is_pid_running", lambda pid: pid in (55501, 55502))
     monkeypatch.setattr(
         service,
+        "_is_verified_usb_analyzer_pid",
+        lambda pid, _ct=None: pid in (55501, 55502),
+    )
+    monkeypatch.setattr(
+        service,
         "_terminate_pid_tree",
         lambda pid, timeout_seconds=3.0: terminated.append(pid) or True,
     )

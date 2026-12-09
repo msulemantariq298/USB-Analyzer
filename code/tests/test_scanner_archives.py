@@ -162,3 +162,15 @@ def test_tar_gz_member_is_scanned(tmp_path: Path) -> None:
     finding = _scan_one(tmp_path, "bundle.tar.gz", buf.getvalue())
     assert any(m["rule"] == "PowerShell_Download_Cradle" for m in finding.yara_matches)
     assert finding.classification == "suspicious"
+
+
+def test_zip64_locator_corrupt_bounds_does_not_crash(tmp_path: Path) -> None:
+    good = bytearray(_zip({"a.txt": b"hello world"}))
+    eocd = good.rfind(b"PK\x05\x06")
+    assert eocd != -1
+    # Insert a forged ZIP64 EOCD locator pointing far beyond file bounds right before EOCD
+    forged_loc = b"PK\x06\x07" + b"\xff" * 16
+    malformed = bytes(good[:eocd]) + forged_loc + bytes(good[eocd:])
+    finding = _scan_one(tmp_path, "zip64_oob.zip", malformed)
+    assert finding.classification in ("unable_to_scan", "partially_scanned", "clean", "suspicious")
+    assert not any("unexpected" in n.lower() for n in finding.scan_notes)

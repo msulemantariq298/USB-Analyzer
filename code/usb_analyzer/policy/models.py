@@ -1,3 +1,4 @@
+import re
 from datetime import UTC, datetime
 from enum import StrEnum
 from typing import Any
@@ -79,6 +80,17 @@ def _normalize_identifier(value: str | None) -> str:
     return value.strip() if value else ""
 
 
+def _normalize_serial_for_rule_match(value: str | None, *, strip_usbstor_lun: bool = True) -> str:
+    if not value:
+        return ""
+    cleaned = value.strip()
+    if strip_usbstor_lun:
+        amp_parts = cleaned.split("&")
+        if len(amp_parts) == 2 and amp_parts[1].isdigit():
+            cleaned = amp_parts[0]
+    return re.sub(r"[\s_]+", "_", cleaned).casefold()
+
+
 class WhitelistEntry(BaseModel):
     """An authorized USB device entry in the whitelist."""
 
@@ -109,8 +121,10 @@ class WhitelistEntry(BaseModel):
 
         rule_serial = _normalize_identifier(self.serial_number)
         if rule_serial:
-            dev_serial = _normalize_identifier(serial_number)
-            if not dev_serial or rule_serial.casefold() != dev_serial.casefold():
+            strip_lun = not device_id or device_id.strip().upper().startswith("USBSTOR\\")
+            norm_rule_serial = _normalize_serial_for_rule_match(rule_serial, strip_usbstor_lun=strip_lun)
+            norm_dev_serial = _normalize_serial_for_rule_match(serial_number, strip_usbstor_lun=strip_lun)
+            if not norm_dev_serial or norm_rule_serial != norm_dev_serial:
                 return False
             matched_criteria += 1
 

@@ -1319,8 +1319,16 @@ export function InspectionSection({
                   <span>
                     {integrity
                       ? integrity.valid
-                        ? `Event Hash Chain Valid · ${integrity.checked_count} event(s) · Head ${integrity.head_hash.slice(0, 12)}...`
-                        : `Hash Chain Tamper Alert · ${integrity.broken_ids.length} broken link(s)`
+                        ? `Event Hash Chain Valid · ${integrity.checked_count} event(s)${
+                            integrity.anchored_gaps
+                              ? ` · ${integrity.anchored_gaps} anchored gap(s)`
+                              : ""
+                          } · Head ${integrity.head_hash.slice(0, 12)}...`
+                        : `Hash Chain Tamper Alert · ${integrity.broken_ids.length} broken link(s)${
+                            integrity.first_broken_id ? ` · First ${integrity.first_broken_id}` : ""
+                          }${
+                            integrity.errors?.length ? ` · ${integrity.errors.length} error(s)` : ""
+                          }`
                       : "Event Hash Chain Not Yet Checked"}
                   </span>
                 </span>

@@ -48,7 +48,13 @@ def test_eicar_in_middle_of_20mib_file_is_confirmed_with_complete_coverage(tmp_p
     res = scan_path(tmp_path, signature_engine=SignatureEngine(), limits=_limits())
     finding = res.files[0]
     if finding.classification == "unable_to_scan":
-        pytest.skip("host antivirus blocked reading the synthetic test file")
+        if any(
+            marker in note
+            for note in finding.scan_notes
+            for marker in ("PermissionError", "WinError 5", "WinError 225", "Access is denied")
+        ):
+            pytest.skip("host antivirus blocked reading the synthetic test file (PermissionError)")
+        pytest.fail(f"Unexpected unable_to_scan without host AV PermissionError: {finding.scan_notes!r}")
     assert finding.classification == "confirmed_malicious"
     assert finding.coverage["method"] == "sliding_window"
     assert finding.coverage["complete"] is True
@@ -116,7 +122,13 @@ def test_benign_pe_with_common_imports_is_not_confirmed_malicious(tmp_path: Path
     (tmp_path / "tool.exe").write_bytes(_minimal_pe(imports * 20))
     finding = scan_path(tmp_path, signature_engine=SignatureEngine(), limits=_limits()).files[0]
     if finding.classification == "unable_to_scan":
-        pytest.skip("host antivirus blocked reading the synthetic PE")
+        if any(
+            marker in note
+            for note in finding.scan_notes
+            for marker in ("PermissionError", "WinError 5", "WinError 225", "Access is denied")
+        ):
+            pytest.skip("host antivirus blocked reading the synthetic PE (PermissionError)")
+        pytest.fail(f"Unexpected unable_to_scan without host AV PermissionError: {finding.scan_notes!r}")
     assert finding.classification != "confirmed_malicious"
     assert finding.risk_score < 80
     assert finding.classification in ("untrusted", "suspicious")

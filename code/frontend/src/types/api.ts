@@ -220,6 +220,9 @@ export interface EventsIntegrityResponse {
   checked_count: number;
   broken_ids: string[];
   head_hash: string;
+  anchored_gaps?: number;
+  errors?: Array<Record<string, unknown>>;
+  first_broken_id?: string | null;
 }
 
 export interface RiskFactor {
@@ -466,6 +469,15 @@ export interface DatabaseBackupItem {
   integrity: string;
 }
 
+export interface QuarantineReconciliationReport {
+  checked?: number;
+  resolved?: Array<Record<string, unknown>>;
+  missing_artifacts?: Array<Record<string, unknown>>;
+  stale_vault_copies?: Array<Record<string, unknown>>;
+  orphan_vault_files?: string[];
+  errors?: Array<Record<string, unknown>>;
+}
+
 export interface DatabaseRestoreResponse {
   status: string;
   restored_from: string;
@@ -475,7 +487,7 @@ export interface DatabaseRestoreResponse {
   safety_backup?: string | null;
   source_schema_version?: number | null;
   migrated?: boolean | null;
-  quarantine_reconciliation?: Record<string, unknown> | null;
+  quarantine_reconciliation?: QuarantineReconciliationReport | null;
   chain_valid?: boolean;
   broken_event_ids?: string[];
   anchored_gaps?: number;

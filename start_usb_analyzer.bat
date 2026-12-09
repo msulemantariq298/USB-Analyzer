@@ -19,24 +19,38 @@ if /i "%USB_ANALYZER_LAYOUT_DATA%"=="explicit" if not defined USB_ANALYZER_DATA_
 rem Installed copies live under Program Files: bytecode is precompiled, never written at runtime.
 if defined USB_ANALYZER_LAYOUT_MODE set "PYTHONDONTWRITEBYTECODE=1"
 
-rem 1. Locate Python virtual environment (prefer code\.venv, fall back to root venv or .venv)
+rem 1. Set PYTHONPATH=code first so venv probes can verify usb_analyzer.service imports cleanly
+if defined PYTHONPATH goto :pythonpath_append
+set "PYTHONPATH=%UA_ROOT%code"
+goto :pythonpath_done
+:pythonpath_append
+set "PYTHONPATH=%UA_ROOT%code;%PYTHONPATH%"
+:pythonpath_done
+
+rem 2. Locate a healthy 64-bit Python 3.11+ venv with dependencies installed (prefer code\.venv, then root venv or .venv)
 set "PYTHON_EXE="
-if exist "%UA_ROOT%code\.venv\Scripts\python.exe" set "PYTHON_EXE=%UA_ROOT%code\.venv\Scripts\python.exe"
-if not defined PYTHON_EXE if exist "%UA_ROOT%venv\Scripts\python.exe" set "PYTHON_EXE=%UA_ROOT%venv\Scripts\python.exe"
-if not defined PYTHON_EXE if exist "%UA_ROOT%.venv\Scripts\python.exe" set "PYTHON_EXE=%UA_ROOT%.venv\Scripts\python.exe"
+for %%D in ("%UA_ROOT%code\.venv\Scripts\python.exe" "%UA_ROOT%venv\Scripts\python.exe" "%UA_ROOT%.venv\Scripts\python.exe") do (
+    if not defined PYTHON_EXE if exist "%%~fD" (
+        "%%~fD" -c "import sys, struct, httpx, fastapi, yara_x, psutil, usb_analyzer.service; sys.exit(0 if sys.version_info >= (3, 11) and struct.calcsize('P') == 8 else 1)" >nul 2>&1
+        if not errorlevel 1 set "PYTHON_EXE=%%~fD"
+    )
+)
 if defined PYTHON_EXE goto :have_python
 
-rem First-run convenience: automatically run setup when no virtual environment exists yet.
+rem First-run convenience: automatically run setup when no working virtual environment exists yet.
 if not defined USB_ANALYZER_LAYOUT_MODE if exist "%UA_ROOT%setup.bat" (
-    echo [*] First-time launch: no virtual environment found; running setup.bat...
+    echo [*] First-time launch: no complete virtual environment found; running setup.bat...
     call "%UA_ROOT%setup.bat"
-    if exist "%UA_ROOT%code\.venv\Scripts\python.exe" set "PYTHON_EXE=%UA_ROOT%code\.venv\Scripts\python.exe"
-    if not defined PYTHON_EXE if exist "%UA_ROOT%venv\Scripts\python.exe" set "PYTHON_EXE=%UA_ROOT%venv\Scripts\python.exe"
-    if not defined PYTHON_EXE if exist "%UA_ROOT%.venv\Scripts\python.exe" set "PYTHON_EXE=%UA_ROOT%.venv\Scripts\python.exe"
+    for %%D in ("%UA_ROOT%code\.venv\Scripts\python.exe" "%UA_ROOT%venv\Scripts\python.exe" "%UA_ROOT%.venv\Scripts\python.exe") do (
+        if not defined PYTHON_EXE if exist "%%~fD" (
+            "%%~fD" -c "import sys, struct, httpx, fastapi, yara_x, psutil, usb_analyzer.service; sys.exit(0 if sys.version_info >= (3, 11) and struct.calcsize('P') == 8 else 1)" >nul 2>&1
+            if not errorlevel 1 set "PYTHON_EXE=%%~fD"
+        )
+    )
     if defined PYTHON_EXE goto :have_python
 )
-echo [ERROR] Python virtual environment not found.
-echo         Checked:
+echo [ERROR] Healthy Python virtual environment not found.
+echo         Checked (must be 64-bit Python 3.11+ with dependencies installed):
 echo           - "%UA_ROOT%code\.venv\Scripts\python.exe"
 echo           - "%UA_ROOT%venv\Scripts\python.exe"
 echo           - "%UA_ROOT%.venv\Scripts\python.exe"
@@ -47,18 +61,6 @@ echo   or: cd code ^&^& uv sync --extra dev
 exit /b 1
 
 :have_python
-if defined PYTHONPATH goto :pythonpath_append
-set "PYTHONPATH=%UA_ROOT%code"
-goto :pythonpath_done
-:pythonpath_append
-set "PYTHONPATH=%UA_ROOT%code;%PYTHONPATH%"
-:pythonpath_done
-
-"%PYTHON_EXE%" -c "import sys, struct; sys.exit(0 if sys.version_info >= (3, 11) and struct.calcsize('P') == 8 else 1)"
-if errorlevel 1 (
-    echo [ERROR] "%PYTHON_EXE%" is not a 64-bit Python 3.11+ interpreter. Recreate the virtual environment.
-    exit /b 1
-)
 
 rem 2. Verify prebuilt frontend dist/index.html exists (build only if missing and npm is installed)
 set "DIST_INDEX=%UA_ROOT%code\usb_analyzer\api\static\dist\index.html"
@@ -136,8 +138,14 @@ if errorlevel 1 goto :show_logs_fail
 rem Under Scheduled Tasks the tasks own the processes, so `open` must never spawn its own.
 set "OPEN_ARGS="
 if /i "%USB_ANALYZER_LAYOUT_MODE%"=="scheduled-tasks" set "OPEN_ARGS=--no-start"
-if "%OPEN_DASHBOARD%"=="1" "%PYTHON_EXE%" -m usb_analyzer.service open %OPEN_ARGS%
-exit /b %errorlevel%
+if "%OPEN_DASHBOARD%"=="1" (
+    "%PYTHON_EXE%" -m usb_analyzer.service open %OPEN_ARGS%
+    if errorlevel 1 (
+        echo [WARN] Automatic browser launch returned an error; run `"%PYTHON_EXE%" -m usb_analyzer.service launch-url` for a sign-in URL.
+        exit /b 1
+    )
+)
+exit /b 0
 
 :show_logs_fail
 echo.

@@ -216,7 +216,7 @@ begin
     LogFile := SetupLogPath('usb-analyzer-postinstall.log');
     DeleteFile(LogFile);
     WizardForm.StatusLabel.Caption := 'Configuring USB Analyzer (virtual environment, database, health checks)...';
-    Params := '-AppDir "' + ExpandConstant('{app}') + '" -PolicyMode balanced -LogPath "' + LogFile + '"';
+    Params := '-AppDir "' + ExpandConstant('{app}') + '" -PolicyMode balanced -PreserveConfig -LogPath "' + LogFile + '"';
     if WizardIsTaskSelected('installtasks') then
       Params := Params + ' -RegisterTasks';
     if (not RunPowerShellScript(ExpandConstant('{app}\deploy\windows\post_install.ps1'), Params, ResultCode)) or (ResultCode <> 0) then

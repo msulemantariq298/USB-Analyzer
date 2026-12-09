@@ -8,7 +8,21 @@ type checking clean across Linux/macOS and Windows without unused ignores.
 from __future__ import annotations
 
 import ctypes
+import os
+import shutil
+from pathlib import Path
 from typing import Any
+
+
+def resolve_system32_executable(name: str) -> str | None:
+    """Resolve a Windows system binary from ``%SYSTEMROOT%\\System32`` before searching PATH."""
+    if os.name == "nt":
+        exe = name if name.lower().endswith(".exe") else f"{name}.exe"
+        system_root = Path(os.environ.get("SYSTEMROOT", r"C:\Windows"))
+        candidate = system_root / "System32" / exe
+        if candidate.is_file():
+            return str(candidate)
+    return shutil.which(name)
 
 
 def load_windll(name: str, *, use_last_error: bool = True) -> Any:

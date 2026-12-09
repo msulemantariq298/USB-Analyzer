@@ -62,7 +62,14 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.quick:
-        return 0 if deploy_helpers._fetch_health(health_url, timeout=2.0) is not None else 1
+        if deploy_helpers._fetch_health(health_url, timeout=2.0) is None:
+            return 1
+        heartbeat = deploy_helpers._read_heartbeat(cfg.database_path)
+        if deploy_helpers.heartbeat_is_fresh(heartbeat, max_age=30.0):
+            return 0
+        from usb_analyzer.service import get_service_status
+
+        return 0 if get_service_status(settings=cfg).get("monitor_active") else 1
 
     if args.expect_stopped:
         from usb_analyzer.service import get_service_status

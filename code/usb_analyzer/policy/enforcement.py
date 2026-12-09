@@ -171,11 +171,15 @@ def is_valid_windows_usb_device_id(device_id: str) -> bool:
     return upper.startswith("USBSTOR\\")
 
 
-def _is_canonical_usb_parent(device_id: str | None) -> bool:
+def is_canonical_usb_parent(device_id: str | None) -> bool:
+    """Return True if ``device_id`` is already a canonical physical USB parent instance ID."""
     if not device_id or not is_valid_windows_usb_device_id(device_id):
         return False
     upper = device_id.strip().upper()
     return upper.startswith("USB\\") and "&MI_" not in upper
+
+
+_is_canonical_usb_parent = is_canonical_usb_parent
 
 
 def _live_usb_parent_lookup(device_id: str) -> str | None:
@@ -318,7 +322,9 @@ class WindowsPnpUtilBlocker:
         return _probe_cfgmgr32_status(device_id)
 
     def _pnputil_executable(self) -> str:
-        return shutil.which("pnputil") or "pnputil"
+        from usb_analyzer.core.win32_ctypes import resolve_system32_executable
+
+        return resolve_system32_executable("pnputil") or "pnputil"
 
     def _verify_device_state(self, device_id: str, *, expect_disabled: bool) -> tuple[bool | None, str | None]:
         """Verify post-command state. Returns (True=confirmed, False=contradicted, None=unknown, detail)."""
