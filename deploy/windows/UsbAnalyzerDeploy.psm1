@@ -447,10 +447,97 @@ function Write-UALayoutFile {
     if ($DataMode -eq "explicit") {
         $lines += "set `"USB_ANALYZER_LAYOUT_DATA_DIR=$(& $escape $DataDir)`""
     }
+    if ($Mode -eq "scheduled-tasks") {
+        $lines += 'set "USB_ANALYZER_SERVICE_MANAGED=true"'
+    } else {
+        $lines += 'set "USB_ANALYZER_SERVICE_MANAGED=false"'
+    }
     $target = Join-Path $AppDir $script:UALayoutFileName
     # cmd.exe reads batch files in the OEM code page; ASCII-safe content written as ASCII.
     Set-Content -LiteralPath $target -Value $lines -Encoding ASCII
     return $target
+}
+
+function Save-UATaskXmlSnapshots {
+    <#
+    Export existing USB Analyzer Scheduled Task XML definitions via `schtasks /Query /XML`
+    into $DestinationDir\<TaskName>.xml (UTF-16 matching the XML encoding declaration).
+    Returns the array of task names that existed and were exported.
+    #>
+    param(
+        [Parameter(Mandatory = $true)][string]$DestinationDir,
+        [string]$LogPath,
+        [string]$SchtasksExe = "schtasks.exe"
+    )
+    New-Item -ItemType Directory -Path $DestinationDir -Force | Out-Null
+    $saved = New-Object System.Collections.Generic.List[string]
+    foreach ($taskName in $script:UATaskNames) {
+        $previous = $ErrorActionPreference
+        $ErrorActionPreference = "Continue"
+        try {
+            $xmlLines = & $SchtasksExe /Query /TN $taskName /XML ONE 2>$null
+            $code = $LASTEXITCODE
+        } finally {
+            $ErrorActionPreference = $previous
+        }
+        if ($code -eq 0 -and $xmlLines) {
+            $xmlPath = Join-Path $DestinationDir "$taskName.xml"
+            ($xmlLines -join [Environment]::NewLine) | Set-Content -LiteralPath $xmlPath -Encoding Unicode
+            $saved.Add($taskName)
+            Write-UALog -LogPath $LogPath -Message "[+] Saved Scheduled Task XML snapshot: $xmlPath"
+        }
+    }
+    return $saved.ToArray()
+}
+
+function Restore-UATaskXmlSnapshots {
+    <#
+    Restore Scheduled Tasks from $SnapshotDir\<TaskName>.xml using `schtasks /Create /XML /F`.
+    Any USB Analyzer task not present in $ExpectedTaskNames is deleted so half-upgraded
+    or newly added tasks are not left behind on rollback.
+    #>
+    param(
+        [string]$SnapshotDir,
+        [string[]]$ExpectedTaskNames = @(),
+        [string]$LogPath,
+        [string]$SchtasksExe = "schtasks.exe"
+    )
+    $restored = New-Object System.Collections.Generic.List[string]
+    foreach ($taskName in $script:UATaskNames) {
+        $xmlPath = if ($SnapshotDir) { Join-Path $SnapshotDir "$taskName.xml" } else { $null }
+        if (($ExpectedTaskNames -contains $taskName) -and $xmlPath -and (Test-Path -LiteralPath $xmlPath -PathType Leaf)) {
+            $previous = $ErrorActionPreference
+            $ErrorActionPreference = "Continue"
+            try {
+                $out = & $SchtasksExe /Create /TN $taskName /XML $xmlPath /F 2>&1 | ForEach-Object { "$_" }
+                $code = $LASTEXITCODE
+            } finally {
+                $ErrorActionPreference = $previous
+            }
+            if ($code -eq 0) {
+                $restored.Add($taskName)
+                Write-UALog -LogPath $LogPath -Message "[ROLLBACK] Restored Scheduled Task '$taskName' from XML snapshot."
+            } else {
+                Write-UALog -LogPath $LogPath -Message "[WARN] Could not restore Scheduled Task '$taskName' from ${xmlPath}: $($out -join ' ')"
+            }
+        } elseif ($ExpectedTaskNames -notcontains $taskName) {
+            $previous = $ErrorActionPreference
+            $ErrorActionPreference = "Continue"
+            try {
+                & $SchtasksExe /Query /TN $taskName 2>$null | Out-Null
+                $existsCode = $LASTEXITCODE
+                if ($existsCode -eq 0) {
+                    & $SchtasksExe /Delete /TN $taskName /F 2>$null | Out-Null
+                    if ($LASTEXITCODE -eq 0) {
+                        Write-UALog -LogPath $LogPath -Message "[ROLLBACK] Removed newly added Scheduled Task '$taskName'."
+                    }
+                }
+            } finally {
+                $ErrorActionPreference = $previous
+            }
+        }
+    }
+    return $restored.ToArray()
 }
 
 function Invoke-UAMigrationPreflight {
@@ -472,7 +559,7 @@ store = EventStore(cfg.database_path)
 ok, integrity = store.integrity_check()
 version = store.get_schema_version()
 print(f"[PREFLIGHT] database={cfg.database_path} schema_version={version} integrity={integrity}")
-if not ok or version < 3:
+if not ok or version < 4:
     sys.exit(2)
 '@
     $previous = $ErrorActionPreference

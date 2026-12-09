@@ -611,11 +611,11 @@ def test_linux_monitor_startup_and_teardown_contract(
     # Signal handler helper works cleanly and restores original handlers
     test_stop = threading.Event()
     prev = linux_mon._install_signal_handlers(test_stop)
-    if signal.SIGINT in prev:
-        handler = signal.getsignal(signal.SIGINT)
-        if callable(handler):
-            handler(signal.SIGINT, None)
-            assert test_stop.is_set()
+    assert signal.SIGINT in prev
+    handler = signal.getsignal(signal.SIGINT)
+    assert callable(handler)
+    handler(signal.SIGINT, None)
+    assert test_stop.is_set()
     linux_mon._restore_signal_handlers(prev)
 
     monkeypatch.setattr(sys, "argv", ["linux_monitor", "--interval", "0.25"])
@@ -724,7 +724,7 @@ def test_win32_ctypes_helpers_cross_platform(monkeypatch: pytest.MonkeyPatch) ->
         SimpleNamespace(),
     )
     assert get_last_win32_error() == 0
-    with pytest.raises(OSError):
+    with pytest.raises(OSError, match=r"WinDLL is unavailable.*kernel32"):
         load_windll("kernel32")
 
     # Simulate Windows ctypes where WinDLL and get_last_error exist.

@@ -162,3 +162,35 @@ def test_quarantine_and_restore_work_with_no_mounted_volume(tmp_path: Path, monk
         f"/api/v1/quarantine/{rec['id']}/restore", json={"target_dir": str(dest)}, headers=_headers()
     )
     assert resp.status_code == 409
+
+
+def test_restore_rejects_broken_event_chain_by_default_and_allows_override() -> None:
+    client = TestClient(api_main.app)
+    api_main.event_store.clear()
+    ev = DeviceEvent(device_id="usb:chain", source="test", event_type="device.connected")
+    api_main.event_store.add(ev)
+    backup_path = DatabaseBackupManager(_live()).create_backup(_backups() / "tampered_api.db")
+    with closing(sqlite3.connect(backup_path)) as conn:
+        conn.execute("UPDATE events SET severity = 'critical' WHERE id = ?", (str(ev.id),))
+        conn.commit()
+
+    before = _events_snapshot()
+    rejected = client.post(
+        "/api/v1/database/restore",
+        json={"filename": "tampered_api.db"},
+        headers=_headers(),
+    )
+    assert rejected.status_code == 422, rejected.text
+    assert _events_snapshot() == before
+
+    forced = client.post(
+        "/api/v1/database/restore",
+        json={"filename": "tampered_api.db", "allow_broken_chain": True},
+        headers=_headers(),
+    )
+    assert forced.status_code == 200, forced.text
+    fdata = forced.json()
+    assert fdata["chain_valid"] is False
+    assert fdata["integrity"] == "chain_invalid"
+    assert fdata["broken_event_ids"] == [str(ev.id)]
+    assert fdata["anchored_gaps"] == 0

@@ -381,3 +381,36 @@ def test_linux_evdev_counts_fall_back_to_the_filesystem(
     hid = _collect(_cfg(tmp_path), monitor_active=True).hid_monitoring
     assert hid.metadata["input_event_nodes"] == 2 and hid.metadata["input_event_nodes_readable"] == 1
     assert hid.status == S.DEGRADED and hid.per_device_attribution is False
+
+
+def test_capabilities_probe_is_strictly_read_only(tmp_path: Path, windows_host: None) -> None:
+    root = tmp_path / "ro_probe"
+    root.mkdir()
+    cfg = Settings(
+        data_dir=root,
+        database_path=root / "usb_analyzer.db",
+        quarantine_dir=root / "quarantine",
+        log_dir=root / "logs",
+        spool_dir=root / "spool",
+        auth_token_path=root / ".api_token",
+        enforcement_dry_run=False,
+    )
+
+    caps = cap.collect_system_capabilities(settings=cfg, policy_mode="enforce", monitor_active=False)
+    assert not cfg.quarantine_dir.exists()
+    assert not cfg.spool_dir.exists()
+    assert not cfg.database_path.exists()
+    assert caps.quarantine.status == S.ACTIVE
+    assert caps.event_queue_health.spooled_events == 0
+
+    from usb_analyzer.core.events import DeviceEvent
+    from usb_analyzer.core.spool import OfflineEventSpool
+
+    spool = OfflineEventSpool(cfg.spool_dir)
+    spool.enqueue(DeviceEvent(device_id=r"USB\VID_1234&PID_5678\SP1", source="monitor", event_type="device.connected"))
+    before_files = sorted(p.name for p in cfg.spool_dir.iterdir())
+    caps2 = cap.collect_system_capabilities(settings=cfg, policy_mode="enforce", monitor_active=False)
+    after_files = sorted(p.name for p in cfg.spool_dir.iterdir())
+    assert caps2.event_queue_health.spooled_events == 1
+    assert caps2.event_queue_health.status == S.DEGRADED
+    assert after_files == before_files

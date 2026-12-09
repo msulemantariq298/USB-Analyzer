@@ -4,9 +4,12 @@ from __future__ import annotations
 
 import ctypes
 import importlib.util
+import json
 import os
 import shutil
+import sqlite3
 import sys
+from contextlib import closing, suppress
 from enum import StrEnum
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -17,6 +20,7 @@ from usb_analyzer.core.config import Settings, get_settings
 from usb_analyzer.core.database import DatabaseBackupManager, EventStore
 from usb_analyzer.core.migrations import SCHEMA_VERSION
 from usb_analyzer.core.process_lifecycle import (
+    HEARTBEAT_KEY,
     MONITOR_ABSENT,
     MONITOR_RUNNING,
     MONITOR_STALLED,
@@ -26,7 +30,6 @@ from usb_analyzer.core.process_lifecycle import (
     is_heartbeat_fresh,
     read_monitor_heartbeat,
 )
-from usb_analyzer.core.spool import OfflineEventSpool
 from usb_analyzer.storage_scanner.analyzer import probe_antivirus_capabilities
 from usb_analyzer.storage_scanner.signatures import SignatureEngine
 
@@ -174,6 +177,30 @@ def _is_heartbeat_fresh(
     return is_heartbeat_fresh(heartbeat, max_age_seconds=float(limit), pid_alive=is_pid_running)
 
 
+def _read_pid_file_once(pid_file: Path) -> tuple[int | None, float | None]:
+    """Read ``monitor_pid`` and its recorded ``create_time`` in a single JSON read."""
+    if not pid_file.is_file():
+        return None, None
+    try:
+        data = json.loads(pid_file.read_text(encoding="utf-8"))
+    except (OSError, ValueError, TypeError):
+        return None, None
+    if not isinstance(data, dict):
+        return None, None
+    raw_pid = data.get("monitor_pid")
+    mon_pid: int | None = None
+    if not isinstance(raw_pid, bool):
+        if isinstance(raw_pid, int) and raw_pid > 0:
+            mon_pid = raw_pid
+        elif isinstance(raw_pid, str) and raw_pid.strip().isdigit():
+            parsed = int(raw_pid.strip())
+            if parsed > 0:
+                mon_pid = parsed
+    raw_ct = (data.get("create_times") or {}).get("monitor_pid") if isinstance(data.get("create_times"), dict) else None
+    create_time = float(raw_ct) if isinstance(raw_ct, (int, float)) and not isinstance(raw_ct, bool) and raw_ct > 0 else None
+    return mon_pid, create_time
+
+
 def _assess_monitor_liveness(
     settings: Settings,
     *,
@@ -196,15 +223,27 @@ def _assess_monitor_liveness(
     from usb_analyzer import service
 
     pid_file = service.get_pid_file(settings)
-    stored = service.get_stored_pids(pid_file)
-    times = service.get_stored_create_times(pid_file)
-    mon_pid = stored.get("monitor_pid")
+    mon_pid, expected_ct = _read_pid_file_once(pid_file)
+    pid_cache: dict[int, bool] = {}
+
+    def _pid_alive_cached(pid: int) -> bool:
+        cached = pid_cache.get(pid)
+        if cached is not None:
+            return cached
+        alive = bool(service.is_pid_running(pid))
+        pid_cache[pid] = alive
+        return alive
+
+    tracked_alive = False
+    if mon_pid is not None and _pid_alive_cached(mon_pid):
+        tracked_alive = service.create_time_matches(mon_pid, expected_ct)
+
     return assess_monitor(
         settings,
         heartbeat=heartbeat,
         tracked_pid=mon_pid,
-        tracked_pid_alive=service._tracked_pid_alive(mon_pid, times.get("monitor_pid")),
-        pid_alive=service.is_pid_running,
+        tracked_pid_alive=tracked_alive,
+        pid_alive=_pid_alive_cached,
     )
 
 
@@ -956,8 +995,20 @@ def _probe_quarantine(settings: Settings, *, policy_mode: str) -> CapabilityItem
     qdir = settings.quarantine_dir
     mechanism = "Reversible QuarantineVault (O_EXCL + SHA-256 verification)"
     try:
-        qdir.mkdir(parents=True, exist_ok=True)
-        writable = qdir.is_dir() and os.access(qdir, os.W_OK | os.R_OK)
+        if qdir.exists():
+            if not qdir.is_dir():
+                return CapabilityItem(
+                    name="Quarantine Vault",
+                    status=CapabilityState.ERROR,
+                    mechanism=mechanism,
+                    detail=f"Quarantine path '{qdir}' exists and is not a directory.",
+                    verified=False,
+                    metadata={"quarantine_dir": str(qdir), "exists": True},
+                )
+            writable = os.access(qdir, os.W_OK | os.R_OK)
+        else:
+            ancestor = next((p for p in qdir.parents if p.exists()), None)
+            writable = ancestor is not None and ancestor.is_dir() and os.access(ancestor, os.W_OK | os.R_OK)
     except OSError as exc:
         return CapabilityItem(
             name="Quarantine Vault",
@@ -1047,13 +1098,59 @@ def _probe_antivirus(
     )
 
 
-def _probe_database_health(settings: Settings, event_store: EventStore | None) -> DatabaseHealthCapability:
+def _readonly_sqlite_uri(path: Path) -> str:
+    uri = f"{path.resolve().as_uri()}?mode=ro"
+    wal_path = Path(f"{path}-wal")
+    if not wal_path.exists():
+        try:
+            with open(path, "rb") as handle:
+                header = handle.read(20)
+            if len(header) >= 20 and (header[18] == 2 or header[19] == 2):
+                uri += "&immutable=1"
+        except OSError:
+            pass
+    return uri
+
+
+def _read_db_snapshot_readonly(
+    db_path: Path,
+) -> tuple[dict[str, Any] | None, int, bool, str] | None:
+    """Read monitor heartbeat, schema version, and integrity in one read-only connection."""
+    if not db_path.is_file():
+        return None
     try:
-        if event_store is not None:
+        with closing(sqlite3.connect(_readonly_sqlite_uri(db_path), uri=True, timeout=2.0)) as conn:
+            integrity_msg = str(conn.execute("PRAGMA integrity_check").fetchone()[0])
+            schema_version = int(conn.execute("PRAGMA user_version").fetchone()[0])
+            heartbeat: dict[str, Any] | None = None
+            with suppress(sqlite3.Error, ValueError, TypeError):
+                row = conn.execute(
+                    "SELECT value FROM policy_settings WHERE key = ?",
+                    (HEARTBEAT_KEY,),
+                ).fetchone()
+                if row is not None and row[0]:
+                    parsed = json.loads(str(row[0]))
+                    if isinstance(parsed, dict):
+                        heartbeat = parsed
+        return heartbeat, schema_version, integrity_msg.lower() == "ok", integrity_msg
+    except (sqlite3.Error, OSError, ValueError):
+        return None
+
+
+def _probe_database_health(
+    settings: Settings,
+    event_store: EventStore | None,
+    *,
+    db_snapshot: tuple[int, bool, str] | None = None,
+) -> DatabaseHealthCapability:
+    try:
+        if db_snapshot is not None:
+            schema_version, integrity_ok, integrity_msg = db_snapshot
+        elif event_store is not None:
             schema_version = event_store.get_schema_version()
             integrity_ok, integrity_msg = event_store.integrity_check()
         else:
-            check = DatabaseBackupManager(settings.database_path).verify_database()
+            check = DatabaseBackupManager(settings.database_path).verify_database(read_only=True)
             schema_version = int(check.get("schema_version", 0))
             integrity_ok = bool(check.get("ok", False))
             integrity_msg = str(check.get("integrity", "unknown"))
@@ -1087,13 +1184,24 @@ def _probe_database_health(settings: Settings, event_store: EventStore | None) -
     )
 
 
+def _count_spooled_events_readonly(spool_db: Path) -> int:
+    with closing(sqlite3.connect(_readonly_sqlite_uri(spool_db), uri=True, timeout=2.0)) as conn:
+        table = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='spooled_events'"
+        ).fetchone()
+        if table is None:
+            return 0
+        row = conn.execute("SELECT COUNT(*) FROM spooled_events").fetchone()
+    return int(row[0]) if row is not None else 0
+
+
 def _probe_event_queue_health(settings: Settings) -> EventQueueHealthCapability:
     spool_db = settings.spool_dir / "event_spool.db"
     spooled_events = 0
     if spool_db.is_file():
         try:
-            spooled_events = OfflineEventSpool(settings.spool_dir).count()
-        except (OSError, ValueError) as exc:
+            spooled_events = _count_spooled_events_readonly(spool_db)
+        except (OSError, ValueError, sqlite3.Error) as exc:
             return EventQueueHealthCapability(
                 name="Offline Event Spool",
                 status=CapabilityState.ERROR,
@@ -1173,7 +1281,18 @@ def collect_system_capabilities(
     os_platform = detect_os_platform()
     is_admin = is_process_admin()
     resolved_mode = (policy_mode or cfg.policy_mode).strip().lower()
-    monitor_hb = _read_monitor_heartbeat(cfg)
+    db_snapshot_tuple: tuple[int, bool, str] | None = None
+    if event_store is None or (
+        type(event_store) is EventStore and Path(event_store.database_path) == Path(cfg.database_path)
+    ):
+        snap = _read_db_snapshot_readonly(Path(cfg.database_path))
+        if snap is not None:
+            monitor_hb, schema_ver, integrity_ok, integrity_msg = snap
+            db_snapshot_tuple = (schema_ver, integrity_ok, integrity_msg)
+        else:
+            monitor_hb = _read_monitor_heartbeat(cfg)
+    else:
+        monitor_hb = _read_monitor_heartbeat(cfg)
     liveness = _assess_monitor_liveness(cfg, heartbeat=monitor_hb, monitor_active=monitor_active)
     monitor_running = liveness.running
     discovery = discovery_status
@@ -1212,7 +1331,7 @@ def collect_system_capabilities(
         ),
         quarantine=_probe_quarantine(cfg, policy_mode=resolved_mode),
         antivirus_integration=_probe_antivirus(cfg, av_probe=av_probe),
-        database_health=_probe_database_health(cfg, event_store),
+        database_health=_probe_database_health(cfg, event_store, db_snapshot=db_snapshot_tuple),
         event_queue_health=_probe_event_queue_health(cfg),
         websocket_health=_probe_websocket_health(websocket_client_count),
     )

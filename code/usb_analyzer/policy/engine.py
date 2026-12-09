@@ -33,7 +33,7 @@ import logging
 import re
 import threading
 import time
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable, Mapping
 from datetime import UTC, datetime
 from typing import Any
 
@@ -43,7 +43,12 @@ from usb_analyzer.core.contracts import (
     enforcement_result_from_legacy,
 )
 from usb_analyzer.core.events import DeviceEvent, EventSeverity
-from usb_analyzer.policy.enforcement import DeviceBlocker, get_platform_blocker
+from usb_analyzer.policy.enforcement import (
+    DeviceBlocker,
+    canonicalize_usb_parent_id,
+    get_platform_blocker,
+    is_enforceable_usb_device_id,
+)
 from usb_analyzer.policy.models import (
     CONSOLE_HID_CATEGORIES,
     DEFAULT_BALANCED_PERIPHERAL_CATEGORIES,
@@ -119,16 +124,51 @@ def enforcement_detail_fields(
     }
 
 
-def _vid_pid_from(device_id: str, vendor_id: str | None, product_id: str | None) -> tuple[str | None, str | None]:
+def _vid_pid_from(
+    device_id: str,
+    vendor_id: str | None,
+    product_id: str | None,
+    *,
+    alternate_ids: Iterable[str] = (),
+) -> tuple[str | None, str | None]:
     vid = (vendor_id or "").strip().upper() or None
     pid = (product_id or "").strip().upper() or None
-    if vid is None:
-        match = _VID_RE.search(device_id or "")
-        vid = match.group(1).upper() if match else None
-    if pid is None:
-        match = _PID_RE.search(device_id or "")
-        pid = match.group(1).upper() if match else None
+    for cid in (device_id, *alternate_ids):
+        if not cid:
+            continue
+        if vid is None:
+            match = _VID_RE.search(cid)
+            vid = match.group(1).upper() if match else None
+        if pid is None:
+            match = _PID_RE.search(cid)
+            pid = match.group(1).upper() if match else None
+        if vid is not None and pid is not None:
+            break
     return vid, pid
+
+
+def _dedup_device_ids(ids: Iterable[str]) -> list[str]:
+    seen: set[str] = set()
+    result: list[str] = []
+    for raw in ids:
+        if not isinstance(raw, str):
+            continue
+        cleaned = raw.strip()
+        if not cleaned:
+            continue
+        cf = cleaned.casefold()
+        if cf in seen:
+            continue
+        seen.add(cf)
+        result.append(cleaned)
+    return result
+
+
+def _is_canonical_usb_id(device_id: str | None) -> bool:
+    if not device_id or not is_enforceable_usb_device_id(device_id):
+        return False
+    upper = device_id.strip().upper()
+    return upper.startswith("USB\\") and "&MI_" not in upper
 
 
 class DeviceIdSet(frozenset[str]):
@@ -158,6 +198,7 @@ class PolicyEngine:
         protect_initial_console_hid: bool = True,
         *,
         state_refresh_seconds: float = 1.0,
+        inventory_provider: Callable[[], Mapping[str, Any]] | None = None,
     ) -> None:
         self.store = store
         self.blocker = blocker or get_platform_blocker()
@@ -169,6 +210,8 @@ class PolicyEngine:
         )
         self.protect_initial_console_hid = protect_initial_console_hid
         self.state_refresh_seconds = max(0.0, float(state_refresh_seconds))
+        self._inventory_provider = inventory_provider
+        self._cached_inventory: dict[str, Any] = {}
         self._state_lock = threading.RLock()
         self._state_rev: int | None = None
         self._state_checked_at: float = float("-inf")
@@ -269,16 +312,143 @@ class PolicyEngine:
             except Exception as exc:  # noqa: BLE001 - persistence failure is logged, state kept locally
                 logger.error("Failed to persist blocked device %s: %s", device_id, exc)
 
-    def forget_blocked_device(self, device_id: str) -> bool:
-        """Drop ``device_id`` from the blocked set (e.g. physically unplugged or re-enabled)."""
+    def forget_blocked_device(self, device_id: str, *, alternate_device_ids: Iterable[str] = ()) -> bool:
+        """Drop ``device_id`` (and any alternates) from the blocked set (e.g. unplugged or re-enabled)."""
+        targets = _dedup_device_ids([device_id, *alternate_device_ids])
+        if not targets:
+            return False
+        present = False
         with self._state_lock:
-            present = self._blocked.pop(device_id.casefold(), None) is not None
+            for dev in targets:
+                if self._blocked.pop(dev.casefold(), None) is not None:
+                    present = True
         if not self._local_only:
             try:
-                present = self.store.clear_blocked_device(device_id) or present
+                if self._store_has("clear_blocked_devices"):
+                    present = self.store.clear_blocked_devices(targets) > 0 or present
+                else:
+                    for dev in targets:
+                        present = self.store.clear_blocked_device(dev) or present
             except Exception as exc:  # noqa: BLE001
-                logger.error("Failed to clear blocked device %s: %s", device_id, exc)
+                logger.error("Failed to clear blocked device(s) %s: %s", targets, exc)
         return present
+
+    def update_inventory(self, inventory: Mapping[str, Any]) -> None:
+        """Cache the latest device inventory snapshot for child->parent and serial resolution."""
+        with self._state_lock:
+            self._cached_inventory = dict(inventory)
+
+    def _inventory_snapshot(self) -> dict[str, Any]:
+        with self._state_lock:
+            return dict(self._cached_inventory)
+
+    def _resolve_canonical_parent(
+        self,
+        device_id: str,
+        *,
+        details: Mapping[str, Any] | None = None,
+    ) -> str | None:
+        if details:
+            for key in ("canonical_usb_id", "parent_device_id"):
+                cand = details.get(key)
+                if isinstance(cand, str) and _is_canonical_usb_id(cand):
+                    return cand.strip()
+        inv = self._inventory_snapshot()
+        if inv:
+            resolved = canonicalize_usb_parent_id(device_id, inventory=inv)
+            if resolved and _is_canonical_usb_id(resolved):
+                return resolved
+        if self._inventory_provider is not None:
+            try:
+                live_inv = dict(self._inventory_provider())
+            except Exception as exc:  # noqa: BLE001 - live inventory fallback must not break policy calls
+                logger.debug("Inventory provider lookup failed for %s: %s", device_id, exc)
+                live_inv = {}
+            if live_inv:
+                self.update_inventory(live_inv)
+                resolved = canonicalize_usb_parent_id(device_id, inventory=live_inv)
+                if resolved and _is_canonical_usb_id(resolved):
+                    return resolved
+        resolved = canonicalize_usb_parent_id(device_id)
+        return resolved if _is_canonical_usb_id(resolved) else None
+
+    def _inventory_children_for(self, parent_id: str) -> list[str]:
+        inv = self._inventory_snapshot()
+        if not inv:
+            return []
+        parent_cf = parent_id.strip().casefold()
+        found: list[str] = []
+        for key, dev in inv.items():
+            prov = dev.get("provenance") if isinstance(dev, dict) else getattr(dev, "provenance", None)
+            prov = prov or {}
+            dev_id = (dev.get("device_id") if isinstance(dev, dict) else getattr(dev, "device_id", None)) or key
+            dev_cf = str(dev_id).strip().casefold()
+            if dev_cf == parent_cf:
+                raw_children = str(prov.get("child_device_ids") or "")
+                for child in raw_children.split("|"):
+                    if child.strip():
+                        found.append(child.strip())
+            else:
+                canon = prov.get("canonical_usb_id")
+                parent_attr = dev.get("parent_device_id") if isinstance(dev, dict) else getattr(dev, "parent_device_id", None)
+                if (
+                    (isinstance(canon, str) and canon.strip().casefold() == parent_cf)
+                    or (isinstance(parent_attr, str) and parent_attr.strip().casefold() == parent_cf)
+                ):
+                    found.append(str(dev_id).strip())
+        return _dedup_device_ids(found)
+
+    def _resolve_target_and_alternates(
+        self,
+        device_id: str,
+        *,
+        details: Mapping[str, Any] | None = None,
+        alternate_device_ids: Iterable[str] = (),
+    ) -> tuple[str, list[str]]:
+        cleaned = str(device_id).strip()
+        alts = _dedup_device_ids(alternate_device_ids)
+        if not is_enforceable_usb_device_id(cleaned):
+            parent = self._resolve_canonical_parent(cleaned, details=details)
+            target = parent if (parent and is_enforceable_usb_device_id(parent)) else cleaned
+        else:
+            target = cleaned
+
+        all_candidates = _dedup_device_ids([cleaned, *alts, *self._inventory_children_for(target)])
+        target_cf = target.casefold()
+        merged_alts = [cid for cid in all_candidates if cid.casefold() != target_cf]
+        return target, merged_alts
+
+    def _resolve_serial_number(
+        self,
+        candidate_ids: Iterable[str],
+        *,
+        details: Mapping[str, Any] | None = None,
+    ) -> str | None:
+        if details:
+            explicit = details.get("serial_number")
+            if isinstance(explicit, str) and explicit.strip():
+                return explicit.strip()
+
+        inv = self._inventory_snapshot()
+        candidates = _dedup_device_ids(candidate_ids)
+        if inv:
+            by_cf = {str(k).casefold(): v for k, v in inv.items()}
+            for cid in candidates:
+                dev = by_cf.get(cid.casefold())
+                if dev is None:
+                    continue
+                serial = dev.get("serial_number") if isinstance(dev, dict) else getattr(dev, "serial_number", None)
+                is_synth = dev.get("serial_is_synthesized") if isinstance(dev, dict) else getattr(dev, "serial_is_synthesized", False)
+                if isinstance(serial, str) and serial.strip() and not is_synth:
+                    return serial.strip()
+
+        from usb_analyzer.device_monitor.fingerprint import analyze_serial_number
+
+        for cid in candidates:
+            serial, is_synth, _ = analyze_serial_number(cid)
+            if serial and not is_synth:
+                return serial
+        return None
 
     # ------------------------------------------------------------------
     # Console HID enrollment and identity
@@ -470,9 +640,31 @@ class PolicyEngine:
                     return "model", ident
         return None, None
 
-    def is_protected_console_hid(self, device_id: str) -> bool:
-        """Return True if ``device_id`` belongs to an enrolled (protected) console HID device."""
-        return self.protect_initial_console_hid and device_id in self.protected_console_ids
+    def is_protected_console_hid(
+        self,
+        device_id: str,
+        *,
+        alternate_device_ids: Iterable[str] = (),
+    ) -> bool:
+        """Return True if ``device_id`` (or an alternate/parent ID) belongs to an enrolled console HID device."""
+        if not self.protect_initial_console_hid or not device_id:
+            return False
+        protected = self.protected_console_ids
+        candidates = _dedup_device_ids([device_id, *alternate_device_ids])
+        for cand in candidates:
+            if cand in protected:
+                return True
+            if not _is_canonical_usb_id(cand):
+                parent = self._resolve_canonical_parent(cand)
+                if parent and parent in protected:
+                    return True
+        with self._state_lock:
+            enrolled_sets = [rec.get("device_ids") or () for rec in self._console_identities.values()]
+        cand_cf = {c.casefold() for c in candidates}
+        for id_list in enrolled_sets:
+            if any(isinstance(dev, str) and dev.strip().casefold() in cand_cf for dev in id_list):
+                return True
+        return False
 
     def console_enrollments(self) -> dict[str, dict[str, Any]]:
         self.refresh_shared_state()
@@ -519,10 +711,22 @@ class PolicyEngine:
         details: dict[str, Any],
         alternate_device_ids: Iterable[str] = (),
     ) -> EnforcementResult:
-        result = self._call_blocker(device_id, unblock=False)
+        target_id, merged_alts = self._resolve_target_and_alternates(
+            device_id,
+            details=details,
+            alternate_device_ids=alternate_device_ids,
+        )
+        result = self._call_blocker(target_id, unblock=False)
         if result.status in _BLOCKED_SET_STATUSES:
-            vid, pid = _vid_pid_from(device_id, details.get("vendor_id"), details.get("product_id"))
-            record = {
+            all_ids = _dedup_device_ids([target_id, *merged_alts])
+            vid, pid = _vid_pid_from(
+                target_id,
+                details.get("vendor_id"),
+                details.get("product_id"),
+                alternate_ids=all_ids,
+            )
+            serial = self._resolve_serial_number(all_ids, details=details)
+            base_record = {
                 "status": result.status.value,
                 "message": result.message,
                 "reason": reason,
@@ -530,13 +734,18 @@ class PolicyEngine:
                 "blocked_at": datetime.now(UTC).isoformat(),
                 "vendor_id": vid,
                 "product_id": pid,
-                "serial_number": details.get("serial_number"),
+                "serial_number": serial,
+                "canonical_device_id": target_id,
             }
-            for dev in {device_id, *[a for a in alternate_device_ids if a]}:
-                self._persist_blocked(dev, record)
+            for dev in all_ids:
+                dev_alts = sorted(
+                    {other for other in all_ids if other.casefold() != dev.casefold()},
+                    key=str.casefold,
+                )
+                self._persist_blocked(dev, {**base_record, "alternate_device_ids": dev_alts})
         self._audit(
             "device.block",
-            device_id,
+            target_id,
             status=result.status.value,
             details={"reason": reason, "threat_type": threat_type, "message": result.message, "mode": self.mode.value},
         )
@@ -658,6 +867,17 @@ class PolicyEngine:
         if self._store_has("is_device_allowed_session") and any(
             self.store.is_device_allowed_session(cid) for cid in candidate_ids
         ):
+            session_extra: dict[str, Any] = {}
+            if any(self.is_device_blocked(cid) for cid in candidate_ids):
+                unblock = self.unblock_device_result(
+                    next(cid for cid in candidate_ids if self.is_device_blocked(cid)),
+                    reason="Session authorization re-enabled device",
+                    alternate_device_ids=candidate_ids,
+                )
+                session_extra = {
+                    "reenabled_after_session_allow": unblock.status == EnforcementStatus.UNBLOCKED_ACTIVE_PORT,
+                    **enforcement_detail_fields(unblock, mode=self.mode),
+                }
             reason = "Device temporarily authorized for the active session"
             decision = PolicyDecision(
                 allowed=True,
@@ -666,7 +886,9 @@ class PolicyEngine:
                 device_id=device_id,
                 matched_entry=None,
                 blocked_successfully=False,
-                details={**details, "session_allow": True, "mode": self.mode.value},
+                enforcement_status=session_extra.get("enforcement_status"),
+                enforcement_message=str(session_extra.get("enforcement_message") or ""),
+                details={**details, "session_allow": True, "mode": self.mode.value, **session_extra},
             )
             events.append(
                 DeviceEvent(
@@ -680,6 +902,7 @@ class PolicyEngine:
                         "session_allow": True,
                         "reason": reason,
                         "mode": self.mode.value,
+                        **session_extra,
                     },
                 )
             )
@@ -977,19 +1200,26 @@ class PolicyEngine:
         """
         self._sync()
         details = dict(details or {})
-        protected = self.is_protected_console_hid(device_id) or any(
-            self.is_protected_console_hid(a) for a in alternate_device_ids if a
+        target_id, merged_alts = self._resolve_target_and_alternates(
+            device_id,
+            details=details,
+            alternate_device_ids=alternate_device_ids,
         )
+        if target_id.casefold() != str(device_id).strip().casefold():
+            details.setdefault("original_device_id", device_id)
+        if merged_alts:
+            details.setdefault("alternate_device_ids", list(merged_alts))
+        protected = self.is_protected_console_hid(target_id, alternate_device_ids=[device_id, *merged_alts])
 
         def _withheld(action: str, status_msg: str, *, console: bool) -> tuple[PolicyDecision, DeviceEvent]:
-            detection = EnforcementResult(EnforcementStatus.DETECTION_ONLY, status_msg, device_id)
+            detection = EnforcementResult(EnforcementStatus.DETECTION_ONLY, status_msg, target_id)
             enf = enforcement_detail_fields(detection, mode=self.mode, console_protected=console)
             extra = {"console_hid_protected": True} if console else {}
             decision = PolicyDecision(
                 allowed=True,
                 action=action,
                 reason=reason,
-                device_id=device_id,
+                device_id=target_id,
                 matched_entry=None,
                 blocked_successfully=False,
                 enforcement_status=detection.status.value,
@@ -1004,7 +1234,7 @@ class PolicyEngine:
                 },
             )
             event = DeviceEvent(
-                device_id=device_id,
+                device_id=target_id,
                 source="policy-engine",
                 severity=EventSeverity.CRITICAL,
                 event_type="policy.violation",
@@ -1042,11 +1272,11 @@ class PolicyEngine:
                 return _withheld("alert_only", gate_reason, console=False)
 
         result = self._disable(
-            device_id,
+            target_id,
             reason=reason,
             threat_type=threat_type,
             details=details,
-            alternate_device_ids=alternate_device_ids,
+            alternate_device_ids=merged_alts,
         )
         enf = enforcement_detail_fields(result, mode=self.mode)
         extra: dict[str, Any] = {}
@@ -1062,7 +1292,7 @@ class PolicyEngine:
             allowed=False,
             action="block",
             reason=reason,
-            device_id=device_id,
+            device_id=target_id,
             matched_entry=None,
             blocked_successfully=enf["blocked"],
             enforcement_status=result.status.value,
@@ -1077,7 +1307,7 @@ class PolicyEngine:
             },
         )
         event = DeviceEvent(
-            device_id=device_id,
+            device_id=target_id,
             source="policy-engine",
             severity=EventSeverity.CRITICAL,
             event_type="device.blocked",
@@ -1093,6 +1323,22 @@ class PolicyEngine:
         )
         return decision, event
 
+    def _linked_blocked_ids(self, seed_ids: Iterable[str]) -> list[str]:
+        seeds_cf = {s.strip().casefold() for s in seed_ids if isinstance(s, str) and s.strip()}
+        if not seeds_cf:
+            return []
+        linked: list[str] = []
+        for key, record in self.blocked_device_records().items():
+            rec_dev = str(record.get("device_id") or key).strip()
+            rec_canon = str(record.get("canonical_device_id") or "").strip()
+            rec_alts = [
+                str(a).strip() for a in (record.get("alternate_device_ids") or ()) if isinstance(a, str) and a.strip()
+            ]
+            rec_group = _dedup_device_ids([rec_dev, rec_canon, *rec_alts])
+            if any(item.casefold() in seeds_cf for item in rec_group):
+                linked.extend(rec_group)
+        return _dedup_device_ids(linked)
+
     def unblock_device_result(
         self,
         device_id: str,
@@ -1101,13 +1347,17 @@ class PolicyEngine:
         alternate_device_ids: Iterable[str] = (),
     ) -> EnforcementResult:
         """Re-enable a contained device at the OS port and update the shared blocked set."""
-        result = self._call_blocker(device_id, unblock=True)
+        target_id, merged_alts = self._resolve_target_and_alternates(
+            device_id,
+            alternate_device_ids=alternate_device_ids,
+        )
+        linked = self._linked_blocked_ids([target_id, device_id, *merged_alts])
+        result = self._call_blocker(target_id, unblock=True)
         if result.status == EnforcementStatus.UNBLOCKED_ACTIVE_PORT:
-            for dev in {device_id, *[a for a in alternate_device_ids if a]}:
-                self.forget_blocked_device(dev)
+            self.forget_blocked_device(target_id, alternate_device_ids=[device_id, *merged_alts, *linked])
         self._audit(
             "device.unblock",
-            device_id,
+            target_id,
             status=result.status.value,
             details={"reason": reason, "message": result.message},
         )
@@ -1123,17 +1373,53 @@ class PolicyEngine:
 
     def reconcile_whitelist_entry(self, entry: WhitelistEntry) -> list[EnforcementResult]:
         """Re-enable every persisted blocked device that ``entry`` now authorizes."""
+        records = self.blocked_device_records()
         results: list[EnforcementResult] = []
-        for key, record in self.blocked_device_records().items():
-            dev_id = str(record.get("device_id") or key)
-            vid, pid = _vid_pid_from(dev_id, record.get("vendor_id"), record.get("product_id"))
-            if entry.matches(
-                serial_number=record.get("serial_number"),
-                vendor_id=vid,
-                product_id=pid,
-                device_id=dev_id,
-            ):
-                results.append(
-                    self.unblock_device_result(dev_id, reason=f"Whitelist entry '{entry.name}' authorizes device")
+        seen_targets: set[str] = set()
+        for key, record in records.items():
+            dev_id = str(record.get("device_id") or key).strip()
+            canonical = record.get("canonical_device_id")
+            raw_alts = record.get("alternate_device_ids") or ()
+            alt_ids = [str(a).strip() for a in raw_alts if isinstance(a, str) and a.strip()]
+            group_ids = _dedup_device_ids([*([str(canonical)] if canonical else []), dev_id, *alt_ids])
+            vid, pid = _vid_pid_from(
+                dev_id,
+                record.get("vendor_id"),
+                record.get("product_id"),
+                alternate_ids=group_ids,
+            )
+            serial = record.get("serial_number") or self._resolve_serial_number(group_ids)
+            if not any(
+                entry.matches(
+                    serial_number=serial,
+                    vendor_id=vid,
+                    product_id=pid,
+                    device_id=cid,
                 )
+                for cid in group_ids
+            ):
+                continue
+
+            unblock_target = next(
+                (cid for cid in group_ids if _is_canonical_usb_id(cid)),
+                next(
+                    (cid for cid in group_ids if is_enforceable_usb_device_id(cid)),
+                    None,
+                ),
+            )
+            if unblock_target is None:
+                unblock_target = self._resolve_canonical_parent(dev_id) or dev_id
+
+            target_cf = unblock_target.casefold()
+            if target_cf in seen_targets:
+                continue
+            seen_targets.add(target_cf)
+            forget_ids = _dedup_device_ids([*group_ids, *self._linked_blocked_ids(group_ids)])
+            results.append(
+                self.unblock_device_result(
+                    unblock_target,
+                    reason=f"Whitelist entry '{entry.name}' authorizes device",
+                    alternate_device_ids=forget_ids,
+                )
+            )
         return results

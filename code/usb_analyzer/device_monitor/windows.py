@@ -20,7 +20,9 @@ import httpx
 
 from usb_analyzer.core.api_client import ApiEventClient, ResilientEventSink
 from usb_analyzer.core.config import get_settings
+from usb_analyzer.core.database import EventStore
 from usb_analyzer.core.logging_config import close_managed_handlers, configure_logging
+from usb_analyzer.core.process_lifecycle import watch_stop_signal
 from usb_analyzer.core.spool import OfflineEventSpool
 from usb_analyzer.core.win32_ctypes import get_last_win32_error, load_windll
 from usb_analyzer.device_monitor.fingerprint import (
@@ -1194,6 +1196,12 @@ def _consolidate_usb_entities(
         if canonical_usb_id:
             hw_ids.update(parent_hw_by_device_id.get(canonical_usb_id.casefold(), ()))
             hw_ids.add(canonical_usb_id)
+            parent_usb_dev = devices.get(canonical_usb_id)
+            if parent_usb_dev is not None:
+                existing_children = [
+                    c for c in parent_usb_dev.provenance.get("child_device_ids", "").split(PROVENANCE_ID_SEPARATOR) if c
+                ]
+                parent_usb_dev.provenance["child_device_ids"] = _join_ids([*existing_children, device_id])
         parent_id = canonical_usb_id if is_scsi else (direct_parent or canonical_usb_id)
 
         parent_serial_hint = extract_serial_number(canonical_usb_id) if canonical_usb_id else None
@@ -1788,6 +1796,7 @@ def main() -> None:
     try:
         ensure_api_token(settings.auth_token_path)
         policy_store = WhitelistStore(settings.database_path)
+        scan_store = EventStore(settings.database_path)
         effective_mode = policy_store.get_policy_mode() or settings.policy_mode
         policy_engine = PolicyEngine(
             store=policy_store,
@@ -1814,7 +1823,14 @@ def main() -> None:
                 hid_detector = BadUsbDetector(event_sink=resilient_sink, policy_engine=policy_engine)
                 hid_detector.start_listener()
                 try:
-                    with StorageScanService(resilient_sink, policy_engine=policy_engine) as scan_service:
+                    with (
+                        StorageScanService(
+                            resilient_sink,
+                            policy_engine=policy_engine,
+                            scan_store=scan_store,
+                        ) as scan_service,
+                        watch_stop_signal(settings, stop_event),
+                    ):
                         run_monitor(
                             provider,
                             resilient_sink,

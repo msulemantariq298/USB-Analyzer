@@ -1,19 +1,23 @@
-# USB Analyzer v0.2.0 — Remediation Traceability Matrix (All 49 `ISS-*` IDs)
+# USB Analyzer v0.2.0 — Historical Remediation Traceability Matrix (Superseded)
 
-Every audit item from `08_REMAINING_ISSUES_AND_TECHNICAL_DEBT.md` (49 total IDs across 14 categories) is tracked below against implemented code modules, automated tests, and honest host verification boundaries on Windows 11 Home (`Python 3.14.7`).
+> [!WARNING]
+> **Historical Snapshot — Superseded by `04_MASTER_ISSUE_LEDGER.json`.**
+> This matrix was authored against an earlier remediation pass (`08_REMAINING_ISSUES_AND_TECHNICAL_DEBT.md`, 49 `ISS-*` IDs) and is **superseded** by [`productization/antigravity_full_remediation/04_MASTER_ISSUE_LEDGER.json`](antigravity_full_remediation/04_MASTER_ISSUE_LEDGER.json) (116 tracked ledger rows across `ISS-*`, `NEW-*`, `A10-*`, `A11-*`, and `AUD-*`).
+>
+> The original summary claim below (`40 / 49 Fixed & Verified`) was **inaccurate**: subsequent line-by-line code and runtime auditing recorded in `04_MASTER_ISSUE_LEDGER.json` found that only `18` of `116` baseline ledger rows passed outright at audit time (`50 PARTIAL`, `39 VERIFIED_FAIL`, `7 NOT_TESTED_ENVIRONMENT`, `2 ACCEPTED_LIMITATION`), and several implementation notes in this historical table are now obsolete (e.g., schema progressed from `v3` to `v4` with `9` tables; `QuarantineVault` commits `QUARANTINED`/`RESTORED` before unlinking; WebSocket auth uses `4401` rather than `1008` for session renewal; `deploy/linux/*.service.in` templates do not grant `ReadWritePaths=/sys`; and `report` / `documentation` drift was remediated separately).
 
 | Legend | Meaning |
 | :--- | :--- |
-| **Fixed & Verified** | Code changed and verified on Windows 11 Home via automated `pytest` / Playwright / static analysis or live host execution. |
+| **Fixed & Verified** | Historical status claimed in the prior pass (see `04_MASTER_ISSUE_LEDGER.json` for authoritative per-issue status). |
 | **Implemented / Statically Verified (Host Limitation)** | Implemented in code/scripts and verified under mocked tests, PowerShell AST, or `bash -n`, with live Linux kernel / Inno Setup execution blocked by host environment. |
 | **Delivered + Documented Scope Boundary** | Software/opt-in mitigation delivered where user-space permits; hardware/kernel/licensing requirement (`WDK`/`EV Cert`/Linux physical host) explicitly documented without overclaiming. |
 
 ---
 
-## Summary Counts (49 Total IDs)
-- **Fixed & Verified:** `40` IDs
-- **Implemented / Statically Verified (Host Limitation):** `4` IDs (`ISS-XPLAT-01..03`, `ISS-DEP-01`)
-- **Delivered + Documented Scope Boundary:** `5` IDs (`ISS-SEC-01`, `ISS-FUT-01..04`)
+## Historical Summary Claim (49 `ISS-*` IDs — Superseded, Do Not Cite as Current)
+- **Historical Claimed `Fixed & Verified`:** `40` IDs *(inaccurate per subsequent audit; superseded by `04_MASTER_ISSUE_LEDGER.json`)*
+- **Implemented / Statically Verified (`NOT_TESTED_ENVIRONMENT`):** `4` IDs (`ISS-XPLAT-01..03`, `ISS-DEP-01`)
+- **Delivered + Documented Scope Boundary (`ACCEPTED_LIMITATION` / scope):** `5` IDs (`ISS-SEC-01`, `ISS-FUT-01..04`)
 
 ---
 

@@ -23,10 +23,6 @@ function notifyModalLayerChange(): void {
   window.dispatchEvent(new Event(MODAL_LAYER_EVENT));
 }
 
-export function countOpenModals(): number {
-  return document.querySelectorAll("dialog.modal-dialog[open]").length;
-}
-
 function isFocusable(el: HTMLElement): boolean {
   if (!el.isConnected) return false;
   if ((el as HTMLElement & { inert?: boolean }).inert) return false;

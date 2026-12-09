@@ -327,15 +327,17 @@ def test_websocket_telemetry_security_and_streaming() -> None:
     token = load_api_token(api_main.settings)
 
     # 1. Foreign Origin rejected before accept()
-    with pytest.raises(WebSocketDisconnect), client.websocket_connect(
+    with pytest.raises(WebSocketDisconnect) as foreign_exc, client.websocket_connect(
         "/api/v1/ws/telemetry",
         headers={"origin": "https://evil.example"},
     ):
         pass
+    assert foreign_exc.value.code == 1008
 
     # 2. Missing Origin rejected before accept()
-    with pytest.raises(WebSocketDisconnect), client.websocket_connect("/api/v1/ws/telemetry"):
+    with pytest.raises(WebSocketDisconnect) as missing_exc, client.websocket_connect("/api/v1/ws/telemetry"):
         pass
+    assert missing_exc.value.code == 1008
 
     # 3. Query string token or Sec-WebSocket-Protocol token NEVER accepted without cookie/first-frame auth
     with client.websocket_connect(
@@ -359,19 +361,30 @@ def test_websocket_telemetry_security_and_streaming() -> None:
         ws.send_text("ping")
         assert ws.receive_text() == "pong"
 
-    # 5. Session cookie from the launch-ticket bootstrap authenticates WebSocket cleanly
-    _bootstrap_browser_session(client)
+    # 5. Session cookie from the launch-ticket bootstrap requires CSRF handshake on WebSocket
+    boot = _bootstrap_browser_session(client)
+    csrf_token = boot["data"]["csrf_token"]
+    with client.websocket_connect(
+        "/api/v1/ws/telemetry",
+        headers={"origin": "http://testserver"},
+    ) as ws_cookie_bad:
+        ws_cookie_bad.send_json({"type": "auth", "csrf_token": "bad-csrf"})
+        with pytest.raises(WebSocketDisconnect) as exc_info:
+            ws_cookie_bad.receive_text()
+        assert exc_info.value.code == 4401
+
     with client.websocket_connect(
         "/api/v1/ws/telemetry",
         headers={"origin": "http://testserver"},
     ) as ws_cookie:
+        ws_cookie.send_json({"type": "auth", "csrf_token": csrf_token})
         init_msg = ws_cookie.receive_json()
         assert init_msg["type"] == "connected"
         ws_cookie.send_text("ping")
         assert ws_cookie.receive_text() == "pong"
 
 
-def test_capabilities_endpoint_truthfulness() -> None:
+def test_capabilities_endpoint_truthfulness(monkeypatch: pytest.MonkeyPatch) -> None:
     client = TestClient(api_main.app)
     headers = _auth_headers()
 
@@ -389,9 +402,19 @@ def test_capabilities_endpoint_truthfulness() -> None:
     assert caps["database_health"]["integrity_ok"] is True
     assert caps["quarantine"]["status"] == "ACTIVE"
 
-    if not caps["is_admin"]:
-        assert caps["enforcement"]["can_block_ports"] is False
-        assert caps["enforcement"]["status"] in ("DEGRADED", "UNAVAILABLE", "INACTIVE")
+    # Verify both non-admin and admin enforcement capability states deterministically
+    from usb_analyzer.core import capabilities as caps_mod
+
+    monkeypatch.setattr(caps_mod, "is_process_admin", lambda: False)
+    non_admin_caps = client.get("/api/v1/capabilities", headers=headers).json()
+    assert non_admin_caps["is_admin"] is False
+    assert non_admin_caps["enforcement"]["can_block_ports"] is False
+    assert non_admin_caps["enforcement"]["status"] in ("DEGRADED", "UNAVAILABLE", "INACTIVE")
+
+    monkeypatch.setattr(caps_mod, "is_process_admin", lambda: True)
+    admin_caps = client.get("/api/v1/capabilities", headers=headers).json()
+    assert admin_caps["is_admin"] is True
+    assert admin_caps["enforcement"]["status"] in ("ACTIVE", "DEGRADED", "UNAVAILABLE", "INACTIVE")
 
     # Switching to audit_only sets quarantine & enforcement to INACTIVE
     assert client.post("/api/v1/policy/mode", json={"mode": "audit_only"}, headers=headers).status_code == 200
@@ -506,13 +529,31 @@ def test_summary_and_events_pagination_and_integrity() -> None:
     assert len(ev_resp.json()) == 10
     assert all(e["severity"] == "warning" for e in ev_resp.json())
 
-    # /events/integrity verifies SHA-256 hash chain
+    # /events/integrity verifies SHA-256 hash chain and exposes full verification metadata
     int_resp = client.get("/api/v1/events/integrity", headers=headers)
     assert int_resp.status_code == 200
     idata = int_resp.json()
     assert idata["valid"] is True
     assert idata["checked_count"] == 230
     assert idata["broken_ids"] == []
+    assert idata["anchored_gaps"] == 0
+    assert idata["errors"] == []
+    assert idata["first_broken_id"] is None
+
+    # POST /system/retention/purge returns 422 event_chain_invalid if the chain is tampered
+    with api_main.event_store._lock:
+        import sqlite3
+
+        with sqlite3.connect(api_main.event_store.database_path) as conn:
+            conn.execute("UPDATE events SET event_type = 'tampered' WHERE rowid = (SELECT MIN(rowid) FROM events)")
+            conn.commit()
+    purge_resp = client.post("/api/v1/system/retention/purge", json={"days": 30}, headers=headers)
+    assert purge_resp.status_code == 422
+    assert purge_resp.json()["detail"]["code"] == "event_chain_invalid"
+    broken_int = client.get("/api/v1/events/integrity", headers=headers).json()
+    assert broken_int["valid"] is False
+    assert broken_int["first_broken_id"] is not None
+    assert len(broken_int["errors"]) >= 1
 
 
 def test_activity_analytics_endpoint() -> None:
@@ -753,7 +794,17 @@ def test_origin_port_gating_testserver_production_flag_and_session_expiry(
     from usb_analyzer.api.security import create_session_tokens, is_allowed_origin, verify_session_cookie_and_csrf
 
     monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
-    monkeypatch.delenv("USB_ANALYZER_ALLOW_TESTSERVER", raising=False)
+    monkeypatch.setenv("USB_ANALYZER_ALLOW_TESTSERVER", "1")
+    strict_settings = Settings(
+        data_dir=api_main.settings.data_dir,
+        database_path=api_main.settings.database_path,
+        quarantine_dir=api_main.settings.quarantine_dir,
+        log_dir=api_main.settings.log_dir,
+        spool_dir=api_main.settings.spool_dir,
+        auth_token_path=api_main.settings.auth_token_path,
+        allow_testserver_origin=False,
+    )
+    assert is_allowed_origin("http://testserver", settings=strict_settings) is False
     assert is_allowed_origin("http://testserver", allow_testserver=False) is False
     assert is_allowed_origin("http://testserver", allow_testserver=True) is True
     assert is_allowed_origin("http://127.0.0.1:8000", server_port=8000) is True
@@ -820,3 +871,163 @@ def test_database_backup_list_restore_and_retention_purge() -> None:
     assert rdata["status"] == "ok"
     assert rdata["integrity"] == "ok"
     assert rdata["event_count"] == 2
+    assert rdata["chain_valid"] is True
+    assert rdata["broken_event_ids"] == []
+    assert rdata["anchored_gaps"] == 0
+
+
+def test_block_console_hid_requires_confirmation_and_preserves_warning(monkeypatch: pytest.MonkeyPatch) -> None:
+    client = TestClient(api_main.app)
+    headers = _auth_headers()
+    kbd_id = r"USB\VID_046D&PID_C31C\CONSOLE_KBD_API"
+    api_main.policy_engine.enroll_console_hid(
+        kbd_id,
+        vendor_id="046D",
+        product_id="C31C",
+        serial_number="CONSOLE_KBD_API",
+        device_type="Keyboard",
+        name="Console Keyboard",
+    )
+
+    block_calls: list[str] = []
+    real_block_threat = api_main.policy_engine.block_threat
+
+    def _spy_block_threat(*args: Any, **kwargs: Any) -> Any:
+        block_calls.append(str(kwargs.get("device_id") or (args[0] if args else "")))
+        return real_block_threat(*args, **kwargs)
+
+    monkeypatch.setattr(api_main.policy_engine, "block_threat", _spy_block_threat)
+
+    denied = client.post(
+        "/api/v1/devices/block",
+        json={"device_id": kbd_id, "reason": "Test console guard"},
+        headers=headers,
+    )
+    assert denied.status_code == 409
+    detail = denied.json()["detail"]
+    assert detail["error_code"] == "console_hid_confirmation_required"
+    assert detail["console_hid_protected"] is True
+    assert detail["device_id"] == kbd_id
+    assert block_calls == []
+
+    confirmed = client.post(
+        "/api/v1/devices/block",
+        json={"device_id": kbd_id, "reason": "Confirmed operator block", "confirm_console_hid": True},
+        headers=headers,
+    )
+    assert confirmed.status_code == 200, confirmed.text
+    cdata = confirmed.json()
+    assert cdata["console_hid_protected"] is True
+    assert "WARNING:" in cdata["summary"]
+    assert cdata.get("warning")
+    assert block_calls == [kbd_id]
+
+
+def test_summary_includes_enforcement_status_and_avoids_quarantine_list_scan(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client = TestClient(api_main.app)
+    headers = _auth_headers()
+    api_main.event_store.clear()
+    dev = r"USB\VID_0951&PID_1666\SUMMARY_ENF"
+    api_main.event_store.add(
+        DeviceEvent(
+            device_id=dev,
+            source="policy-engine",
+            severity=EventSeverity.CRITICAL,
+            event_type="device.blocked",
+            details={"name": "Flash Drive", "enforcement_status": "blocked_active_port", "blocked": True},
+        )
+    )
+
+    def _forbid_list_records(*_args: Any, **_kwargs: Any) -> Any:
+        raise AssertionError("get_summary must use SQL COUNT(*) instead of list_records(limit=10000)")
+
+    monkeypatch.setattr(api_main.quarantine_vault, "list_records", _forbid_list_records)
+    resp = client.get("/api/v1/summary", headers=headers)
+    assert resp.status_code == 200, resp.text
+    data = resp.json()
+    assert data["quarantined_count"] == 0
+    matched = [d for d in data["devices"] if d["device_id"] == dev]
+    assert len(matched) == 1
+    assert matched[0]["enforcement_status"] == "blocked_active_port"
+
+
+@pytest.mark.parametrize(
+    "bad_name",
+    [
+        "NUL",
+        "NUL.db",
+        "nul.DB",
+        "CON.db",
+        "PRN.db",
+        "AUX.db",
+        "COM1.db",
+        "LPT9.db",
+        "backup.",
+        "backup.db.",
+        "backup.db ",
+        " backup.db",
+        "C:evil.db",
+        "snap.db:$DATA",
+        "../evil.db",
+        "sub/snap.db",
+        "sub\\snap.db",
+        "missing_extension",
+        ".db",
+        "",
+        "   ",
+    ],
+)
+def test_backup_and_restore_reject_reserved_and_malformed_filenames(bad_name: str) -> None:
+    client = TestClient(api_main.app)
+    headers = _auth_headers()
+    assert (
+        client.post("/api/v1/database/backup", json={"filename": bad_name}, headers=headers).status_code == 400
+    ), bad_name
+    assert (
+        client.post("/api/v1/database/restore", json={"filename": bad_name}, headers=headers).status_code == 400
+    ), bad_name
+
+
+def test_allow_disconnected_unblocked_device_returns_detection_only(monkeypatch: pytest.MonkeyPatch) -> None:
+    from usb_analyzer.core.contracts import EnforcementResult, EnforcementStatus
+
+    class _DisconnectedBlocker:
+        def disable_device_result(self, device_id: str) -> EnforcementResult:
+            return EnforcementResult(EnforcementStatus.BLOCKED_ACTIVE_PORT, f"Disabled {device_id}", device_id)
+
+        def enable_device_result(self, device_id: str) -> EnforcementResult:
+            return EnforcementResult(
+                EnforcementStatus.UNBLOCK_FAILED,
+                f"Device {device_id} is currently disconnected or unavailable (disconnected)",
+                device_id,
+            )
+
+    monkeypatch.setattr(api_main.policy_engine, "blocker", _DisconnectedBlocker())
+    client = TestClient(api_main.app)
+    headers = _auth_headers()
+    unblocked_dev = r"USB\VID_046D&PID_C077\6&5346CD6&0&1"
+
+    # Never blocked by USB Analyzer + currently disconnected -> calm policy allow, not unblock_failed error
+    res = client.post(
+        "/api/v1/devices/allow",
+        json={"device_id": unblocked_dev, "reason": "User clicked Allow"},
+        headers=headers,
+    )
+    assert res.status_code == 200
+    body = res.json()
+    assert body["status"] == "allowed"
+    assert body["enforcement_status"] == "detection_only"
+    assert body["port_enabled"] is False
+
+    # Previously blocked device + still disconnected -> preserves unblock_failed until replug
+    blocked_dev = r"USB\VID_046D&PID_C077\WAS_BLOCKED"
+    api_main.policy_engine.block_threat(blocked_dev, "Blocked earlier", threat_type="policy_violation")
+    res_blocked = client.post(
+        "/api/v1/devices/allow",
+        json={"device_id": blocked_dev, "reason": "User clicked Allow"},
+        headers=headers,
+    )
+    assert res_blocked.status_code == 200
+    assert res_blocked.json()["enforcement_status"] == "unblock_failed"

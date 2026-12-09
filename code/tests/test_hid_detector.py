@@ -1,5 +1,6 @@
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 
@@ -315,10 +316,7 @@ def test_short_robotic_8_key_payload_detected():
     assert alert.is_robotic is True
 
 
-def test_linux_evdev_backend_hotplug_discovery(tmp_path: Path):
-    import sys
-
-    del tmp_path
+def test_linux_evdev_backend_hotplug_discovery():
     sent_events = []
 
     class FakeDev:
@@ -374,10 +372,15 @@ def test_linux_evdev_backend_hotplug_discovery(tmp_path: Path):
     while len(sent_events) < 4 and time.monotonic() < deadline:
         time.sleep(0.02)
     backend.stop()
+    assert list_calls >= 2
     assert len(sent_events) >= 4
     assert sent_events[0].vendor_id == "03EB"
     assert sent_events[0].product_id == "2042"
-    assert sys.platform is not None
+    assert sent_events[0].device_path == "/dev/input/event9"
+    assert sent_events[0].device_name == "Hotplugged BadUSB"
+    assert sent_events[0].attribution_method == "linux_evdev"
+    assert len({ev.key_token for ev in sent_events[:4]}) == 4
+    assert backend.get_status()["status"] == "INACTIVE"
 
 
 def test_windows_raw_input_backend_live_start_stop():
@@ -428,3 +431,288 @@ def test_linux_evdev_attribution_uses_inventory_device_id_resolver():
     assert [e.device_id for e in sent] == [inventory_id] * 3
     assert resolved_paths == ["/dev/input/event7"]  # resolved once per node, cached
     assert all("HID_UNIQ" not in (e.device_id or "") for e in sent)
+
+
+def test_linux_evdev_select_error_drops_only_dead_fd_and_surfaces_hotplug_permission_denied() -> None:
+    import time
+
+    sent_events: list[HidKeystrokeEvent] = []
+
+    class FakeDev:
+        def __init__(self, path: str, fd: int, events_to_emit: list[Any]) -> None:
+            self.path = path
+            self.fd = fd
+            self.info = SimpleNamespace(vendor=0x046D, product=0xC31C)
+            self.name = f"Fake {path}"
+            self._events = list(events_to_emit)
+            self.closed = False
+
+        def capabilities(self, verbose: bool = False) -> dict[int, list[int]]:
+            del verbose
+            return {1: [30, 28]}
+
+        def read(self) -> list[Any]:
+            items, self._events = self._events, []
+            return items
+
+        def close(self) -> None:
+            self.closed = True
+            self.fd = -1
+
+    dead_dev = FakeDev("/dev/input/event1", 101, [])
+    live_dev = FakeDev(
+        "/dev/input/event2",
+        102,
+        [SimpleNamespace(type=1, code=30 + i, value=1) for i in range(3)],
+    )
+    backend: LinuxEvdevBackend
+
+    phase = {"scan": 0, "dead_fd": False}
+
+    def fake_list_devices() -> list[str]:
+        phase["scan"] += 1
+        if phase["scan"] == 1:
+            return ["/dev/input/event1", "/dev/input/event2"]
+        if phase["scan"] == 2:
+            return ["/dev/input/event1", "/dev/input/event2", "/dev/input/event3"]
+        return ["/dev/input/event2"]
+
+    def fake_input_device(path: str) -> FakeDev:
+        if path == "/dev/input/event1":
+            return dead_dev
+        if path == "/dev/input/event2":
+            return live_dev
+        raise PermissionError("Permission denied")
+
+    def fake_select(r: list[int], _w: list[int], _x: list[int], _t: float | None = None) -> tuple[list[int], list[int], list[int]]:
+        if 101 in r:
+            if len(r) == 1:
+                raise OSError(9, "Bad file descriptor")
+            phase["dead_fd"] = True
+            raise OSError(9, "Bad file descriptor")
+        if 102 in r:
+            return ([102], [], [])
+        return ([], [], [])
+
+    fake_evdev = SimpleNamespace(
+        list_devices=fake_list_devices,
+        ecodes=SimpleNamespace(EV_KEY=1, KEY_A=30, KEY_ENTER=28),
+        InputDevice=fake_input_device,
+    )
+    backend = LinuxEvdevBackend(
+        evdev_module=fake_evdev,
+        select_module=SimpleNamespace(select=fake_select),
+        hotplug_rescan_seconds=0.05,
+        device_id_resolver=lambda p: f"USB/1-1/VID_046D&PID_C31C/{p.rsplit('/', 1)[-1]}",
+    )
+    backend._device_id_cache["/dev/input/event1"] = "cached_1"
+
+    assert backend.start(sent_events.append) is True
+    deadline = time.monotonic() + 1.5
+    while len(sent_events) < 3 and time.monotonic() < deadline:
+        time.sleep(0.02)
+
+    assert dead_dev.closed is True
+    assert "/dev/input/event1" not in backend._device_id_cache
+    assert len(sent_events) == 3
+
+    # Wait for hotplug scan #2 which hits PermissionError on /dev/input/event3 -> DEGRADED
+    deadline = time.monotonic() + 1.0
+    while backend.get_status()["status"] != "DEGRADED" and time.monotonic() < deadline:
+        time.sleep(0.02)
+    degraded_status = backend.get_status()
+    assert degraded_status["status"] == "DEGRADED"
+    assert "not readable" in degraded_status["detail"].lower()
+
+    backend.stop()
+    assert backend.get_status()["status"] == "INACTIVE"
+
+
+def test_linux_evdev_uses_pyudev_monitor_fd_in_select() -> None:
+    import time
+
+    sent: list[HidKeystrokeEvent] = []
+    udev_polls = {"count": 0}
+    mon_closed = {"closed": False}
+
+    class FakeDev:
+        def __init__(self, path: str, fd: int) -> None:
+            self.path = path
+            self.fd = fd
+            self.info = SimpleNamespace(vendor=0x03EB, product=0x2042)
+            self.name = "Udev Hotplug Kbd"
+            self._events = [SimpleNamespace(type=1, code=30, value=1)]
+
+        def capabilities(self, verbose: bool = False) -> dict[int, list[int]]:
+            del verbose
+            return {1: [30, 28]}
+
+        def read(self) -> list[Any]:
+            items, self._events = self._events, []
+            return items
+
+        def close(self) -> None:
+            self.fd = -1
+
+    hot_dev = FakeDev("/dev/input/event8", 208)
+    list_calls = {"n": 0}
+
+    def fake_list_devices() -> list[str]:
+        list_calls["n"] += 1
+        return [] if list_calls["n"] == 1 else ["/dev/input/event8"]
+
+    class FakeMonitor:
+        def filter_by(self, subsystem: str) -> None:
+            assert subsystem == "input"
+
+        def start(self) -> None:
+            return None
+
+        def fileno(self) -> int:
+            return 777
+
+        def poll(self, timeout: float = 0) -> Any:
+            del timeout
+            udev_polls["count"] += 1
+            return object() if udev_polls["count"] == 1 else None
+
+        def close(self) -> None:
+            mon_closed["closed"] = True
+
+    fake_pyudev = SimpleNamespace(
+        Context=lambda: object(),
+        Monitor=SimpleNamespace(from_netlink=lambda _ctx: FakeMonitor()),
+    )
+
+    def fake_select(r: list[int], _w: list[int], _x: list[int], _t: float | None = None) -> tuple[list[int], list[int], list[int]]:
+        if 208 in r:
+            return ([208], [], [])
+        if 777 in r and udev_polls["count"] == 0:
+            return ([777], [], [])
+        time.sleep(0.01)
+        return ([], [], [])
+
+    backend = LinuxEvdevBackend(
+        evdev_module=SimpleNamespace(
+            list_devices=fake_list_devices,
+            ecodes=SimpleNamespace(EV_KEY=1, KEY_A=30, KEY_ENTER=28),
+            InputDevice=lambda _p: hot_dev,
+        ),
+        select_module=SimpleNamespace(select=fake_select),
+        pyudev_module=fake_pyudev,
+        hotplug_rescan_seconds=60.0,  # large interval: hotplug must arrive via pyudev FD, not timer
+    )
+    assert backend.start(sent.append) is True
+    deadline = time.monotonic() + 1.0
+    while not sent and time.monotonic() < deadline:
+        time.sleep(0.01)
+    backend.stop()
+    assert len(sent) == 1
+    assert mon_closed["closed"] is True
+
+
+def test_badusb_detector_evicts_trackers_on_disconnect_and_ttl(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    del tmp_path
+    clock = {"now": 1000.0}
+    monkeypatch.setattr("usb_analyzer.hid_detector.detector.time.monotonic", lambda: clock["now"])
+
+    detector = BadUsbDetector(
+        event_sink=FakeSink(),
+        backend=NullHidBackend("test"),
+        tracker_ttl_seconds=10.0,
+        max_device_trackers=16,
+    )
+    kbd_id = r"USB\VID_046D&PID_C31C\KBD_EVICT"
+    detector.register_hid_device(kbd_id, "Logitech", vendor_id="046D", product_id="C31C")
+    detector.on_keystroke(
+        "a",
+        timestamp=clock["now"],
+        device_path=r"HID\VID_046D&PID_C31C&MI_00\7&123&0&0000",
+        vendor_id="046D",
+        product_id="C31C",
+        attribution_method="windows_raw_input_hdevice",
+    )
+    assert len(detector._trackers_by_device) == 1
+    detector.unregister_hid_device(kbd_id)
+    assert detector._trackers_by_device == {}
+
+    # TTL eviction removes stale trackers on new keystroke activity
+    detector.on_keystroke("a", timestamp=clock["now"], device_id="USB\\VID_1111&PID_2222\\STALE")
+    assert "usb\\vid_1111&pid_2222\\stale" in detector._trackers_by_device
+    clock["now"] += 20.0
+    detector.on_keystroke("b", timestamp=clock["now"], device_id="USB\\VID_1111&PID_3333\\FRESH")
+    assert "usb\\vid_1111&pid_2222\\stale" not in detector._trackers_by_device
+    assert "usb\\vid_1111&pid_3333\\fresh" in detector._trackers_by_device
+
+
+def test_windows_raw_input_session0_wording_is_truthful() -> None:
+    import inspect
+
+    from usb_analyzer.hid_detector import detector as det_mod
+
+    src = inspect.getsource(det_mod.WindowsRawInputBackend._run_message_loop)
+    assert "interactive desktop HID helper" not in src
+    assert "DEGRADED" in src
+    assert "scheduled-task" in src
+
+
+def test_parse_raw_input_device_path_and_null_backend() -> None:
+    from usb_analyzer.hid_detector.detector import parse_raw_input_device_path
+
+    parsed = parse_raw_input_device_path(
+        r"\\?\HID#VID_046D&PID_C31C&MI_00#7&1234abcd&0&0000#{884b96c3-56ef-11d1-bc8c-00a0c91405dd}"
+    )
+    assert parsed == {
+        "pnp_id": r"HID\VID_046D&PID_C31C&MI_00\7&1234abcd&0&0000",
+        "vendor_id": "046D",
+        "product_id": "C31C",
+        "instance_id": "7&1234abcd&0&0000",
+    }
+
+    nt_parsed = parse_raw_input_device_path(r"\??\ROOT#RDP_KBD#0000")
+    assert nt_parsed["pnp_id"] == r"ROOT\RDP_KBD\0000"
+    assert nt_parsed["vendor_id"] is None and nt_parsed["product_id"] is None
+
+    empty_parsed = parse_raw_input_device_path("   ")
+    assert empty_parsed["pnp_id"] is None and empty_parsed["instance_id"] is None
+
+    null_backend = NullHidBackend("explicit reason")
+    assert null_backend.start(lambda _ev: None) is False
+    null_backend.stop()
+    assert null_backend.get_status() == {
+        "status": "UNAVAILABLE",
+        "per_device_attribution": False,
+        "backend": "null",
+        "detail": "explicit reason",
+    }
+
+
+def test_linux_evdev_backend_reports_error_on_crash_or_dead_thread() -> None:
+    class CrashEvdev:
+        ecodes = SimpleNamespace(EV_KEY=1, KEY_A=30, KEY_ENTER=28)
+
+        @staticmethod
+        def list_devices() -> list[str]:
+            return []
+
+    def crashing_open_udev() -> tuple[Any, int | None]:
+        raise RuntimeError("boom udev")
+
+    backend = LinuxEvdevBackend(
+        evdev_module=CrashEvdev(),
+        device_id_resolver=lambda _dev: "usb:1",
+    )
+    backend._open_udev_monitor = crashing_open_udev  # type: ignore[method-assign]
+    assert backend.start(lambda _ev: None) is True
+    assert backend._thread is not None
+    backend._thread.join(timeout=2.0)
+    status = backend.get_status()
+    assert status["status"] == "ERROR"
+    assert "boom udev" in str(status["last_error"])
+
+    # Even if status stayed ACTIVE before an unstopped thread died cleanly, get_status detects the dead thread
+    backend._status = "ACTIVE"
+    backend._stop_event.clear()
+    status_dead = backend.get_status()
+    assert status_dead["status"] == "ERROR"
+    backend.stop()

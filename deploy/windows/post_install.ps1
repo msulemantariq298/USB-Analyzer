@@ -38,6 +38,7 @@ if (Test-Path -LiteralPath $statePath -PathType Leaf) {
     $state = Get-Content -LiteralPath $statePath -Raw | ConvertFrom-Json
 }
 $tasksExist = @(Get-UATaskNames | Where-Object { $null -ne (Get-ScheduledTask -TaskName $_ -ErrorAction SilentlyContinue) }).Count -gt 0
+$layoutExistedAtStart = Test-Path -LiteralPath $layout.LayoutFile -PathType Leaf
 
 function Invoke-Script {
     param([string]$Name, [string[]]$Arguments)
@@ -60,6 +61,12 @@ function Invoke-Rollback {
     try { Stop-UARuntime -AppDir $layout.AppDir -LogPath $LogPath | Out-Null } catch { Write-UALog -LogPath $LogPath -Message "[WARN] $_" }
 
     if ($null -eq $state) {
+        if (-not $tasksExist) {
+            Restore-UATaskXmlSnapshots -ExpectedTaskNames @() -LogPath $LogPath | Out-Null
+        }
+        if (-not $layoutExistedAtStart -and (Test-Path -LiteralPath $layout.LayoutFile -PathType Leaf)) {
+            Remove-Item -LiteralPath $layout.LayoutFile -Force -ErrorAction SilentlyContinue
+        }
         Write-UALog -LogPath $LogPath -Message "[ROLLBACK] Fresh install: nothing to restore. Fix the reported problem and re-run setup."
         return
     }
@@ -68,9 +75,13 @@ function Invoke-Rollback {
         Remove-Item -LiteralPath $layout.PackageDir -Recurse -Force -ErrorAction SilentlyContinue
         Copy-Item -LiteralPath (Join-Path $snapshot "code\usb_analyzer") -Destination $layout.CodeDir -Recurse -Force
         Copy-Item -LiteralPath (Join-Path $snapshot "code\pyproject.toml") -Destination $layout.Pyproject -Force
-        foreach ($item in @("deploy", "start_usb_analyzer.bat", "stop_usb_analyzer.bat", "MANIFEST.sha256")) {
+        foreach ($item in @("deploy", "start_usb_analyzer.bat", "stop_usb_analyzer.bat", "MANIFEST.sha256", "usb_analyzer_layout.cmd")) {
             $source = Join-Path $snapshot $item
             if (Test-Path -LiteralPath $source) { Copy-Item -LiteralPath $source -Destination $layout.AppDir -Recurse -Force }
+        }
+        $layoutSnap = Join-Path $snapshot "usb_analyzer_layout.cmd"
+        if (-not (Test-Path -LiteralPath $layoutSnap -PathType Leaf) -and (Test-Path -LiteralPath $layout.LayoutFile -PathType Leaf)) {
+            Remove-Item -LiteralPath $layout.LayoutFile -Force -ErrorAction SilentlyContinue
         }
         Write-UALog -LogPath $LogPath -Message "[ROLLBACK] Restored previous program code ($($state.from_version))."
     }
@@ -79,23 +90,38 @@ function Invoke-Rollback {
         Rename-Item -LiteralPath $layout.VenvPrevious -NewName (Split-Path -Leaf $layout.VenvDir)
         Write-UALog -LogPath $LogPath -Message "[ROLLBACK] Restored previous virtual environment."
     }
-    if ($state.backup_path -and (Test-Path -LiteralPath $layout.VenvPython)) {
-        $now = Invoke-UAHelper -Python $layout.VenvPython -Helper $layout.Helper -Arguments @("schema-version", "--db", $state.database_path)
+    $dbPython = if (Test-Path -LiteralPath $layout.VenvPython -PathType Leaf) {
+        $layout.VenvPython
+    } else {
+        try { Find-UABasePython -Helper $layout.Helper -LogPath $LogPath } catch { $null }
+    }
+    if ($state.backup_path -and $dbPython) {
+        $now = Invoke-UAHelper -Python $dbPython -Helper $layout.Helper -Arguments @("schema-version", "--db", $state.database_path)
         $schemaNow = if ($now.Json) { $now.Json.user_version } else { $null }
         if ($schemaNow -ne $state.schema_before) {
-            $restore = Invoke-UAHelper -Python $layout.VenvPython -Helper $layout.Helper -Arguments @("restore-db", "--db", $state.database_path, "--backup", $state.backup_path)
+            $restore = Invoke-UAHelper -Python $dbPython -Helper $layout.Helper -Arguments @("restore-db", "--db", $state.database_path, "--backup", $state.backup_path)
             Write-UALog -LogPath $LogPath -Message "[ROLLBACK] Database restore: $($restore.Raw)"
         } else {
             Write-UALog -LogPath $LogPath -Message "[ROLLBACK] Schema unchanged ($schemaNow); live database kept. Backup: $($state.backup_path)"
         }
     }
-    if ($state.tasks_present) {
-        foreach ($taskName in @("USBAnalyzerAPI", "USBAnalyzerMonitor")) {
+    $tasksSnapDir = if ($state.PSObject.Properties.Name -contains "tasks_snapshot") { $state.tasks_snapshot } else { $null }
+    $expectedTasks = if (($state.PSObject.Properties.Name -contains "task_names") -and $null -ne $state.task_names) {
+        @($state.task_names)
+    } elseif ($state.tasks_present) {
+        @(Get-UATaskNames)
+    } else {
+        @()
+    }
+    Restore-UATaskXmlSnapshots -SnapshotDir $tasksSnapDir -ExpectedTaskNames $expectedTasks -LogPath $LogPath | Out-Null
+    if ($state.tasks_present -or $expectedTasks.Count -gt 0) {
+        $toStart = if ($expectedTasks.Count -gt 0) { $expectedTasks } else { @(Get-UATaskNames) }
+        foreach ($taskName in $toStart) {
             Start-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
         }
         Write-UALog -LogPath $LogPath -Message "[ROLLBACK] Restarted the previous Scheduled Tasks."
     }
-    Write-UALog -LogPath $LogPath -Message "[ROLLBACK] Done. Re-run the previous version's installer to make 'Installed apps' show the restored version."
+    Write-UALog -LogPath $LogPath -Message "[ROLLBACK] Done. Restored previous code, layout, Scheduled Tasks, and database state."
 }
 
 try {

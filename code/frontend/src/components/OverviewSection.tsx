@@ -125,7 +125,7 @@ export function OverviewSection({
         datasets: [
           {
             data: [1],
-            backgroundColor: ["rgba(252, 251, 248, 0.25)"],
+            backgroundColor: ["rgba(252, 251, 248, 0.45)"],
             borderColor: "#122B1D",
             borderWidth: 2,
             borderRadius: 4,
@@ -136,10 +136,9 @@ export function OverviewSection({
       options: {
         responsive: true,
         maintainAspectRatio: false,
-        animation: {
-          duration: prefersReducedMotion() ? 0 : 600,
-          easing: "easeOutQuart",
-        },
+        animation: prefersReducedMotion()
+          ? { duration: 420, easing: "easeOutCubic" }
+          : { duration: 750, easing: "easeOutQuart" },
         cutout: "76%",
         plugins: {
           legend: { display: false },
@@ -192,7 +191,7 @@ export function OverviewSection({
     if (totalPostureDevices === 0) {
       chart.data.labels = ["No Active Devices"];
       dataset.data = [1];
-      dataset.backgroundColor = ["rgba(252, 251, 248, 0.25)"];
+      dataset.backgroundColor = ["rgba(252, 251, 248, 0.45)"];
     } else {
       chart.data.labels = ["Safe", "Warnings", "Threats"];
       dataset.data = [safeDevices, warningDevices, blockedDevices];
@@ -421,9 +420,11 @@ export function OverviewSection({
                 className={`healthy-badge ${healthBadgeState.cls}`.trim()}
                 id="health-status-badge"
               >
-                {blockedDevices > 0 ? (
+                {!apiOnline || !summary ? (
+                  <AlertTriangle size={13} aria-hidden="true" />
+                ) : blockedDevices > 0 ? (
                   <ShieldAlert size={13} aria-hidden="true" />
-                ) : warningDevices > 0 ? (
+                ) : warningDevices > 0 || scansIncomplete ? (
                   <AlertTriangle size={13} aria-hidden="true" />
                 ) : (
                   <ShieldCheck size={13} aria-hidden="true" />
@@ -592,8 +593,11 @@ export function OverviewSection({
             <span className="capability-strip-title">
               Authoritative Host Capabilities
               <span className="capability-strip-meta">
-                {capabilities?.os_platform.toUpperCase()} · Python {capabilities?.python_version} ·{" "}
-                {capabilities?.is_admin ? "Elevated Admin/Root" : "Standard User (Non-Admin)"}
+                {apiOnline
+                  ? `${capabilities?.os_platform.toUpperCase()} · Python ${capabilities?.python_version} · ${
+                      capabilities?.is_admin ? "Elevated Admin/Root" : "Standard User (Non-Admin)"
+                    }`
+                  : "API offline — live host capabilities unavailable"}
               </span>
             </span>
             <div className="capability-strip-links">
@@ -623,7 +627,9 @@ export function OverviewSection({
                     <span className="capability-chip-name">{cap.title}</span>
                     <span className={`badge-status ${pres.badgeClass}`}>{pres.label}</span>
                   </div>
-                  <span className="capability-chip-sub">{cap.sub}</span>
+                  <span className="capability-chip-sub">
+                    {apiOnline ? cap.sub : "Unavailable (API offline)"}
+                  </span>
                 </button>
               );
             })}

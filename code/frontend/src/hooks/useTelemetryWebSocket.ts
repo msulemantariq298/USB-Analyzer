@@ -14,6 +14,10 @@ interface UseTelemetryWebSocketOptions {
   onFrame: (frame: WsTelemetryFrame) => void;
   /** Renews the browser session (POST /auth/session); resolves true on success. */
   renewSession: () => Promise<boolean>;
+  /** Returns the current CSRF token for the first-frame WebSocket auth handshake. */
+  getCsrfToken?: () => string | null;
+  /** Static CSRF token fallback when `getCsrfToken` is not provided. */
+  csrfToken?: string | null;
   /** Called after every successful reconnect so missed events are backfilled. */
   onReconnected?: () => void;
   /** Called once when reconnecting stops for good. */
@@ -37,6 +41,8 @@ export function useTelemetryWebSocket({
   enabled,
   onFrame,
   renewSession,
+  getCsrfToken,
+  csrfToken,
   onReconnected,
   onStopped,
   createSocket,
@@ -49,12 +55,23 @@ export function useTelemetryWebSocket({
   const callbacks = useRef({
     onFrame,
     renewSession,
+    getCsrfToken,
+    csrfToken,
     onReconnected,
     onStopped,
     createSocket,
     random,
   });
-  callbacks.current = { onFrame, renewSession, onReconnected, onStopped, createSocket, random };
+  callbacks.current = {
+    onFrame,
+    renewSession,
+    getCsrfToken,
+    csrfToken,
+    onReconnected,
+    onStopped,
+    createSocket,
+    random,
+  };
 
   useEffect(() => {
     if (!enabled) {
@@ -120,34 +137,41 @@ export function useTelemetryWebSocket({
           socket.close();
           return;
         }
-        // The server accepts first and authenticates afterwards, so "open" is not yet
-        // "connected": the first frame (type "connected") proves authentication.
-        pingTimer = setInterval(() => {
-          if (socket.readyState === WebSocket.OPEN) socket.send("ping");
-        }, KEEPALIVE_INTERVAL_MS);
+        // Browser cookie connections MUST send { type: "auth", csrf_token } as the first
+        // frame before the server confirms readiness with { type: "connected" }.
+        const token = callbacks.current.getCsrfToken?.() ?? callbacks.current.csrfToken ?? null;
+        if (token) {
+          socket.send(JSON.stringify({ type: "auth", csrf_token: token }));
+        }
       };
 
       socket.onmessage = (event: MessageEvent) => {
         if (disposed || ws !== socket) return;
+        if (event.data === "pong") return;
+        let parsed: WsTelemetryFrame | null = null;
+        try {
+          parsed = JSON.parse(String(event.data)) as WsTelemetryFrame;
+        } catch {
+          return;
+        }
+        if (!parsed || typeof parsed.type !== "string") return;
         if (!authenticated) {
+          if (parsed.type !== "connected") return;
           authenticated = true;
           renewedSinceLastAuth = false;
           attempt = 0;
           setWsState("open");
+          if (pingTimer === null) {
+            pingTimer = setInterval(() => {
+              if (socket.readyState === WebSocket.OPEN) socket.send("ping");
+            }, KEEPALIVE_INTERVAL_MS);
+          }
           if (everAuthenticated) {
             callbacks.current.onReconnected?.();
           }
           everAuthenticated = true;
         }
-        if (event.data === "pong") return;
-        try {
-          const parsed = JSON.parse(String(event.data)) as WsTelemetryFrame;
-          if (parsed && typeof parsed.type === "string") {
-            callbacks.current.onFrame(parsed);
-          }
-        } catch {
-          // Ignore malformed keepalive/text frames
-        }
+        callbacks.current.onFrame(parsed);
       };
 
       socket.onclose = (event: CloseEvent) => {

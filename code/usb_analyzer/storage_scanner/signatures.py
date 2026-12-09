@@ -19,6 +19,7 @@ window must pass it explicitly because the header is not in the window).
 from __future__ import annotations
 
 import bz2
+import contextlib
 import gzip
 import hashlib
 import io
@@ -34,7 +35,7 @@ from collections import OrderedDict
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from pathlib import Path, PurePosixPath, PureWindowsPath
-from typing import IO, Any
+from typing import IO, Any, cast
 
 import yara_x
 
@@ -85,6 +86,11 @@ DEFAULT_RULES_DIR = Path(__file__).resolve().parent / "rules"
 INDICATOR_NAMESPACE = "usb_indicators"
 _HEADER_BYTES = 40 * 1024
 _MIN_BOMB_BYTES = 1024 * 1024
+_BOUNDED_CHUNK_BYTES = 65536
+_TAR_TAIL_BYTES = 65536
+_MAX_TAR_METADATA_BYTES = 1024 * 1024
+_MAX_TAR_PAX_HEADERS = 256
+_MAX_TAR_SPARSE_EXTENDED = 512
 _MAX_PATTERNS_PER_MATCH = 32
 _SPOOL_MEMORY_BYTES = 8 * 1024 * 1024
 _BUNDLE_CACHE_MAX = 8
@@ -422,10 +428,176 @@ class ContentAnalysis:
     read_error: BaseException | None
 
 
+class _StreamStoppedError(Exception):
+    """Raised by _BoundedStreamReader when scan cancellation or time budget expires."""
+
+
+class _ArchiveBombError(Exception):
+    """Raised by _BoundedStreamReader when decompressed bytes exceed archive_max_ratio."""
+
+
+class _ArchiveLimitError(Exception):
+    """Raised when archive metadata headers exceed configured bounds."""
+
+
+class _PrefixStream:
+    """Prepends already-read magic bytes in front of a non-seekable byte stream."""
+
+    def __init__(self, prefix: bytes, rest: IO[bytes]) -> None:
+        self._prefix = prefix
+        self._offset = 0
+        self._rest = rest
+
+    def read(self, n: int = -1) -> bytes:
+        if self._offset < len(self._prefix):
+            if n is None or n < 0:
+                chunk = self._prefix[self._offset :]
+                self._offset = len(self._prefix)
+                return chunk + self._rest.read()
+            end = min(len(self._prefix), self._offset + n)
+            chunk = self._prefix[self._offset : end]
+            self._offset = end
+            if len(chunk) < n:
+                chunk += self._rest.read(n - len(chunk))
+            return chunk
+        return self._rest.read(n)
+
+
+class _BoundedStreamReader:
+    """Bounded streaming wrapper enforcing <=64 KiB chunks, ctx.stopped(), bomb ratio, and tail capture."""
+
+    def __init__(
+        self,
+        raw: Any,
+        *,
+        ctx: _ArchiveContext,
+        max_ratio_bytes: int | None = None,
+        tail_limit: int = 0,
+    ) -> None:
+        self._raw = raw
+        self._ctx = ctx
+        self._max_ratio_bytes = max_ratio_bytes
+        self._tail_limit = tail_limit
+        self._tail = bytearray()
+        self._tail_start = 0
+        self.bytes_read = 0
+
+    def readable(self) -> bool:
+        return True
+
+    def seekable(self) -> bool:
+        return False
+
+    def _check_limits(self) -> None:
+        if self._ctx.cancel is not None and self._ctx.cancel.cancelled:
+            raise _StreamStoppedError("scan cancelled")
+        if self._ctx.deadline is not None and self._ctx.deadline.expired:
+            raise _StreamStoppedError("time budget exhausted")
+
+    def read(self, n: int = -1) -> bytes:
+        self._check_limits()
+        to_read = _BOUNDED_CHUNK_BYTES if (n is None or n < 0 or n > _BOUNDED_CHUNK_BYTES) else int(n)
+        if to_read == 0:
+            return b""
+        chunk = self._raw.read(to_read)
+        if not chunk:
+            return b""
+        self.bytes_read += len(chunk)
+        if self._max_ratio_bytes is not None and self.bytes_read > self._max_ratio_bytes:
+            raise _ArchiveBombError(
+                f"decompression bomb characteristics (expanded beyond {self._ctx.limits.archive_max_ratio:.0f}x)"
+            )
+        if self._tail_limit > 0:
+            self._tail.extend(chunk)
+            if len(self._tail) > self._tail_limit * 2:
+                drop = len(self._tail) - self._tail_limit
+                del self._tail[:drop]
+                self._tail_start += drop
+        self._check_limits()
+        return chunk
+
+    def tail_from(self, offset: int) -> bytes:
+        if self._tail_limit <= 0 or offset < self._tail_start:
+            return b""
+        pos = max(0, offset - self._tail_start)
+        return bytes(self._tail[pos:])
+
+
+class _BoundedTarInfo(tarfile.TarInfo):
+    """TarInfo subclass enforcing bounds on PAX / GNU longname / sparse metadata headers."""
+
+    def _proc_pax(self, tarfile_obj: tarfile.TarFile) -> tarfile.TarInfo:
+        if self.size < 0 or self.size > _MAX_TAR_METADATA_BYTES:
+            raise _ArchiveLimitError(
+                f"PAX extended header size ({self.size} bytes) exceeds metadata limit ({_MAX_TAR_METADATA_BYTES})"
+            )
+        if len(getattr(tarfile_obj, "pax_headers", {})) > _MAX_TAR_PAX_HEADERS:
+            raise _ArchiveLimitError(f"PAX header count exceeds limit ({_MAX_TAR_PAX_HEADERS})")
+        member: tarfile.TarInfo = tarfile.TarInfo._proc_pax(self, tarfile_obj)  # type: ignore[attr-defined]
+        if len(getattr(tarfile_obj, "pax_headers", {})) > _MAX_TAR_PAX_HEADERS:
+            raise _ArchiveLimitError(f"PAX header count exceeds limit ({_MAX_TAR_PAX_HEADERS})")
+        return member
+
+    def _proc_gnulong(self, tarfile_obj: tarfile.TarFile) -> tarfile.TarInfo:
+        if self.size < 0 or self.size > _MAX_TAR_METADATA_BYTES:
+            raise _ArchiveLimitError(
+                f"GNU longname/longlink header size ({self.size} bytes) exceeds metadata limit ({_MAX_TAR_METADATA_BYTES})"
+            )
+        member: tarfile.TarInfo = tarfile.TarInfo._proc_gnulong(self, tarfile_obj)  # type: ignore[attr-defined]
+        return member
+
+    def _proc_sparse(self, tarfile_obj: tarfile.TarFile) -> tarfile.TarInfo:
+        if self.size < 0:
+            raise tarfile.HeaderError("negative sparse size")
+        structs, isextended, origsize = self._sparse_structs  # type: ignore[attr-defined]
+        if origsize < 0:
+            raise tarfile.HeaderError("negative sparse origsize")
+        del self._sparse_structs  # type: ignore[attr-defined]
+        extended_blocks = 0
+        while isextended:
+            extended_blocks += 1
+            if extended_blocks > _MAX_TAR_SPARSE_EXTENDED:
+                raise _ArchiveLimitError(f"GNU sparse extended header blocks exceed limit ({_MAX_TAR_SPARSE_EXTENDED})")
+            buf = tarfile_obj.fileobj.read(tarfile.BLOCKSIZE)
+            if len(buf) < tarfile.BLOCKSIZE:
+                raise tarfile.HeaderError("truncated sparse header")
+            pos = 0
+            for _ in range(21):
+                try:
+                    offset = tarfile.nti(buf[pos : pos + 12])  # type: ignore[attr-defined]
+                    numbytes = tarfile.nti(buf[pos + 12 : pos + 24])  # type: ignore[attr-defined]
+                except ValueError:
+                    break
+                if offset and numbytes:
+                    structs.append((offset, numbytes))
+                pos += 24
+            isextended = bool(buf[504])
+        self.sparse = structs
+        self.offset_data = tarfile_obj.fileobj.tell()
+        tarfile_obj.offset = self.offset_data + self._block(self.size)  # type: ignore[attr-defined]
+        self.size = origsize
+        return self
+
+
+def _peek_magic(handle: IO[bytes], length: int = 8) -> tuple[bytes, IO[bytes]]:
+    if getattr(handle, "seekable", lambda: False)():
+        try:
+            pos = handle.tell()
+            magic = handle.read(length)
+            handle.seek(pos)
+            return magic, handle
+        except OSError:
+            pass
+    magic = handle.read(length)
+    if not magic:
+        return b"", handle
+    return magic, _PrefixStream(magic, handle)  # type: ignore[return-value]
+
+
 class _GuardedReader:
     """Wraps a decompressing reader and stops once the expansion ratio exceeds the limit."""
 
-    def __init__(self, raw: IO[bytes] | io.BufferedIOBase, compressed_size: int, max_ratio: float) -> None:
+    def __init__(self, raw: IO[bytes] | io.BufferedIOBase | _BoundedStreamReader, compressed_size: int, max_ratio: float) -> None:
         self._raw = raw
         self._allowed = max(_MIN_BOMB_BYTES, int(max(1, compressed_size) * max_ratio))
         self.total = 0
@@ -734,6 +906,12 @@ class SignatureEngine:
             if read_total >= cap:
                 try:
                     more = reader.read(1)
+                except _StreamStoppedError:
+                    stop_reason = "cancelled" if (cancel is not None and cancel.cancelled) else "time"
+                    break
+                except _ArchiveBombError:
+                    stop_reason = "bomb"
+                    break
                 except _READ_ERRORS:
                     more = b""
                 if more:
@@ -741,6 +919,12 @@ class SignatureEngine:
                 break
             try:
                 chunk = reader.read(min(window, cap - read_total))
+            except _StreamStoppedError:
+                stop_reason = "cancelled" if (cancel is not None and cancel.cancelled) else "time"
+                break
+            except _ArchiveBombError:
+                stop_reason = "bomb"
+                break
             except _READ_ERRORS as exc:
                 stop_reason = "read_error"
                 read_error = exc
@@ -773,6 +957,8 @@ class SignatureEngine:
             gaps.append(f"time budget exhausted after {read_total} bytes; remainder not inspected")
         elif stop_reason == "cancelled":
             gaps.append(f"scan cancelled after {read_total} bytes; remainder not inspected")
+        elif stop_reason == "bomb":
+            gaps.append(f"decompression bomb characteristics after {read_total} bytes; remainder not inspected")
         elif stop_reason == "read_error":
             gaps.append(f"read failed after {read_total} bytes ({type(read_error).__name__}: {read_error})")
         whole = stop_reason is None
@@ -975,7 +1161,7 @@ class SignatureEngine:
 
     def _scan_member(
         self,
-        reader: IO[bytes] | io.BufferedIOBase,
+        reader: IO[bytes] | io.BufferedIOBase | _BoundedStreamReader,
         member_name: str,
         display_path: str,
         *,
@@ -1027,7 +1213,7 @@ class SignatureEngine:
             for m in ioc_matches:
                 m["archive_member"] = display_path
                 ctx.ioc_matches.append(m)
-            if guard is not None and guard.bomb:
+            if (guard is not None and guard.bomb) or outcome.stop_reason == "bomb":
                 _append_unique(ctx.flags, FLAG_ZIP_BOMB)
                 _append_unique(ctx.flags, FLAG_ARCHIVE_LIMIT)
                 ctx.gap(f"{display_path}: decompression bomb characteristics (expanded beyond {limits.archive_max_ratio:.0f}x); member truncated")
@@ -1195,56 +1381,211 @@ class SignatureEngine:
                         ctx=ctx,
                     )
 
-    def _inspect_tar(self, handle: IO[bytes], name: str, *, depth: int, ctx: _ArchiveContext, compressed_size: int) -> None:
-        """Lazy streaming TAR walk: headers are read one at a time and never accumulated."""
-        limits = ctx.limits
-        headers = 0
-        expanded = 0
-        try:
-            tf = tarfile.open(fileobj=handle, mode="r|*")  # noqa: SIM115 - closed in finally
-        except tarfile.CompressionError as exc:
-            _append_unique(ctx.flags, FLAG_UNSUPPORTED_ARCHIVE)
-            ctx.gap(f"{name}: unsupported tar compression ({exc})")
-            return
-        except (tarfile.TarError, OSError, EOFError, zlib.error, lzma.LZMAError) as exc:
+    def _check_tar_trailing_bytes(
+        self,
+        tar_reader: _BoundedStreamReader,
+        *,
+        eof_offset: int,
+        name: str,
+        headers: int,
+        ctx: _ArchiveContext,
+    ) -> None:
+        """Inspect trailing bytes after tf.next() returns None so corrupt headers/trailers are never missed."""
+        already = tar_reader.tail_from(eof_offset)
+        if already.strip(b"\x00"):
             _append_unique(ctx.flags, FLAG_CORRUPT_CONTAINER)
-            ctx.gap(f"{name}: corrupt TAR ({type(exc).__name__}: {exc})")
+            ctx.gap(f"{name}: corrupt TAR header or trailing non-zero data after entry {headers}")
             return
         try:
             while True:
+                rem = tar_reader.read(_BOUNDED_CHUNK_BYTES)
+                if not rem:
+                    break
+                if rem.strip(b"\x00"):
+                    _append_unique(ctx.flags, FLAG_CORRUPT_CONTAINER)
+                    ctx.gap(f"{name}: trailing non-zero data after TAR EOF (after {headers} entries)")
+                    break
+        except _StreamStoppedError as exc:
+            _append_unique(ctx.flags, FLAG_ARCHIVE_LIMIT)
+            ctx.gap(f"{name}: archive inspection stopped while verifying TAR trailer ({exc})")
+        except _ArchiveBombError as exc:
+            _append_unique(ctx.flags, FLAG_ZIP_BOMB)
+            _append_unique(ctx.flags, FLAG_ARCHIVE_LIMIT)
+            ctx.gap(f"{name}: {exc}")
+        except (tarfile.TarError, OSError, EOFError, zlib.error, lzma.LZMAError) as exc:
+            _append_unique(ctx.flags, FLAG_CORRUPT_CONTAINER)
+            ctx.gap(f"{name}: corrupt TAR stream after {headers} entries ({type(exc).__name__}: {exc})")
+
+    def _inspect_tar(self, handle: IO[bytes], name: str, *, depth: int, ctx: _ArchiveContext, compressed_size: int) -> None:
+        """Lazy streaming TAR walk: headers are read one at a time with bounded chunk/size/ratio checks."""
+        limits = ctx.limits
+        headers = 0
+        expanded = 0
+        magic, src_handle = _peek_magic(handle, 8)
+        max_ratio_bytes = max(_MIN_BOMB_BYTES, int(max(1, compressed_size) * limits.archive_max_ratio))
+        with contextlib.ExitStack() as stack:
+            try:
+                if magic.startswith(b"\x1f\x8b"):
+                    raw_reader = _BoundedStreamReader(src_handle, ctx=ctx)
+                    decomp: Any = stack.enter_context(gzip.GzipFile(fileobj=cast(Any, raw_reader), mode="rb"))
+                    tar_reader = _BoundedStreamReader(
+                        decomp, ctx=ctx, max_ratio_bytes=max_ratio_bytes, tail_limit=_TAR_TAIL_BYTES
+                    )
+                    tar_mode = "r|"
+                elif magic.startswith(b"BZh"):
+                    raw_reader = _BoundedStreamReader(src_handle, ctx=ctx)
+                    decomp = stack.enter_context(bz2.BZ2File(cast(Any, raw_reader), mode="rb"))
+                    tar_reader = _BoundedStreamReader(
+                        decomp, ctx=ctx, max_ratio_bytes=max_ratio_bytes, tail_limit=_TAR_TAIL_BYTES
+                    )
+                    tar_mode = "r|"
+                elif magic.startswith(b"\xfd7zXZ\x00"):
+                    raw_reader = _BoundedStreamReader(src_handle, ctx=ctx)
+                    decomp = stack.enter_context(lzma.LZMAFile(cast(Any, raw_reader), mode="rb"))
+                    tar_reader = _BoundedStreamReader(
+                        decomp, ctx=ctx, max_ratio_bytes=max_ratio_bytes, tail_limit=_TAR_TAIL_BYTES
+                    )
+                    tar_mode = "r|"
+                else:
+                    tar_reader = _BoundedStreamReader(
+                        src_handle, ctx=ctx, max_ratio_bytes=max_ratio_bytes, tail_limit=_TAR_TAIL_BYTES
+                    )
+                    tar_mode = "r|*"
+                tf = stack.enter_context(
+                    tarfile.open(fileobj=cast(Any, tar_reader), mode=tar_mode, tarinfo=_BoundedTarInfo)  # type: ignore[call-overload]
+                )
+            except _StreamStoppedError as exc:
+                _append_unique(ctx.flags, FLAG_ARCHIVE_LIMIT)
+                ctx.gap(f"{name}: archive inspection stopped ({exc})")
+                return
+            except _ArchiveBombError as exc:
+                _append_unique(ctx.flags, FLAG_ZIP_BOMB)
+                _append_unique(ctx.flags, FLAG_ARCHIVE_LIMIT)
+                ctx.gap(f"{name}: {exc}")
+                return
+            except _ArchiveLimitError as exc:
+                _append_unique(ctx.flags, FLAG_ARCHIVE_LIMIT)
+                ctx.gap(f"{name}: {exc}")
+                return
+            except tarfile.CompressionError as exc:
+                _append_unique(ctx.flags, FLAG_UNSUPPORTED_ARCHIVE)
+                ctx.gap(f"{name}: unsupported tar compression ({exc})")
+                return
+            except (tarfile.TarError, OSError, EOFError, zlib.error, lzma.LZMAError) as exc:
+                _append_unique(ctx.flags, FLAG_CORRUPT_CONTAINER)
+                ctx.gap(f"{name}: corrupt TAR ({type(exc).__name__}: {exc})")
+                return
+
+            while True:
                 if ctx.stopped():
+                    _append_unique(ctx.flags, FLAG_ARCHIVE_LIMIT)
                     ctx.gap(f"{name}: archive inspection stopped (cancelled / time budget)")
+                    break
+                if ctx.budget <= 0:
+                    _append_unique(ctx.flags, FLAG_ARCHIVE_LIMIT)
+                    ctx.members_skipped += 1
+                    ctx.gap(f"{name}: archive byte budget exhausted")
                     break
                 if headers >= limits.archive_max_members:
                     try:
                         extra = tf.next()
-                    except (tarfile.TarError, OSError, EOFError, zlib.error, lzma.LZMAError):
-                        extra = None
+                    except _StreamStoppedError as exc:
+                        _append_unique(ctx.flags, FLAG_ARCHIVE_LIMIT)
+                        ctx.gap(f"{name}: archive inspection stopped ({exc})")
+                        break
+                    except _ArchiveBombError as exc:
+                        _append_unique(ctx.flags, FLAG_ZIP_BOMB)
+                        _append_unique(ctx.flags, FLAG_ARCHIVE_LIMIT)
+                        ctx.gap(f"{name}: {exc}")
+                        break
+                    except _ArchiveLimitError as exc:
+                        _append_unique(ctx.flags, FLAG_ARCHIVE_LIMIT)
+                        ctx.members_skipped += 1
+                        ctx.gap(f"{name}: {exc}")
+                        break
+                    except (tarfile.TarError, OSError, EOFError, zlib.error, lzma.LZMAError) as exc:
+                        _append_unique(ctx.flags, FLAG_CORRUPT_CONTAINER)
+                        ctx.gap(f"{name}: corrupt TAR after {headers} entries ({type(exc).__name__})")
+                        break
+                    _drop_parsed_tar_members(tf)
                     if extra is not None:
                         _append_unique(ctx.flags, FLAG_ARCHIVE_LIMIT)
                         ctx.members_skipped += 1
                         ctx.gap(f"{name}: more than archive_max_members ({limits.archive_max_members}) entries; remainder not enumerated")
+                        break
+                    self._check_tar_trailing_bytes(
+                        tar_reader, eof_offset=int(tf.offset), name=name, headers=headers, ctx=ctx
+                    )
                     break
                 try:
                     member = tf.next()
+                except _StreamStoppedError as exc:
+                    _append_unique(ctx.flags, FLAG_ARCHIVE_LIMIT)
+                    ctx.gap(f"{name}: archive inspection stopped ({exc})")
+                    break
+                except _ArchiveBombError as exc:
+                    _append_unique(ctx.flags, FLAG_ZIP_BOMB)
+                    _append_unique(ctx.flags, FLAG_ARCHIVE_LIMIT)
+                    ctx.gap(f"{name}: {exc}")
+                    break
+                except _ArchiveLimitError as exc:
+                    _append_unique(ctx.flags, FLAG_ARCHIVE_LIMIT)
+                    ctx.members_skipped += 1
+                    ctx.gap(f"{name}: {exc}")
+                    break
                 except (tarfile.TarError, OSError, EOFError, zlib.error, lzma.LZMAError) as exc:
                     _append_unique(ctx.flags, FLAG_CORRUPT_CONTAINER)
                     ctx.gap(f"{name}: corrupt TAR after {headers} entries ({type(exc).__name__})")
                     break
                 _drop_parsed_tar_members(tf)  # keep the incremental walk O(1) in memory
                 if member is None:
+                    self._check_tar_trailing_bytes(
+                        tar_reader, eof_offset=int(tf.offset), name=name, headers=headers, ctx=ctx
+                    )
                     break
                 headers += 1
                 if _is_unsafe_zip_member_path(member.name) or (
                     (member.issym() or member.islnk()) and _is_unsafe_zip_member_path(member.linkname or "x")
                 ):
                     _append_unique(ctx.flags, FLAG_ZIP_SLIP)
-                if not member.isfile():
-                    continue
-                if ctx.budget <= 0:
+                if member.size < 0:
+                    _append_unique(ctx.flags, FLAG_CORRUPT_CONTAINER)
+                    ctx.gap(f"{name}/{member.name}: negative TAR member size ({member.size})")
+                    break
+                if member.size > _MIN_BOMB_BYTES and member.size > max(1, compressed_size) * limits.archive_max_ratio:
+                    _append_unique(ctx.flags, FLAG_ZIP_BOMB)
                     _append_unique(ctx.flags, FLAG_ARCHIVE_LIMIT)
                     ctx.members_skipped += 1
-                    ctx.gap(f"{name}: archive byte budget exhausted")
+                    ctx.gap(
+                        f"{name}/{member.name}: declared size ({member.size} bytes) exceeds compression ratio limit "
+                        f"({limits.archive_max_ratio:.0f}x); member not extracted"
+                    )
+                    break
+                if not member.isfile():
+                    if member.size > limits.archive_max_member_bytes or member.size > ctx.budget:
+                        _append_unique(ctx.flags, FLAG_ARCHIVE_LIMIT)
+                        ctx.members_skipped += 1
+                        ctx.gap(
+                            f"{name}/{member.name}: non-regular member size ({member.size} bytes) exceeds inspection budget; "
+                            "archive traversal aborted"
+                        )
+                        break
+                    continue
+                if member.size > limits.archive_max_member_bytes:
+                    _append_unique(ctx.flags, FLAG_ARCHIVE_LIMIT)
+                    ctx.members_skipped += 1
+                    ctx.gap(
+                        f"{name}/{member.name}: declared size ({member.size} bytes) exceeds archive_max_member_bytes "
+                        f"({limits.archive_max_member_bytes}); member not extracted"
+                    )
+                    break
+                if member.size > ctx.budget:
+                    _append_unique(ctx.flags, FLAG_ARCHIVE_LIMIT)
+                    ctx.members_skipped += 1
+                    ctx.gap(
+                        f"{name}/{member.name}: declared size ({member.size} bytes) exceeds remaining archive budget "
+                        f"({ctx.budget} bytes); member not extracted"
+                    )
                     break
                 extracted = tf.extractfile(member)
                 if extracted is None:
@@ -1260,20 +1601,24 @@ class SignatureEngine:
                         depth=depth,
                         ctx=ctx,
                     )
-                expanded += before - ctx.budget
+                read_bytes = before - ctx.budget
+                expanded += read_bytes
                 if expanded > _MIN_BOMB_BYTES and expanded > max(1, compressed_size) * limits.archive_max_ratio:
                     _append_unique(ctx.flags, FLAG_ZIP_BOMB)
                     _append_unique(ctx.flags, FLAG_ARCHIVE_LIMIT)
                     ctx.gap(f"{name}: decompression bomb characteristics (expanded > {limits.archive_max_ratio:.0f}x)")
                     break
-        finally:
-            tf.close()
+                if ctx.stopped() or read_bytes < int(member.size):
+                    if ctx.stopped():
+                        _append_unique(ctx.flags, FLAG_ARCHIVE_LIMIT)
+                        ctx.gap(f"{name}: archive inspection stopped (cancelled / time budget)")
+                    break
 
     def _inspect_single_stream(
         self, handle: IO[bytes], kind: str, name: str, *, depth: int, ctx: _ArchiveContext, compressed_size: int
     ) -> None:
         # GzipFile / BZ2File / LZMAFile are all io.BufferedIOBase subclasses.
-        opener: Callable[[IO[bytes]], io.BufferedIOBase]
+        opener: Callable[[Any], io.BufferedIOBase]
         if kind == "gzip":
             opener = lambda fh: gzip.GzipFile(fileobj=fh, mode="rb")  # noqa: E731
         elif kind == "bzip2":
@@ -1281,15 +1626,22 @@ class SignatureEngine:
         else:
             opener = lambda fh: lzma.LZMAFile(fh, mode="rb")  # noqa: E731, SIM115
         inner = PurePosixPath(name.replace("\\", "/")).stem
+        raw_bounded = _BoundedStreamReader(handle, ctx=ctx)
+        max_ratio_bytes = max(_MIN_BOMB_BYTES, int(max(1, compressed_size) * ctx.limits.archive_max_ratio))
         try:
-            stream = opener(handle)
+            stream = opener(raw_bounded)
+        except _StreamStoppedError as exc:
+            _append_unique(ctx.flags, FLAG_ARCHIVE_LIMIT)
+            ctx.gap(f"{name}: {kind} inspection stopped ({exc})")
+            return
         except (OSError, EOFError, lzma.LZMAError) as exc:
             _append_unique(ctx.flags, FLAG_CORRUPT_CONTAINER)
             ctx.gap(f"{name}: corrupt {kind} stream ({exc})")
             return
         with stream:
+            bounded_stream = _BoundedStreamReader(stream, ctx=ctx, max_ratio_bytes=max_ratio_bytes)
             self._scan_member(
-                stream,
+                bounded_stream,
                 inner,
                 f"{name}/{inner}",
                 compressed_size=compressed_size,

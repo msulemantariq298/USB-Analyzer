@@ -24,6 +24,7 @@ import type {
   SystemCapabilities,
   WhitelistEntry,
 } from "../types/api";
+import { validateBackupFilename } from "../utils/format";
 
 export const API_BASE = "/api/v1";
 
@@ -35,12 +36,24 @@ const MAX_TIMER_DELAY_MS = 2_147_000_000;
 
 export class ApiError extends Error {
   readonly status: number;
+  readonly code?: string;
+  readonly detail?: unknown;
 
-  constructor(status: number, message: string) {
+  constructor(status: number, message: string, options?: { code?: string; detail?: unknown }) {
     super(message);
     this.name = "ApiError";
     this.status = status;
+    this.code = options?.code;
+    this.detail = options?.detail;
   }
+}
+
+export function isConsoleHidConfirmationError(err: unknown): err is ApiError {
+  return (
+    err instanceof ApiError &&
+    err.status === 409 &&
+    err.code === "console_hid_confirmation_required"
+  );
 }
 
 /**
@@ -54,32 +67,47 @@ export type SessionStatus = "pending" | "active" | "required" | "forbidden";
 
 type SessionListener = (status: SessionStatus) => void;
 
-export async function readErrorMessage(response: Response): Promise<string> {
+export async function readErrorInfo(
+  response: Response,
+): Promise<{ message: string; code?: string; detail?: unknown }> {
   try {
     const data = (await response.json()) as { detail?: unknown; message?: unknown };
     const detail = data.detail ?? data.message;
     if (typeof detail === "string" && detail.trim()) {
-      return detail;
+      return { message: detail };
     }
     if (Array.isArray(detail)) {
-      return detail
+      const message = detail
         .map((item) =>
           typeof item === "object" && item !== null && "msg" in item
             ? String((item as { msg: unknown }).msg)
             : String(item),
         )
         .join("; ");
+      return { message, detail };
     }
     if (detail && typeof detail === "object") {
-      const nested =
-        (detail as { message?: unknown; detail?: unknown }).message ??
-        (detail as { detail?: unknown }).detail;
-      if (typeof nested === "string" && nested.trim()) return nested;
+      const obj = detail as { error_code?: unknown; message?: unknown; detail?: unknown };
+      const code = typeof obj.error_code === "string" ? obj.error_code : undefined;
+      const nested = obj.message ?? obj.detail;
+      if (typeof nested === "string" && nested.trim()) {
+        return { message: nested, code, detail };
+      }
+      if (code) {
+        return { message: code, code, detail };
+      }
     }
   } catch {
     // Fall back to HTTP status text
   }
-  return `HTTP ${response.status}${response.statusText ? `: ${response.statusText}` : ""}`;
+  return {
+    message: `HTTP ${response.status}${response.statusText ? `: ${response.statusText}` : ""}`,
+  };
+}
+
+export async function readErrorMessage(response: Response): Promise<string> {
+  const info = await readErrorInfo(response);
+  return info.message;
 }
 
 function isAbortError(err: unknown): boolean {
@@ -125,6 +153,10 @@ export class ApiClient {
 
   getSessionStatus(): SessionStatus {
     return this.sessionStatus;
+  }
+
+  getCsrfToken(): string | null {
+    return this.csrfToken;
   }
 
   subscribeSession(listener: SessionListener): () => void {
@@ -331,8 +363,11 @@ export class ApiClient {
     const run = (async () => {
       const response = await this.fetchWithSession(`${API_BASE}${endpoint}`, init);
       if (!response.ok) {
-        const detail = await readErrorMessage(response);
-        throw new ApiError(response.status, detail);
+        const info = await readErrorInfo(response);
+        throw new ApiError(response.status, info.message, {
+          code: info.code,
+          detail: info.detail,
+        });
       }
       if (response.status === 204) {
         return { data: undefined as T, headers: response.headers };
@@ -356,6 +391,25 @@ export class ApiClient {
     return result.data;
   }
 
+  async logout(): Promise<{ status: string }> {
+    try {
+      const res = await this.request<{ status: string }>("/auth/logout", {
+        method: "POST",
+        body: JSON.stringify({}),
+      });
+      this.expiresAt = null;
+      this.markSessionStatus("required");
+      return res;
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 401) {
+        this.expiresAt = null;
+        this.markSessionStatus("required");
+        return { status: "logged_out" };
+      }
+      throw err;
+    }
+  }
+
   getHealth(): Promise<HealthResponse> {
     return this.request<HealthResponse>("/health");
   }
@@ -368,9 +422,14 @@ export class ApiClient {
     return this.request<SystemCapabilities>("/capabilities");
   }
 
-  getActivityAnalytics(range: ActivityTimeRange): Promise<ActivityAnalyticsResponse> {
+  getActivityAnalytics(
+    range: ActivityTimeRange,
+    signal?: AbortSignal,
+  ): Promise<ActivityAnalyticsResponse> {
     const params = new URLSearchParams({ range });
-    return this.request<ActivityAnalyticsResponse>(`/analytics/activity?${params.toString()}`);
+    return this.request<ActivityAnalyticsResponse>(`/analytics/activity?${params.toString()}`, {
+      signal,
+    });
   }
 
   async listEventsPaginated(params: {
@@ -448,6 +507,12 @@ export class ApiClient {
   }
 
   createDatabaseBackup(filename?: string): Promise<DatabaseBackupResponse> {
+    if (filename !== undefined && filename.length > 0) {
+      const err = validateBackupFilename(filename);
+      if (err) {
+        return Promise.reject(new ApiError(400, err));
+      }
+    }
     const payload = filename?.trim() ? { filename: filename.trim() } : {};
     return this.request<DatabaseBackupResponse>("/database/backup", {
       method: "POST",
@@ -456,6 +521,10 @@ export class ApiClient {
   }
 
   restoreDatabaseBackup(filename: string): Promise<DatabaseRestoreResponse> {
+    const err = validateBackupFilename(filename);
+    if (err) {
+      return Promise.reject(new ApiError(400, err));
+    }
     return this.request<DatabaseRestoreResponse>("/database/restore", {
       method: "POST",
       body: JSON.stringify({ filename }),
@@ -473,10 +542,18 @@ export class ApiClient {
     });
   }
 
-  blockDevice(deviceId: string, reason: string): Promise<DeviceActionResponse> {
+  blockDevice(
+    deviceId: string,
+    reason: string,
+    options?: { confirmConsoleHid?: boolean },
+  ): Promise<DeviceActionResponse> {
     return this.request<DeviceActionResponse>("/devices/block", {
       method: "POST",
-      body: JSON.stringify({ device_id: deviceId, reason }),
+      body: JSON.stringify({
+        device_id: deviceId,
+        reason,
+        ...(options?.confirmConsoleHid ? { confirm_console_hid: true } : {}),
+      }),
     });
   }
 

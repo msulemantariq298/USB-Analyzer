@@ -21,7 +21,12 @@ from usb_analyzer.core.contracts import (
     worst_scan_classification,
 )
 from usb_analyzer.core.events import DeviceEvent, EventSeverity
-from usb_analyzer.reports.common import _summarize_single_device, csv_safe_cell
+from usb_analyzer.reports.common import (
+    _BLOCK_ACTION_BY_STATUS,
+    _summarize_single_device,
+    classify_event_verdict,
+    csv_safe_cell,
+)
 
 # --------------------------------------------------------------------------- #
 # 1. Scan classification vocabulary
@@ -146,6 +151,60 @@ def test_explicit_action_taken_is_still_preferred() -> None:
         ),
     )
     assert state.action == "Detected, Not Blocked"
+
+
+@pytest.mark.parametrize(("status", "expected"), sorted(_BLOCK_ACTION_BY_STATUS.items()))
+def test_classify_event_verdict_derives_action_from_enforcement_status(status, expected) -> None:
+    ev = DeviceEvent(
+        device_id="USB\\VID_1234&PID_5678\\CSV1",
+        source="policy-engine",
+        event_type="device.blocked",
+        severity=EventSeverity.CRITICAL,
+        details={"enforcement_status": status, "blocked": status == "blocked_active_port"},
+    )
+    verdict, _, action = classify_event_verdict(ev)
+    assert verdict == "BLOCKED"
+    assert action == expected
+
+
+def test_classify_event_verdict_never_overclaims_when_blocked_omitted_or_contained() -> None:
+    blocked_omitted = DeviceEvent(
+        device_id="USB\\VID_1234&PID_5678\\CSV2",
+        source="policy-engine",
+        event_type="device.blocked",
+        severity=EventSeverity.CRITICAL,
+        details={"reason": "threat"},
+    )
+    v_b, _, a_b = classify_event_verdict(blocked_omitted)
+    assert v_b == "BLOCKED"
+    assert a_b == "Containment Unverified"
+    assert "isolated" not in a_b.lower()
+
+    contained = DeviceEvent(
+        device_id="USB\\VID_1234&PID_5678\\CSV3",
+        source="policy-engine",
+        event_type="policy.violation",
+        severity=EventSeverity.WARNING,
+        details={"reason": "policy check"},
+    )
+    v_c, _, a_c = classify_event_verdict(contained)
+    assert v_c == "CONTAINED"
+    assert a_c == "Held for Review"
+    assert "contained / review" not in a_c.lower()
+
+
+def test_summarize_single_device_standard_reason_is_neutral() -> None:
+    ev = DeviceEvent(
+        device_id="USB\\VID_1234&PID_5678\\STD1",
+        source="device-monitor",
+        event_type="device.connected",
+        severity=EventSeverity.INFO,
+        details={"name": "Standard Mouse"},
+    )
+    state = _summarize_single_device("USB\\VID_1234&PID_5678\\STD1", [ev])
+    assert state.verdict == "SAFE"
+    assert state.reason == "Standard peripheral telemetry observed"
+    assert "verified" not in state.reason.lower()
 
 
 # --------------------------------------------------------------------------- #

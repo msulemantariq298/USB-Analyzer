@@ -180,7 +180,9 @@ def test_purge_does_not_launder_prior_tampering(tmp_path: Path) -> None:
         conn.commit()
     assert store.verify_chain()["broken_ids"] == [str(keep2.id)]
 
-    store.purge_older_than(90)
+    with pytest.raises(ValueError, match="broken event hash chain"):
+        store.purge_older_than(90)
+    assert len(store.list(limit=10)) == 3
     result = store.verify_chain()
     assert result["valid"] is False
     assert result["broken_ids"] == [str(keep2.id)]

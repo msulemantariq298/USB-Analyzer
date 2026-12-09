@@ -173,12 +173,22 @@ export function enforcementFromLegacy(
     return unblock ? "unblocked_active_port" : "blocked_active_port";
   }
   // No boolean evidence at all: only explicit success strings count as confirmed.
-  if (text.includes("fail") || ELEVATION_MARKERS.some((m) => text.includes(m))) {
-    return ELEVATION_MARKERS.some((m) => text.includes(m)) && !unblock
-      ? "block_requires_elevation"
-      : unblock
-        ? "unblock_failed"
-        : "block_failed";
+  if (ELEVATION_MARKERS.some((m) => text.includes(m))) {
+    return unblock ? "unblock_failed" : "block_requires_elevation";
+  }
+  if (!unblock && REBOOT_MARKERS.some((m) => text.includes(m))) {
+    return "block_requires_reboot";
+  }
+  if (
+    text.includes("invalid") ||
+    text.includes("not enforceable") ||
+    text.includes("unsupported") ||
+    text.includes("unavailable")
+  ) {
+    return "unavailable";
+  }
+  if (text.includes("fail")) {
+    return unblock ? "unblock_failed" : "block_failed";
   }
   if (DETECTION_ONLY_MARKERS.some((m) => text.includes(m))) return "detection_only";
   if (!unblock && CONFIRMED_LEGACY_ACTIONS.some((m) => text === m)) return "blocked_active_port";
@@ -334,13 +344,21 @@ export function deviceActionOutcome(
     `${enforcementPresentation(status).label}: ${res.device_id}`;
   const needsConsoleWarning =
     kind === "block" && consoleHidProtected && !/protected console input/i.test(detail);
-  const severity: ToastSeverity =
-    kind === "block" && consoleHidProtected && base.severity !== "danger"
+  const disconnectedOnAllow =
+    kind === "allow" &&
+    status === "unblock_failed" &&
+    /currently disconnected|unavailable \((?:disconnected|missing)\)/i.test(detail);
+  const title = disconnectedOnAllow
+    ? "Allowed in Policy — Device Currently Disconnected"
+    : base.title;
+  const severity: ToastSeverity = disconnectedOnAllow
+    ? "warning"
+    : kind === "block" && consoleHidProtected && base.severity !== "danger"
       ? "warning"
       : base.severity;
   return {
     status,
-    title: base.title,
+    title,
     message: needsConsoleWarning ? `${detail} ${CONSOLE_HID_BLOCK_WARNING}` : detail,
     severity,
     confirmed:

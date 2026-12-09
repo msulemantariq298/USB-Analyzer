@@ -187,6 +187,7 @@ class ScanLimits:
     file_time_budget_seconds: float = 300.0
     yara_timeout_seconds: int = 30
     max_files: int = 100_000
+    max_dir_depth: int = 64
     analysis_limit: int = 1000
     archive_max_members: int = 512
     archive_max_total_bytes: int = 128 * 1024 * 1024
@@ -215,6 +216,7 @@ class ScanLimits:
             file_time_budget_seconds=float(_get("scan_file_time_budget_seconds", base.file_time_budget_seconds)),
             yara_timeout_seconds=int(_get("yara_scan_timeout_seconds", base.yara_timeout_seconds)),
             max_files=int(_get("scan_max_files", base.max_files)),
+            max_dir_depth=max(1, int(_get("scan_max_dir_depth", base.max_dir_depth))),
             analysis_limit=int(_get("scan_analysis_limit", base.analysis_limit)),
             archive_max_members=int(_get("archive_max_members", base.archive_max_members)),
             archive_max_total_bytes=int(_get("archive_max_total_bytes", base.archive_max_total_bytes)),
@@ -239,6 +241,7 @@ class ScanLimits:
             "max_file_bytes": self.max_file_bytes,
             "file_time_budget_seconds": self.file_time_budget_seconds,
             "max_files": self.max_files,
+            "max_dir_depth": self.max_dir_depth,
             "analysis_limit": self.analysis_limit,
             "archive_max_members": self.archive_max_members,
             "archive_max_total_bytes": self.archive_max_total_bytes,
@@ -868,7 +871,7 @@ def run_host_antivirus_scan(file_path: Path, *, timeout_seconds: float = 60.0) -
     """
     if not file_path.is_file():
         return {"engine": "none", "status": "error", "malicious": False, "detail": "file not found"}
-    if os.name == "nt":
+    if _is_windows_host():
         cli = _find_windows_defender_cli()
         if cli is None:
             return {"engine": "windows_defender", "status": "unavailable", "malicious": False, "detail": "MpCmdRun.exe not found"}
@@ -909,29 +912,79 @@ def run_host_antivirus_scan(file_path: Path, *, timeout_seconds: float = 60.0) -
     }
 
 
-def _find_windows_defender_cli() -> Path | None:
-    which_hit = shutil.which("MpCmdRun.exe")
-    candidates: list[Path] = []
-    if which_hit:
-        candidates.append(Path(which_hit))
-    program_files = Path(os.environ.get("PROGRAMFILES", r"C:\Program Files"))
-    candidates.append(program_files / "Windows Defender" / "MpCmdRun.exe")
+_DEFENDER_VERSION_RE = re.compile(r"^(\d+(?:\.\d+)*)(?:-(\d+))?$")
+_REPARSE_ATTR_MASK = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
 
-    platform_root = Path(os.environ.get("PROGRAMDATA", r"C:\ProgramData")) / "Microsoft" / "Windows Defender" / "Platform"
-    if platform_root.is_dir():
+
+def _parse_defender_version(name: str) -> tuple[int, ...] | None:
+    """Parse Defender platform directory name (e.g. '4.18.24090.11-0') into numeric tuple."""
+    match = _DEFENDER_VERSION_RE.fullmatch(name.strip())
+    if match is None:
+        return None
+    parts = [int(part) for part in match.group(1).split(".")]
+    if match.group(2) is not None:
+        parts.append(int(match.group(2)))
+    return tuple(parts)
+
+
+def _is_reparse_or_symlink(path: Path) -> bool:
+    try:
+        st = path.lstat()
+    except OSError:
+        return True
+    return stat.S_ISLNK(st.st_mode) or bool(getattr(st, "st_file_attributes", 0) & _REPARSE_ATTR_MASK)
+
+
+def _is_trusted_defender_exe(exe: Path, trusted_dir: Path) -> bool:
+    """Verify candidate is a regular non-reparse executable directly inside trusted_dir."""
+    if _is_reparse_or_symlink(trusted_dir) or _is_reparse_or_symlink(exe):
+        return False
+    try:
+        st = exe.lstat()
+        if not stat.S_ISREG(st.st_mode):
+            return False
+        resolved_exe = exe.resolve()
+        resolved_dir = trusted_dir.resolve()
+        return resolved_exe.parent == resolved_dir and resolved_exe.is_file()
+    except OSError:
+        return False
+
+
+def _find_windows_defender_cli() -> Path | None:
+    """Locate MpCmdRun.exe from trusted OS directories only (never arbitrary PATH)."""
+    program_data = Path(os.environ.get("PROGRAMDATA") or r"C:\ProgramData")
+    platform_root = program_data / "Microsoft" / "Windows Defender" / "Platform"
+    if platform_root.is_dir() and not _is_reparse_or_symlink(platform_root):
         try:
-            subdirs = sorted((d for d in platform_root.iterdir() if d.is_dir()), reverse=True)
-            for sub in subdirs:
-                candidates.append(sub / "MpCmdRun.exe")
+            versioned_dirs: list[tuple[tuple[int, ...], Path]] = []
+            for entry in platform_root.iterdir():
+                if not entry.is_dir() or _is_reparse_or_symlink(entry):
+                    continue
+                ver = _parse_defender_version(entry.name)
+                if ver is not None:
+                    versioned_dirs.append((ver, entry))
+            versioned_dirs.sort(key=lambda item: item[0], reverse=True)
+            for _, sub in versioned_dirs:
+                candidate = sub / "MpCmdRun.exe"
+                if _is_trusted_defender_exe(candidate, sub):
+                    return candidate
         except OSError:
             pass
 
-    for candidate in candidates:
-        try:
-            if candidate.is_file():
+    pf_candidates: list[Path] = []
+    for env_key, default_dir in (("PROGRAMFILES", r"C:\Program Files"), ("PROGRAMW6432", "")):
+        raw = os.environ.get(env_key) or default_dir
+        if raw:
+            base = Path(raw)
+            if base not in pf_candidates:
+                pf_candidates.append(base)
+
+    for base in pf_candidates:
+        defender_dir = base / "Windows Defender"
+        if defender_dir.is_dir() and not _is_reparse_or_symlink(defender_dir):
+            candidate = defender_dir / "MpCmdRun.exe"
+            if _is_trusted_defender_exe(candidate, defender_dir):
                 return candidate
-        except OSError:
-            continue
     return None
 
 

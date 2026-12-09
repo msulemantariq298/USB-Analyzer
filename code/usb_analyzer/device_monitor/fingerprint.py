@@ -8,6 +8,8 @@ from usb_analyzer.policy.models import WhitelistEntry
 _USB_ID_PATTERN = re.compile(r"\b(VID|PID)_([0-9A-F]{4})\b", re.IGNORECASE)
 _REV_PATTERN = re.compile(r"\bREV_([0-9A-F]{4})\b", re.IGNORECASE)
 _MI_PATTERN = re.compile(r"\bMI_([0-9A-F]{2})\b", re.IGNORECASE)
+# Genuine Windows PnP location-synthesized instance IDs: <digits>&<hex>&<hex/digits>[&...]
+_WIN_SYNTH_INSTANCE_RE = re.compile(r"^[0-9]+&[0-9A-Fa-f]+&[0-9A-Fa-f]+(?:&[0-9A-Fa-f]+)*$")
 
 # Standard USB device class codes and names
 USB_DEVICE_CLASSES = {
@@ -66,16 +68,13 @@ class DeviceFingerprint:
 
 
 def is_synthesized_serial(value: str | None) -> bool:
-    """Return True when a serial string is a Windows location-synthesized PnP instance ID."""
+    """Return True only when a serial string matches a Windows location-synthesized PnP instance ID."""
     if not value:
         return False
     cleaned = value.strip()
     if not cleaned:
         return False
-    if cleaned.lower().startswith(("port:", "bus:", "synthesized:")):
-        return True
-    # Windows location-synthesized instance IDs take the form e.g. '6&1234567&0' or '6&1234567&0&1'
-    return len(cleaned.split("&")) >= 3
+    return bool(_WIN_SYNTH_INSTANCE_RE.fullmatch(cleaned))
 
 
 def analyze_serial_number(
@@ -111,7 +110,7 @@ def analyze_serial_number(
             # USBSTOR LUN suffix like SERIAL&0
             if len(amp_parts) == 2 and amp_parts[1].isdigit():
                 return amp_parts[0], False, "usbstor_lun_serial"
-            if len(amp_parts) >= 3:
+            if is_synthesized_serial(raw_serial):
                 if explicit_serial and explicit_serial.strip() and not is_synthesized_serial(explicit_serial):
                     return explicit_serial.strip(), False, "explicit_parent_serial"
                 return raw_serial, True, "windows_location_synthesized"
@@ -414,9 +413,15 @@ def detect_spoofed_identity(
     if not fingerprint.vendor_id or not fingerprint.product_id:
         return False, None, {}
 
-    if fingerprint.serial_is_synthesized or (
-        fingerprint.serial_number and is_synthesized_serial(fingerprint.serial_number)
-    ):
+    observed_serial = (fingerprint.serial_number or "").strip()
+    # Only skip spoofing checks for genuine Windows location-synthesized instance IDs
+    # (or genuinely absent serials marked synthesized by the OS). Never treat arbitrary
+    # 'port:', 'bus:', 'synthesized:', or '&' tokens as a free pass when a serial-bound
+    # trust entry exists for this VID:PID.
+    is_genuine_synthesized = fingerprint.serial_is_synthesized and (
+        not observed_serial or is_synthesized_serial(observed_serial)
+    )
+    if is_genuine_synthesized:
         return False, None, {}
 
     vid_upper = fingerprint.vendor_id.upper()
@@ -426,7 +431,6 @@ def detect_spoofed_identity(
     if not matching_vid_pid:
         return False, None, {}
 
-    observed_serial = (fingerprint.serial_number or "").strip()
     observed_is_blank = _is_placeholder_serial(observed_serial)
     observed_norm = normalize_serial_for_comparison(observed_serial)
 

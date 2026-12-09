@@ -5,6 +5,7 @@ from __future__ import annotations
 import builtins
 import json
 import sqlite3
+from collections.abc import Iterable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -416,11 +417,28 @@ class WhitelistStore:
     def record_blocked_device(self, device_id: str, record: dict[str, Any]) -> None:
         """Persist that ``device_id`` is contained at the OS port (shared across processes)."""
         payload = {**record, "device_id": device_id.strip()}
+        raw_alts = payload.get("alternate_device_ids")
+        if raw_alts is not None:
+            payload["alternate_device_ids"] = sorted(
+                {str(a).strip() for a in raw_alts if isinstance(a, str) and a.strip()},
+                key=str.casefold,
+            )
         self._put_state(BLOCKED_DEVICE_PREFIX + device_id.strip().casefold(), json.dumps(payload, sort_keys=True))
 
     def clear_blocked_device(self, device_id: str) -> bool:
         """Remove ``device_id`` from the persisted blocked set. Returns True if it was present."""
         return self._delete_state([BLOCKED_DEVICE_PREFIX + device_id.strip().casefold()]) > 0
+
+    def clear_blocked_devices(self, device_ids: Iterable[str]) -> int:
+        """Remove multiple device IDs from the persisted blocked set in one transaction."""
+        keys = sorted(
+            {
+                BLOCKED_DEVICE_PREFIX + dev.strip().casefold()
+                for dev in device_ids
+                if isinstance(dev, str) and dev.strip()
+            }
+        )
+        return self._delete_state(keys)
 
     def list_blocked_devices(self) -> dict[str, dict[str, Any]]:
         """Return ``{casefolded device id: block record}`` for every persisted blocked device."""

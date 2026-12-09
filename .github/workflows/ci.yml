@@ -2,9 +2,9 @@ name: USB Analyzer CI
 
 on:
   push:
-    branches: [main, master, improvements]
+    branches: [main, master, improvements, remediation/comprehensive]
   pull_request:
-    branches: [main, master, improvements]
+    branches: [main, master, improvements, remediation/comprehensive]
   workflow_dispatch:
 
 permissions:
@@ -39,6 +39,28 @@ jobs:
 
       - name: Vitest unit tests
         run: npx vitest run
+
+      - name: Build production Vite bundle to temp dir & verify committed static/dist paths
+        run: |
+          npx vite build --outDir "${{ runner.temp }}/vite-dist" --emptyOutDir
+          python3 - <<'PY'
+          import os
+          from pathlib import Path
+
+          committed_dir = Path("../usb_analyzer/api/static/dist")
+          built_dir = Path(os.environ["RUNNER_TEMP"]) / "vite-dist"
+          assert (committed_dir / "index.html").is_file(), "Committed static/dist/index.html missing"
+          assert (built_dir / "index.html").is_file(), "Built vite-dist/index.html missing"
+
+          committed_paths = sorted(p.relative_to(committed_dir).as_posix() for p in committed_dir.rglob("*") if p.is_file())
+          built_paths = sorted(p.relative_to(built_dir).as_posix() for p in built_dir.rglob("*") if p.is_file())
+          assert committed_paths == built_paths, (
+              "Committed usb_analyzer/api/static/dist paths do not match Vite build. "
+              f"Missing={sorted(set(built_paths) - set(committed_paths))}, "
+              f"Extra={sorted(set(committed_paths) - set(built_paths))}"
+          )
+          print(f"Committed static/dist paths match Vite build ({len(built_paths)} files).")
+          PY
 
       - name: Build production Vite bundle
         run: npm run build
@@ -84,7 +106,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest]
-        python-version: ["3.13", "3.14"]
+        python-version: ["3.11", "3.12", "3.13", "3.14"]
 
     steps:
       - name: Checkout repository
@@ -104,9 +126,15 @@ jobs:
       - name: Install Python ${{ matrix.python-version }}
         run: uv python install ${{ matrix.python-version }}
 
-      - name: Sync locked dev dependencies
+      - name: Sync locked dev dependencies (Windows)
+        if: runner.os != 'Linux'
         working-directory: code
         run: uv sync --locked --extra dev --python ${{ matrix.python-version }}
+
+      - name: Sync locked dev + linux dependencies (Ubuntu)
+        if: runner.os == 'Linux'
+        working-directory: code
+        run: uv sync --locked --extra dev --extra linux --python ${{ matrix.python-version }}
 
       - name: Install Playwright Chromium (Ubuntu with system deps)
         if: runner.os == 'Linux'
@@ -137,6 +165,11 @@ jobs:
         working-directory: code
         run: uv run --frozen mypy --ignore-missing-imports usb_analyzer
 
+      - name: Mypy type check (Linux platform)
+        if: runner.os == 'Linux'
+        working-directory: code
+        run: uv run --frozen mypy --platform linux --ignore-missing-imports usb_analyzer
+
       - name: Bandit security scan (Medium/High)
         working-directory: code
         run: uv run --frozen bandit -r usb_analyzer -ll -q
@@ -149,30 +182,30 @@ jobs:
         working-directory: code
         run: uv run --frozen python -m pytest tests/test_deploy_static.py -q
 
-      - name: Run full pytest + Playwright E2E suite
+      - name: Run full pytest + Playwright E2E suite with branch coverage
         working-directory: code
         env:
           # A missing Playwright browser must fail CI, never silently skip the E2E test.
           USB_ANALYZER_E2E_REQUIRE_BROWSER: "1"
-        run: uv run --frozen python -W error::ResourceWarning -m pytest tests -q -rs
+        run: uv run --frozen python -W error::ResourceWarning -m pytest tests --cov=usb_analyzer --cov-branch --cov-report=term-missing -q -rs
 
       - name: Validate Linux shell scripts syntax
         if: runner.os == 'Linux'
         shell: bash
         run: |
           shopt -s nullglob
-          scripts=(deploy/linux/*.sh)
+          scripts=(deploy/linux/*.sh code/scripts/*.sh)
           test "${#scripts[@]}" -gt 0
           for f in "${scripts[@]}"; do
             bash -n "$f" && echo "bash -n OK: $f"
           done
 
-      - name: Validate Windows PowerShell deployment scripts
+      - name: Validate Windows PowerShell scripts
         if: runner.os == 'Windows'
         run: |
           $errors = $null
-          $files = @(Get-ChildItem -Path deploy/windows -Include *.ps1,*.psm1 -Recurse)
-          if ($files.Count -eq 0) { throw "No PowerShell scripts found under deploy/windows" }
+          $files = @(Get-ChildItem -Path deploy/windows,code/scripts -Include *.ps1,*.psm1 -Recurse)
+          if ($files.Count -eq 0) { throw "No PowerShell scripts found under deploy/windows or code/scripts" }
           foreach ($file in $files) {
             $errors = $null
             [void][System.Management.Automation.Language.Parser]::ParseFile($file.FullName, [ref]$null, [ref]$errors)
@@ -182,8 +215,29 @@ jobs:
           }
           Write-Host "PowerShell AST validation passed for $($files.Count) file(s) (*.ps1, *.psm1)"
 
-      - name: Build Python wheel & verify bundled dist + YARA assets
+      - name: Build Python wheel, verify bundled assets, and smoke-test isolated install outside checkout
         working-directory: code
+        shell: bash
         run: |
+          set -euo pipefail
           uv build --wheel --out-dir ../dist/ci-wheel
           uv run --frozen python -c "import zipfile; from pathlib import Path; wheels = list(Path('../dist/ci-wheel').glob('usb_analyzer-*.whl')); assert len(wheels) == 1, f'Expected 1 wheel, got {wheels}'; zf = zipfile.ZipFile(wheels[0]); names = set(zf.namelist()); zf.close(); assert 'usb_analyzer/api/static/dist/index.html' in names; assert 'usb_analyzer/storage_scanner/rules/usb_malware.yar' in names; print(f'Verified wheel contents ({len(names)} files): {wheels[0].name}')"
+          WHEEL_PATH="$(cd ../dist/ci-wheel && pwd)/$(ls ../dist/ci-wheel/usb_analyzer-*.whl | xargs -n1 basename)"
+          SMOKE_DIR="${RUNNER_TEMP:-/tmp}/wheel-smoke"
+          rm -rf "$SMOKE_DIR"
+          mkdir -p "$SMOKE_DIR"
+          uv venv "$SMOKE_DIR/venv" --python "${{ matrix.python-version }}" --seed
+          if [ -x "$SMOKE_DIR/venv/Scripts/python.exe" ]; then
+            SMOKE_PY="$SMOKE_DIR/venv/Scripts/python.exe"
+            SMOKE_CLI="$SMOKE_DIR/venv/Scripts/usb-analyzer.exe"
+          else
+            SMOKE_PY="$SMOKE_DIR/venv/bin/python"
+            SMOKE_CLI="$SMOKE_DIR/venv/bin/usb-analyzer"
+          fi
+          (
+            cd "$SMOKE_DIR"
+            "$SMOKE_PY" -m pip install --quiet "$WHEEL_PATH"
+            "$SMOKE_PY" -c "import usb_analyzer, usb_analyzer.api.main, usb_analyzer.service; print('Isolated wheel import OK:', usb_analyzer.__file__)"
+            "$SMOKE_CLI" --help >/dev/null
+            echo "Isolated wheel CLI smoke test OK"
+          )

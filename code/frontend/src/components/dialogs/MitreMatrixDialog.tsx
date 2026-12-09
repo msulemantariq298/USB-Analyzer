@@ -14,13 +14,16 @@ interface MitreMatrixDialogProps {
   onClose: () => void;
 }
 
-function combineCapabilityStates(states: CapabilityState[]): CapabilityState {
+export function combineCapabilityStates(states: CapabilityState[]): CapabilityState {
+  if (states.length === 0) return "UNAVAILABLE";
   if (states.some((s) => s === "ERROR")) return "ERROR";
+  const primary = states[0];
+  if (primary === "INACTIVE" || primary === "UNAVAILABLE" || primary === "UNSUPPORTED") {
+    return primary;
+  }
   if (states.every((s) => s === "ACTIVE")) return "ACTIVE";
-  if (states.every((s) => s === "UNSUPPORTED")) return "UNSUPPORTED";
-  if (states.every((s) => s === "UNAVAILABLE" || s === "UNSUPPORTED")) return "UNAVAILABLE";
   if (states.some((s) => s === "DEGRADED" || s === "ACTIVE")) return "DEGRADED";
-  return "INACTIVE";
+  return primary ?? "INACTIVE";
 }
 
 function StatusIcon({ state }: { state: CapabilityState }) {
@@ -56,7 +59,9 @@ export function MitreMatrixDialog({ open, capabilities, onClose }: MitreMatrixDi
           vectorTitle: "Replication Through Removable Media",
           vectorDesc:
             "Weaponized storage volumes carrying autorun.inf launchers or disguised dropper payloads.",
-          controlTitle: "YARA-X Storage Scanner & Quarantine Vault",
+          controlTitle: capabilities.storage_scanner.yara_x_active
+            ? "YARA-X Storage Scanner & Quarantine Vault"
+            : "Heuristic Storage Scanner & Quarantine Vault",
           controlDesc: `${capabilities.storage_scanner.detail} ${capabilities.quarantine.detail}`,
           state: combineCapabilityStates([
             capabilities.storage_scanner.status,
@@ -86,8 +91,12 @@ export function MitreMatrixDialog({ open, capabilities, onClose }: MitreMatrixDi
           vectorTitle: "Obfuscated Files or Information",
           vectorDesc:
             "High-entropy packed payloads, magic-byte vs extension spoofing, or RTLO masquerading.",
-          controlTitle: "Static Entropy, Magic Bytes & YARA-X",
-          controlDesc: `${capabilities.storage_scanner.rule_count} active YARA-X rules (v${(capabilities.storage_scanner.rule_set_version || "local").slice(0, 12)}) & ${capabilities.storage_scanner.hash_ioc_count} hash IOCs.`,
+          controlTitle: capabilities.storage_scanner.yara_x_active
+            ? "Static Entropy, Magic Bytes & YARA-X"
+            : "Static Entropy, Magic Bytes & Heuristics (YARA-X Inactive)",
+          controlDesc: capabilities.storage_scanner.yara_x_active
+            ? `${capabilities.storage_scanner.rule_count} active YARA-X rules (v${(capabilities.storage_scanner.rule_set_version || "local").slice(0, 12)}) & ${capabilities.storage_scanner.hash_ioc_count} hash IOCs.`
+            : `YARA-X inactive (heuristics only; ${capabilities.storage_scanner.rule_count} rule(s) on disk) & ${capabilities.storage_scanner.hash_ioc_count} hash IOCs.`,
           state: capabilities.storage_scanner.status,
         },
       ]

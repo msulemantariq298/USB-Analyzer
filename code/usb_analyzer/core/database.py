@@ -78,6 +78,104 @@ def _parse_iso_utc(raw_time: str) -> datetime:
     return parsed.astimezone(UTC)
 
 
+def verify_chain_on_connection(connection: sqlite3.Connection) -> dict[str, Any]:
+    """Verify SHA-256 hash-chain continuity on an open SQLite connection.
+
+    Retention purges record an ``event_chain_anchors`` row for every surviving event
+    whose predecessor was purged; such a gap is accepted (and counted in
+    ``anchored_gaps``) only if the survivor's stored ``prev_hash`` equals the anchored
+    value. Survivors are never re-hashed, so tampering cannot be laundered by a purge.
+
+    Note: Hash chaining provides tamper-evidence against accidental corruption or
+    unprivileged SQL edits; it does not provide hardware-enforced immutability against
+    privileged local root/SYSTEM attackers who can rewrite the entire database.
+    """
+    rows = connection.execute(
+        """
+        SELECT id, time, device_id, source, severity, event_type, details,
+               scan_id, app_version, prev_hash, record_hash
+        FROM events
+        ORDER BY rowid ASC
+        """
+    ).fetchall()
+    anchors: dict[str, set[str]] = {}
+    has_anchors_table = (
+        connection.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'event_chain_anchors'"
+        ).fetchone()
+        is not None
+    )
+    if has_anchors_table:
+        for anchor_event_id, anchor_prev_hash in connection.execute(
+            "SELECT event_id, anchored_prev_hash FROM event_chain_anchors"
+        ).fetchall():
+            anchors.setdefault(str(anchor_event_id), set()).add(str(anchor_prev_hash))
+
+    expected_prev = GENESIS_HASH
+    broken_ids: list[str] = []
+    errors: list[dict[str, str]] = []
+    checked_count = 0
+    anchored_gaps = 0
+
+    for (
+        raw_id,
+        raw_time,
+        raw_device_id,
+        raw_source,
+        raw_severity,
+        raw_event_type,
+        raw_details,
+        raw_scan_id,
+        raw_app_version,
+        row_prev,
+        row_hash,
+    ) in rows:
+        checked_count += 1
+        row_id = str(raw_id)
+
+        prev_ok = row_prev == expected_prev
+        if not prev_ok and row_prev and str(row_prev) in anchors.get(row_id, set()):
+            prev_ok = True
+            anchored_gaps += 1
+
+        reason: str | None = None
+        if not row_hash or not row_prev:
+            reason = "missing_hash"
+        elif not prev_ok:
+            reason = "prev_hash_mismatch"
+        else:
+            expected_hash = compute_record_hash(
+                prev_hash=str(row_prev),
+                event_id=row_id,
+                time_iso=str(raw_time),
+                device_id=str(raw_device_id),
+                source=str(raw_source),
+                severity=str(raw_severity),
+                event_type=str(raw_event_type),
+                details_json=str(raw_details),
+                scan_id=str(raw_scan_id) if raw_scan_id is not None else None,
+                app_version=str(raw_app_version) if raw_app_version is not None else None,
+            )
+            if str(row_hash) != expected_hash:
+                reason = "record_hash_mismatch"
+
+        if reason is not None:
+            broken_ids.append(row_id)
+            errors.append({"id": row_id, "reason": reason})
+
+        expected_prev = str(row_hash) if row_hash else ""
+
+    return {
+        "valid": len(broken_ids) == 0,
+        "checked_count": checked_count,
+        "broken_ids": broken_ids,
+        "head_hash": expected_prev if checked_count > 0 else GENESIS_HASH,
+        "anchored_gaps": anchored_gaps,
+        "errors": errors,
+        "first_broken_id": broken_ids[0] if broken_ids else None,
+    }
+
+
 class EventStore:
     """SQLite persistence for auditable analyzer events, scans, and audit logs."""
 
@@ -315,85 +413,9 @@ class EventStore:
             yield
 
     def verify_chain(self) -> dict[str, Any]:
-        """Verify SHA-256 hash-chain continuity across stored events.
-
-        Retention purges record an ``event_chain_anchors`` row for every surviving event
-        whose predecessor was purged; such a gap is accepted (and counted in
-        ``anchored_gaps``) only if the survivor's stored ``prev_hash`` equals the anchored
-        value. Survivors are never re-hashed, so tampering cannot be laundered by a purge.
-
-        Note: Hash chaining provides tamper-evidence against accidental corruption or
-        unprivileged SQL edits; it does not provide hardware-enforced immutability against
-        privileged local root/SYSTEM attackers who can rewrite the entire database.
-        """
+        """Verify SHA-256 hash-chain continuity across stored events."""
         with sqlite_connection(self.database_path) as connection:
-            rows = connection.execute(
-                """
-                SELECT id, time, device_id, source, severity, event_type, details,
-                       scan_id, app_version, prev_hash, record_hash
-                FROM events
-                ORDER BY rowid ASC
-                """
-            ).fetchall()
-            anchors: dict[str, set[str]] = {}
-            for anchor in connection.execute(
-                "SELECT event_id, anchored_prev_hash FROM event_chain_anchors"
-            ).fetchall():
-                anchors.setdefault(str(anchor["event_id"]), set()).add(str(anchor["anchored_prev_hash"]))
-
-        expected_prev = GENESIS_HASH
-        broken_ids: list[str] = []
-        errors: list[dict[str, str]] = []
-        checked_count = 0
-        anchored_gaps = 0
-
-        for row in rows:
-            checked_count += 1
-            row_id = str(row["id"])
-            row_prev = row["prev_hash"]
-            row_hash = row["record_hash"]
-
-            prev_ok = row_prev == expected_prev
-            if not prev_ok and row_prev and str(row_prev) in anchors.get(row_id, set()):
-                prev_ok = True
-                anchored_gaps += 1
-
-            reason: str | None = None
-            if not row_hash or not row_prev:
-                reason = "missing_hash"
-            elif not prev_ok:
-                reason = "prev_hash_mismatch"
-            else:
-                expected_hash = compute_record_hash(
-                    prev_hash=str(row_prev),
-                    event_id=row_id,
-                    time_iso=str(row["time"]),
-                    device_id=str(row["device_id"]),
-                    source=str(row["source"]),
-                    severity=str(row["severity"]),
-                    event_type=str(row["event_type"]),
-                    details_json=str(row["details"]),
-                    scan_id=str(row["scan_id"]) if row["scan_id"] is not None else None,
-                    app_version=str(row["app_version"]) if row["app_version"] is not None else None,
-                )
-                if str(row_hash) != expected_hash:
-                    reason = "record_hash_mismatch"
-
-            if reason is not None:
-                broken_ids.append(row_id)
-                errors.append({"id": row_id, "reason": reason})
-
-            expected_prev = str(row_hash) if row_hash else ""
-
-        return {
-            "valid": len(broken_ids) == 0,
-            "checked_count": checked_count,
-            "broken_ids": broken_ids,
-            "head_hash": expected_prev if checked_count > 0 else GENESIS_HASH,
-            "anchored_gaps": anchored_gaps,
-            "errors": errors,
-            "first_broken_id": broken_ids[0] if broken_ids else None,
-        }
+            return verify_chain_on_connection(connection)
 
     def save_scan_results(
         self,
@@ -655,6 +677,12 @@ class EventStore:
         cutoff = datetime.now(UTC) - timedelta(days=days)
         with self._lock, sqlite_connection(self.database_path) as connection:
             connection.execute("BEGIN IMMEDIATE")
+            chain = verify_chain_on_connection(connection)
+            if not chain["valid"]:
+                broken_count = len(chain.get("broken_ids") or [])
+                raise ValueError(
+                    f"Refusing retention purge on a broken event hash chain ({broken_count} broken event(s))"
+                )
             rows = connection.execute("SELECT id, time, prev_hash FROM events ORDER BY rowid ASC").fetchall()
             expired_ids: list[str] = []
             anchors: list[tuple[str, str, int, str]] = []
@@ -919,6 +947,9 @@ class RestoreReport:
     safety_backup: Path | None
     event_count: int
     removed_sidecars: tuple[str, ...] = field(default_factory=tuple)
+    chain_valid: bool = True
+    broken_event_ids: list[str] = field(default_factory=list)
+    anchored_gaps: int = 0
 
 
 def _fsync_file(path: Path) -> None:
@@ -965,6 +996,21 @@ def _sidecars(path: Path) -> tuple[Path, Path, Path]:
     return Path(f"{path}-wal"), Path(f"{path}-shm"), Path(f"{path}-journal")
 
 
+_SIDECAR_SUFFIXES = ("-wal", "-shm", "-journal")
+
+
+def _is_backup_sidecar_name(name: str) -> bool:
+    return name.lower().endswith(_SIDECAR_SUFFIXES)
+
+
+def _is_reparse_or_symlink(path: Path) -> bool:
+    try:
+        st = path.lstat()
+    except OSError:
+        return True
+    return stat.S_ISLNK(st.st_mode) or bool(getattr(st, "st_file_attributes", 0) & 0x400)
+
+
 class DatabaseBackupManager:
     """WAL-aware online SQLite backup and fail-safe restore (contract C6).
 
@@ -1005,6 +1051,14 @@ class DatabaseBackupManager:
         return uri
 
     def _connect_readonly(self, path: Path) -> sqlite3.Connection:
+        try:
+            st = path.lstat()
+        except OSError as exc:
+            raise InvalidBackupError(f"Backup '{path.name}' cannot be accessed") from exc
+        if stat.S_ISLNK(st.st_mode) or (getattr(st, "st_file_attributes", 0) & 0x400):
+            raise InvalidBackupError(f"Backup '{path.name}' is a symlink or reparse point")
+        if not stat.S_ISREG(st.st_mode):
+            raise InvalidBackupError(f"Backup '{path.name}' is not a regular file")
         connection = sqlite3.connect(self._readonly_uri(path), uri=True, timeout=self.lock_timeout)
         connection.row_factory = sqlite3.Row
         return connection
@@ -1016,10 +1070,56 @@ class DatabaseBackupManager:
         ``integrity`` reason instead.
         """
         target = Path(db_path) if db_path is not None else self.database_path
-        if not target.exists():
+        try:
+            st = target.lstat()
+        except FileNotFoundError:
             return {
                 "ok": False,
                 "integrity": "missing",
+                "schema_version": 0,
+                "path": str(target),
+            }
+        except OSError as exc:
+            return {
+                "ok": False,
+                "integrity": f"unreadable ({type(exc).__name__})",
+                "schema_version": 0,
+                "path": str(target),
+            }
+        if stat.S_ISLNK(st.st_mode) or (getattr(st, "st_file_attributes", 0) & 0x400):
+            return {
+                "ok": False,
+                "integrity": "symlink_or_reparse_point",
+                "schema_version": 0,
+                "path": str(target),
+            }
+        if not stat.S_ISREG(st.st_mode):
+            return {
+                "ok": False,
+                "integrity": "not_regular_file",
+                "schema_version": 0,
+                "path": str(target),
+            }
+        if _is_backup_sidecar_name(target.name):
+            return {
+                "ok": False,
+                "integrity": "sqlite_sidecar",
+                "schema_version": 0,
+                "path": str(target),
+            }
+        wal = Path(f"{target}-wal")
+        try:
+            if wal.exists() and wal.stat().st_size > 0:
+                return {
+                    "ok": False,
+                    "integrity": "wal_incomplete",
+                    "schema_version": 0,
+                    "path": str(target),
+                }
+        except OSError:
+            return {
+                "ok": False,
+                "integrity": "wal_incomplete",
                 "schema_version": 0,
                 "path": str(target),
             }
@@ -1032,7 +1132,7 @@ class DatabaseBackupManager:
                 with sqlite_connection(target) as connection:
                     integrity = str(connection.execute("PRAGMA integrity_check").fetchone()[0])
                     schema_version = read_user_version(connection)
-        except (sqlite3.Error, OSError) as exc:
+        except (sqlite3.Error, OSError, InvalidBackupError) as exc:
             return {
                 "ok": False,
                 "integrity": f"unreadable ({type(exc).__name__})",
@@ -1045,6 +1145,81 @@ class DatabaseBackupManager:
             "schema_version": schema_version,
             "path": str(target),
         }
+
+    def list_backups(self, backups_dir: Path | str, *, verify: bool = True) -> list[dict[str, Any]]:
+        """Enumerate valid backup ``.db`` files, excluding sidecars and symlinks/reparse points."""
+        directory = Path(backups_dir)
+        try:
+            dir_st = directory.lstat()
+        except OSError:
+            return []
+        if stat.S_ISLNK(dir_st.st_mode) or (getattr(dir_st, "st_file_attributes", 0) & 0x400):
+            return []
+        if not stat.S_ISDIR(dir_st.st_mode):
+            return []
+        try:
+            resolved_dir = directory.resolve(strict=True)
+        except OSError:
+            return []
+
+        items: list[dict[str, Any]] = []
+        try:
+            entries = list(directory.iterdir())
+        except OSError:
+            return []
+
+        for entry in entries:
+            name = entry.name
+            if _is_backup_sidecar_name(name):
+                continue
+            if name.startswith(".") and name.endswith(".tmp"):
+                continue
+            if entry.suffix.lower() != ".db":
+                continue
+            try:
+                st = entry.lstat()
+            except OSError:
+                continue
+            if stat.S_ISLNK(st.st_mode) or (getattr(st, "st_file_attributes", 0) & 0x400):
+                continue
+            if not stat.S_ISREG(st.st_mode):
+                continue
+            try:
+                resolved_entry = entry.resolve(strict=True)
+            except OSError:
+                continue
+            if resolved_entry.parent != resolved_dir:
+                continue
+
+            if verify:
+                verdict = self.verify_database(entry, read_only=True)
+                schema_version = int(verdict["schema_version"])
+                integrity = str(verdict["integrity"])
+                ok = bool(verdict["ok"])
+            else:
+                schema_version = 0
+                integrity = "unverified"
+                ok = True
+
+            items.append(
+                {
+                    "filename": name,
+                    "path": str(entry),
+                    "size_bytes": int(st.st_size),
+                    "mtime": float(st.st_mtime),
+                    "modified_at": datetime.fromtimestamp(st.st_mtime, tz=UTC),
+                    "schema_version": schema_version,
+                    "integrity": integrity,
+                    "ok": ok,
+                }
+            )
+
+        items.sort(key=lambda item: (-float(item["mtime"]), str(item["filename"])))
+        return items
+
+    def list_database_backups(self, backups_dir: Path | str, *, verify: bool = True) -> list[dict[str, Any]]:
+        """Alias for :meth:`list_backups`."""
+        return self.list_backups(backups_dir, verify=verify)
 
     def inspect_candidate(self, backup_path: Path | str) -> dict[str, Any]:
         """Validate a restore candidate **read-only**; raise :class:`InvalidBackupError` if unusable."""
@@ -1095,9 +1270,16 @@ class DatabaseBackupManager:
                 foreign = unexpected_schema_objects(conn)
                 if foreign:
                     raise InvalidBackupError(
-                        f"Backup '{name}' contains triggers or views the application does not create "
+                        f"Backup '{name}' contains unexpected triggers or views or foreign tables "
                         f"({', '.join(foreign[:4])}); refusing to restore it",
                         code="schema_unexpected_objects",
+                    )
+                conn.execute("PRAGMA foreign_keys = ON")
+                fk_violations = conn.execute("PRAGMA foreign_key_check").fetchall()
+                if fk_violations:
+                    raise InvalidBackupError(
+                        f"Backup '{name}' failed foreign-key consistency check",
+                        code="foreign_key_violation",
                     )
         except InvalidBackupError:
             raise
@@ -1118,11 +1300,17 @@ class DatabaseBackupManager:
             raise FileNotFoundError(f"Source database does not exist: {self.database_path}")
 
         dest = Path(destination)
+        if _is_backup_sidecar_name(dest.name):
+            raise ValueError("Backup destination must not be a SQLite sidecar (-wal, -shm, -journal)")
+        if (dest.exists() or dest.is_symlink()) and _is_reparse_or_symlink(dest):
+            raise ValueError("Backup destination must not be a symlink or reparse point")
         live_resolved = self.database_path.resolve()
         dest_resolved = dest.resolve()
         if dest_resolved == live_resolved or dest_resolved in {p.resolve() for p in _sidecars(live_resolved)}:
             raise ValueError("Backup destination must not be the live database or its sidecars")
         dest.parent.mkdir(parents=True, exist_ok=True)
+        if _is_reparse_or_symlink(dest.parent):
+            raise ValueError("Backup destination directory must not be a symlink or reparse point")
         tmp_dest = dest.with_name(f".{dest.name}.{uuid4().hex}.tmp")
 
         try:
@@ -1147,7 +1335,7 @@ class DatabaseBackupManager:
                 raise ValueError(f"Created backup is missing schema objects: {', '.join(missing[:6])}")
             os.replace(tmp_dest, dest)
             _fsync_directory(dest.parent)
-            for sidecar in (*_sidecars(dest)[:2], *_sidecars(tmp_dest)[:2]):
+            for sidecar in (*_sidecars(dest), *_sidecars(tmp_dest)):
                 with suppress(OSError):
                     sidecar.unlink(missing_ok=True)
         except BaseException:
@@ -1159,9 +1347,19 @@ class DatabaseBackupManager:
         return dest
 
     # ------------------------------------------------------------------ restore
-    def restore_backup(self, backup_path: Path | str, *, safety_backup_dir: Path | str | None = None) -> Path:
+    def restore_backup(
+        self,
+        backup_path: Path | str,
+        *,
+        safety_backup_dir: Path | str | None = None,
+        allow_broken_chain: bool = False,
+    ) -> Path:
         """Fail-safe restore (see :meth:`restore_backup_detailed`); returns the live database path."""
-        self.restore_backup_detailed(backup_path, safety_backup_dir=safety_backup_dir)
+        self.restore_backup_detailed(
+            backup_path,
+            safety_backup_dir=safety_backup_dir,
+            allow_broken_chain=allow_broken_chain,
+        )
         return self.database_path
 
     def restore_backup_detailed(
@@ -1169,11 +1367,13 @@ class DatabaseBackupManager:
         backup_path: Path | str,
         *,
         safety_backup_dir: Path | str | None = None,
+        allow_broken_chain: bool = False,
     ) -> RestoreReport:
         """Restore ``backup_path`` over the live database following contract C6.
 
         1. Validate the candidate read-only (type, header, integrity, version, schema).
-        2. Copy it to a staging file next to the live DB and migrate/verify the copy only.
+        2. Copy it to a staging file next to the live DB and migrate/verify the copy only
+           (including hash-chain verification unless ``allow_broken_chain=True``).
         3. Take a WAL-consistent pre-restore safety backup of the live DB.
         4. Checkpoint+truncate the live WAL (refuse if busy), ``os.replace`` staged -> live,
            remove stale sidecars, verify. A post-replacement failure restores the safety copy.
@@ -1194,7 +1394,7 @@ class DatabaseBackupManager:
             self._ensure_free_space(live.parent, int(candidate["size_bytes"]) * 2 + self._live_size())
             self._stage_copy(source, staged)
             migrated = self._migrate_staged(staged)
-            self._verify_staged(staged)
+            self._verify_staged(staged, allow_broken_chain=allow_broken_chain)
             if live.exists():
                 safety_backup = self._create_safety_backup(safety_dir)
             self._checkpoint_live()
@@ -1225,6 +1425,8 @@ class DatabaseBackupManager:
         try:
             removed = self._remove_stale_sidecars()
             post = self._verify_live_after_restore()
+            if not allow_broken_chain and not post["chain_valid"]:
+                raise RuntimeError("Restored database failed event hash-chain verification")
         except BaseException as exc:
             logger.exception("Post-restore verification failed; rolling back to the safety backup")
             self._rollback(safety_backup)
@@ -1234,15 +1436,20 @@ class DatabaseBackupManager:
                 f"Restore of '{source.name}' failed verification; the previous database was restored"
             ) from exc
 
+        chain_valid = bool(post["chain_valid"])
+        integrity_out = str(post["integrity"]) if chain_valid else "chain_invalid"
         return RestoreReport(
             restored_from=source.name,
             source_schema_version=int(candidate["schema_version"]),
             schema_version=int(post["schema_version"]),
-            integrity=str(post["integrity"]),
+            integrity=integrity_out,
             migrated=migrated,
             safety_backup=safety_backup,
             event_count=int(post["event_count"]),
             removed_sidecars=removed,
+            chain_valid=chain_valid,
+            broken_event_ids=list(post["broken_event_ids"]),
+            anchored_gaps=int(post["anchored_gaps"]),
         )
 
     # ---- restore helpers (separate methods so tests can inject failures) ----
@@ -1285,14 +1492,25 @@ class DatabaseBackupManager:
         _fsync_file(staged)
         return before != SCHEMA_VERSION
 
-    def _verify_staged(self, staged: Path) -> None:
+    def _verify_staged(self, staged: Path, *, allow_broken_chain: bool = False) -> dict[str, Any]:
         with closing(sqlite3.connect(staged, timeout=self.lock_timeout)) as conn:
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA foreign_keys = ON")
             integrity = str(conn.execute("PRAGMA integrity_check").fetchone()[0])
             version = read_user_version(conn)
             missing = missing_schema_objects(conn, SCHEMA_VERSION)
-            missing = missing + unexpected_schema_objects(conn)
-        if integrity.lower() != "ok" or version != SCHEMA_VERSION or missing:
+            unexpected = unexpected_schema_objects(conn)
+            fk_violations = conn.execute("PRAGMA foreign_key_check").fetchall()
+            chain = verify_chain_on_connection(conn)
+        if integrity.lower() != "ok" or version != SCHEMA_VERSION or missing or unexpected or fk_violations:
             raise InvalidBackupError("The migrated backup copy failed verification", code="staged_verification_failed")
+        if not chain["valid"] and not allow_broken_chain:
+            broken = chain["broken_ids"]
+            raise InvalidBackupError(
+                f"Backup failed event hash-chain verification ({len(broken)} broken event(s))",
+                code="event_chain_invalid",
+            )
+        return chain
 
     def _create_safety_backup(self, safety_dir: Path) -> Path:
         stamp = datetime.now(UTC).strftime("%Y%m%d_%H%M%S")
@@ -1344,10 +1562,20 @@ class DatabaseBackupManager:
             integrity = str(conn.execute("PRAGMA integrity_check").fetchone()[0])
             version = read_user_version(conn)
             missing = missing_schema_objects(conn, SCHEMA_VERSION)
+            unexpected = unexpected_schema_objects(conn)
+            fk_violations = conn.execute("PRAGMA foreign_key_check").fetchall()
+            chain = verify_chain_on_connection(conn)
             event_count = int(conn.execute("SELECT COUNT(*) FROM events").fetchone()[0])
-        if integrity.lower() != "ok" or version != SCHEMA_VERSION or missing:
+        if integrity.lower() != "ok" or version != SCHEMA_VERSION or missing or unexpected or fk_violations:
             raise RuntimeError(f"Restored database failed verification (integrity={integrity}, version={version})")
-        return {"integrity": integrity, "schema_version": version, "event_count": event_count}
+        return {
+            "integrity": integrity,
+            "schema_version": version,
+            "event_count": event_count,
+            "chain_valid": bool(chain["valid"]),
+            "broken_event_ids": list(chain["broken_ids"]),
+            "anchored_gaps": int(chain["anchored_gaps"]),
+        }
 
     def _rollback(self, safety_backup: Path | None) -> None:
         live = self.database_path

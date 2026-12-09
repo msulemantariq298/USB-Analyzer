@@ -11,6 +11,7 @@ from __future__ import annotations
 import inspect
 import logging
 import os
+import sqlite3
 import threading
 import time
 from collections.abc import Callable
@@ -24,6 +25,7 @@ import httpx
 
 from usb_analyzer.core.config import get_settings
 from usb_analyzer.core.contracts import EnforcementStatus, ScanClassification
+from usb_analyzer.core.database import EventStore
 from usb_analyzer.core.events import DeviceEvent, EventSeverity
 from usb_analyzer.policy.engine import PolicyEngine, action_taken_for_status
 from usb_analyzer.storage_scanner.analyzer import CancelToken
@@ -31,6 +33,7 @@ from usb_analyzer.storage_scanner.scanner import (
     IGNORED_SYSTEM_DIRS,
     FileFinding,
     ScanResult,
+    _is_removable_volume_mount_point,
     _is_reparse_point,
     is_excluded_dir_name,
     scan_path,
@@ -41,7 +44,7 @@ logger = logging.getLogger(__name__)
 Scanner = Callable[..., ScanResult]
 _TERMINAL_EVENT_ATTEMPTS = 3
 _RETRY_BASE_DELAY_SECONDS = 0.25
-_SAFE_AGGREGATES = frozenset({ScanClassification.CLEAN.value, ScanClassification.EXCLUDED.value})
+_SAFE_AGGREGATES = frozenset({ScanClassification.CLEAN.value})
 
 __all__ = [
     "IGNORED_SYSTEM_DIRS",
@@ -82,7 +85,7 @@ def _volume_key(volume_path: str) -> str:
 def _snapshot_volume(root: Path) -> dict[str, tuple[int, int]]:
     """Build a recursive {rel_path: (size, mtime_ns)} manifest skipping system/reparse dirs."""
     manifest: dict[str, tuple[int, int]] = {}
-    if not root.is_dir() or _is_reparse_point(root):
+    if not root.is_dir() or (_is_reparse_point(root) and not _is_removable_volume_mount_point(root)):
         return manifest
 
     pending = [root]
@@ -94,7 +97,7 @@ def _snapshot_volume(root: Path) -> dict[str, tuple[int, int]]:
             continue
         for entry in entries:
             try:
-                if _is_reparse_point(entry):
+                if _is_reparse_point(entry) and not _is_removable_volume_mount_point(entry):
                     continue
                 if entry.is_dir():
                     if is_excluded_dir_name(entry.name):
@@ -163,6 +166,7 @@ class StorageScanService:
         max_workers: int | None = None,
         policy_engine: PolicyEngine | None = None,
         max_queued: int | None = None,
+        scan_store: EventStore | None = None,
     ) -> None:
         settings = get_settings()
         workers = int(max_workers if max_workers is not None else settings.scan_max_workers)
@@ -172,6 +176,7 @@ class StorageScanService:
         self.scanner = scanner
         self.policy_engine = policy_engine
         self.max_queued = int(max_queued if max_queued is not None else settings.scan_max_queued)
+        self.scan_store = scan_store
         self._executor = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="usb-storage-scan")
         self._snapshot_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="usb-storage-snapshot")
         self._reschedule_lock = threading.Lock()
@@ -480,12 +485,29 @@ class StorageScanService:
             severity = EventSeverity.WARNING
             details["verdict"] = "WARNING"
             if incomplete and not result.flagged and max_score < 20:
-                details["risk"] = f"Scan Incomplete ({aggregate})"
-                details["action_taken"] = "Scan Incomplete — Not Verified Clean"
+                excluded_cnt = int(details.get("excluded_count") or 0)
+                if aggregate == ScanClassification.EXCLUDED.value and len(result.files) == 0:
+                    details["risk"] = "Scan Incomplete (excluded)"
+                    details["action_taken"] = "Scan Incomplete — Not Verified Clean"
+                    details["summary"] = (
+                        f"USB storage ({volume_path}) had 0 inspected files and {excluded_cnt} excluded "
+                        "directory/directories; coverage is incomplete and it is NOT reported as clean."
+                    )
+                else:
+                    details["risk"] = f"Scan Incomplete ({aggregate})"
+                    details["action_taken"] = "Scan Incomplete — Not Verified Clean"
+                    details["summary"] = (
+                        f"USB storage ({volume_path}) could not be fully inspected ({aggregate}; "
+                        f"{details.get('partially_scanned_count', 0)} partial, {details.get('unable_to_scan_count', 0)} unreadable"
+                        f"{', cancelled' if details.get('cancelled') else ''}). It is NOT reported as clean."
+                    )
+            elif aggregate == ScanClassification.EXCLUDED.value and not result.flagged and not result.errors and max_score < 20:
+                excluded_cnt = int(details.get("excluded_count") or 0)
+                details["risk"] = f"Partial Coverage ({excluded_cnt} excluded)"
+                details["action_taken"] = "Partial Coverage — Excluded Directories Not Inspected"
                 details["summary"] = (
-                    f"USB storage ({volume_path}) could not be fully inspected ({aggregate}; "
-                    f"{details.get('partially_scanned_count', 0)} partial, {details.get('unable_to_scan_count', 0)} unreadable"
-                    f"{', cancelled' if details.get('cancelled') else ''}). It is NOT reported as clean."
+                    f"USB storage ({volume_path}) scanned {len(result.files)} file(s) with 0 threats found, "
+                    f"but {excluded_cnt} OS metadata folder(s) were excluded by policy; coverage is not complete."
                 )
             else:
                 details["risk"] = f"Suspicious Files (Risk {max_score}/100)"
@@ -500,28 +522,41 @@ class StorageScanService:
             details["verdict"] = "SAFE"
             details["risk"] = f"Low Risk ({max_score}/100)"
             details["action_taken"] = "Verified Clean"
-            excluded_note = (
-                f" {details.get('excluded_count')} OS metadata folder(s) excluded by policy."
-                if details.get("excluded_count")
-                else ""
-            )
             details["summary"] = (
                 f"USB storage ({volume_path}) scanned ({new_note}). "
-                f"SAFE: 0 threats detected (Risk Score {max_score}/100).{excluded_note}"
+                f"SAFE: 0 threats detected (Risk Score {max_score}/100)."
             )
 
         if has_threats and can_enforce_port_block:
             details["suppress_toast"] = True
 
-        self._publish_terminal_event(
-            DeviceEvent(
-                device_id=device_id,
-                source="storage-scanner",
-                severity=severity,
-                event_type="scan.completed",
-                details=details,
-            )
+        completed_event = DeviceEvent(
+            device_id=device_id,
+            source="storage-scanner",
+            severity=severity,
+            event_type="scan.completed",
+            details=details,
         )
+        if self.scan_store is not None:
+            try:
+                self.scan_store.save_scan_results(
+                    scan_id=effective_scan_id,
+                    event_id=str(completed_event.id),
+                    device_id=device_id,
+                    volume_path=volume_path,
+                    details=details,
+                )
+            except sqlite3.Error as exc:
+                err_msg = f"{type(exc).__name__}: {exc}"
+                logger.exception(
+                    "Failed to persist scan results for scan %s (%s) to EventStore",
+                    effective_scan_id,
+                    volume_path,
+                )
+                details["scan_persistence_error"] = err_msg
+                completed_event.details["scan_persistence_error"] = err_msg
+
+        self._publish_terminal_event(completed_event)
 
         if has_threats and can_enforce_port_block and self.policy_engine is not None:
             reason = (

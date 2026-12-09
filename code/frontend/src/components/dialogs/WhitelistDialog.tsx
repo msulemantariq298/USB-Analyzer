@@ -1,8 +1,9 @@
 import { AlertTriangle, CheckCircle2, RefreshCw, ShieldCheck } from "lucide-react";
-import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useRef, useState } from "react";
 import { apiClient } from "../../api/client";
 import type { SummaryDeviceItem, WhitelistEntry } from "../../types/api";
 import { extractParam, extractSerial, formatHex, resolveDeviceCategory } from "../../utils/format";
+import { useSegmentedGlider } from "../../utils/useSegmentedGlider";
 import { DeviceIcon } from "../DeviceIcon";
 import { ModalDialog } from "../ModalDialog";
 
@@ -12,7 +13,6 @@ export interface WhitelistPrefill {
   vendorId?: string;
   productId?: string;
   serialNumber?: string;
-  deviceClass?: string;
 }
 
 interface ConnectedPickerItem {
@@ -52,7 +52,6 @@ export function WhitelistDialog({
   const [pid, setPid] = useState("");
   const [serialNumber, setSerialNumber] = useState("");
   const [deviceId, setDeviceId] = useState("");
-  const [deviceClass, setDeviceClass] = useState("");
   const [notes, setNotes] = useState("");
   const [submitting, setSubmitting] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
@@ -120,7 +119,6 @@ export function WhitelistDialog({
     setPid(dev.product_id.slice(0, 4));
     setSerialNumber(dev.serial_number || "");
     setDeviceId(dev.device_id);
-    setDeviceClass(dev.device_class || dev.device_type || "");
   }, []);
 
   const loadConnected = useCallback(
@@ -214,7 +212,6 @@ export function WhitelistDialog({
       setPid((initial.productId ?? "").slice(0, 4));
       setSerialNumber(initial.serialNumber ?? "");
       setDeviceId(initial.deviceId ?? "");
-      setDeviceClass(initial.deviceClass ?? "");
       setSelectedDeviceId(initial.deviceId ?? null);
       selectedRef.current = initial.deviceId ?? null;
       void loadConnected(initial.deviceId);
@@ -226,43 +223,13 @@ export function WhitelistDialog({
       setPid("");
       setSerialNumber("");
       setDeviceId("");
-      setDeviceClass("");
       setSelectedDeviceId(null);
       selectedRef.current = null;
       void loadConnected();
     }
   }, [open, loadConnected]);
 
-  // Segmented-control glider: measured after layout and re-measured whenever the
-  // switcher resizes (the native dialog is still display:none during the first
-  // layout effect, which used to leave the glider at width 0).
-  useLayoutEffect(() => {
-    if (!open) return;
-    const container = switcherRef.current;
-    const glider = gliderRef.current;
-    if (!container || !glider) return;
-    const sync = () => {
-      const activeBtn = container.querySelector<HTMLButtonElement>(`[data-wl-mode="${mode}"]`);
-      if (!activeBtn || activeBtn.offsetWidth === 0) {
-        glider.style.opacity = "0";
-        return;
-      }
-      glider.style.opacity = "1";
-      glider.style.width = `${activeBtn.offsetWidth}px`;
-      glider.style.transform = `translateX(${activeBtn.offsetLeft}px)`;
-    };
-    sync();
-    const frame = window.requestAnimationFrame(sync);
-    let observer: ResizeObserver | null = null;
-    if (typeof ResizeObserver !== "undefined") {
-      observer = new ResizeObserver(sync);
-      observer.observe(container);
-    }
-    return () => {
-      window.cancelAnimationFrame(frame);
-      observer?.disconnect();
-    };
-  }, [mode, open]);
+  useSegmentedGlider(switcherRef, gliderRef, `[data-wl-mode="${mode}"]`, open);
 
   const selectMode = (next: "connected" | "manual") => {
     setMode(next);
@@ -306,7 +273,6 @@ export function WhitelistDialog({
     const trimmedPid = pid.trim();
     const trimmedSerial = serialNumber.trim();
     const trimmedDevId = deviceId.trim();
-    const trimmedClass = deviceClass.trim();
 
     if (!trimmedName) {
       setErrorMsg("Friendly Device Name is required.");
@@ -325,7 +291,6 @@ export function WhitelistDialog({
         product_id: trimmedPid || null,
         serial_number: trimmedSerial || null,
         device_id: trimmedDevId || null,
-        device_class: trimmedClass || null,
         notes: notes.trim(),
       });
       onClose();
@@ -413,7 +378,7 @@ export function WhitelistDialog({
         </div>
 
         {mode === "connected" ? (
-          <div id="wl-connected-section" className="wl-connected-section">
+          <div id="wl-connected-section" className="wl-connected-section is-tab-switching">
             <div className="field-hint">
               Choose an attached USB device below to auto-populate its hardware fingerprint:
             </div>
@@ -561,41 +526,22 @@ export function WhitelistDialog({
             </div>
           </div>
 
-          <div className="form-row-2">
-            <div className="form-field">
-              <label htmlFor="wl-serial" className="form-label">
-                Hardware Serial Number (Recommended)
-              </label>
-              <input
-                id="wl-serial"
-                type="text"
-                className="form-input tabular-num"
-                placeholder="e.g. 4C530001234567"
-                readOnly={mode === "connected"}
-                value={serialNumber}
-                onChange={(e) => {
-                  markDirty();
-                  setSerialNumber(e.target.value);
-                }}
-              />
-            </div>
-
-            <div className="form-field">
-              <label htmlFor="wl-device-class" className="form-label">
-                Device Class (Optional)
-              </label>
-              <input
-                id="wl-device-class"
-                type="text"
-                className="form-input"
-                placeholder="e.g. USB Mass Storage Drive"
-                value={deviceClass}
-                onChange={(e) => {
-                  markDirty();
-                  setDeviceClass(e.target.value);
-                }}
-              />
-            </div>
+          <div className="form-field">
+            <label htmlFor="wl-serial" className="form-label">
+              Hardware Serial Number (Recommended)
+            </label>
+            <input
+              id="wl-serial"
+              type="text"
+              className="form-input tabular-num"
+              placeholder="e.g. 4C530001234567"
+              readOnly={mode === "connected"}
+              value={serialNumber}
+              onChange={(e) => {
+                markDirty();
+                setSerialNumber(e.target.value);
+              }}
+            />
           </div>
 
           <div className="form-field">

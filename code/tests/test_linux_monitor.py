@@ -286,3 +286,33 @@ def test_sysfs_blocker_result_dry_run_is_unverified(tmp_path: Path) -> None:
     assert auth_file.read_text(encoding="utf-8").strip() == "1"
     ok, msg = dry.disable_device(DEV_ID)  # legacy wrapper keeps its historical dry-run True
     assert ok is True and "[DryRun]" in msg
+
+
+def test_linux_udev_provider_wait_for_change_blocks_on_stop_event_without_monitor(tmp_path: Path) -> None:
+    from threading import Event
+
+    provider = LinuxUdevProvider(sysfs_root=tmp_path)
+    provider._udev_context = None
+    provider._udev_monitor = None
+
+    waits: list[float | None] = []
+
+    class RecordingStopEvent:
+        def __init__(self) -> None:
+            self._set = False
+
+        def is_set(self) -> bool:
+            return self._set
+
+        def wait(self, timeout: float | None = None) -> bool:
+            waits.append(timeout)
+            return False
+
+    stop_ev = RecordingStopEvent()
+    assert provider.wait_for_change(timeout_seconds=0.42, stop_event=stop_ev) is False  # type: ignore[arg-type]
+    assert waits == [0.42]
+
+    # Real Event stop signal returns promptly when set
+    real_stop = Event()
+    real_stop.set()
+    assert provider.wait_for_change(timeout_seconds=5.0, stop_event=real_stop) is False

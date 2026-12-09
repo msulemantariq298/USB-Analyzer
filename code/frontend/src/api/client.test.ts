@@ -1,5 +1,10 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { ApiClient, ApiError, SESSION_RENEW_FRACTION } from "./client";
+import {
+  ApiClient,
+  ApiError,
+  SESSION_RENEW_FRACTION,
+  isConsoleHidConfirmationError,
+} from "./client";
 
 type Handler = (url: string, init: RequestInit) => Response | Promise<Response>;
 
@@ -223,5 +228,60 @@ describe("ApiClient request retry and single-flight refresh", () => {
         : json(409, { detail: { message: "target_dir required: volume not mounted" } }),
     );
     await expect(client.restoreQuarantine("abc")).rejects.toThrow(/target_dir required/);
+  });
+
+  it("logout revokes session, clears CSRF token, and switches to required", async () => {
+    installFetch((url) =>
+      url.endsWith("/auth/session")
+        ? json(200, session("csrf-live"))
+        : json(200, { status: "logged_out" }),
+    );
+    await client.bootstrapSession();
+    expect(client.getCsrfToken()).toBe("csrf-live");
+    await client.logout();
+    expect(calls.some((c) => c.url.endsWith("/auth/logout") && c.init.method === "POST")).toBe(
+      true,
+    );
+    expect(client.getCsrfToken()).toBeNull();
+    expect(client.getSessionStatus()).toBe("required");
+  });
+
+  it("parses 409 console_hid_confirmation_required and forwards confirm_console_hid", async () => {
+    installFetch((url, init) => {
+      if (url.endsWith("/auth/session")) return json(200, session());
+      const body = JSON.parse(String(init.body)) as { confirm_console_hid?: boolean };
+      if (!body.confirm_console_hid) {
+        return json(409, {
+          detail: {
+            error_code: "console_hid_confirmation_required",
+            message: "Device is an enrolled console input device.",
+            console_hid_protected: true,
+            device_id: "USB\\KBD",
+          },
+        });
+      }
+      return json(200, {
+        status: "blocked",
+        device_id: "USB\\KBD",
+        blocked: true,
+        enforcement_status: "blocked_active_port",
+        summary: "Blocked",
+      });
+    });
+
+    await expect(client.blockDevice("USB\\KBD", "test")).rejects.toSatisfy((err: unknown) =>
+      isConsoleHidConfirmationError(err),
+    );
+    const res = await client.blockDevice("USB\\KBD", "test", { confirmConsoleHid: true });
+    expect(res.blocked).toBe(true);
+  });
+
+  it("rejects invalid backup filenames locally before hitting the API", async () => {
+    installFetch((url) => (url.endsWith("/auth/session") ? json(200, session()) : json(200, {})));
+    await client.bootstrapSession();
+    const before = calls.length;
+    await expect(client.createDatabaseBackup("CON.db")).rejects.toBeInstanceOf(ApiError);
+    await expect(client.restoreDatabaseBackup("backup.txt")).rejects.toBeInstanceOf(ApiError);
+    expect(calls.length).toBe(before);
   });
 });

@@ -1,6 +1,6 @@
 import { AlertTriangle, ScanSearch, ShieldAlert } from "lucide-react";
 import { useEffect, useState } from "react";
-import { apiClient } from "../../api/client";
+import { apiClient, isConsoleHidConfirmationError } from "../../api/client";
 import type {
   DeviceEvent,
   FileAnalysisRecord,
@@ -26,7 +26,7 @@ interface DeviceInspectionDialogProps {
   summaryDevice: SummaryDeviceItem | null;
   allScans: FileScanSummary[];
   onClose: () => void;
-  onBlockDevice: (deviceId: string) => Promise<void>;
+  onBlockDevice: (deviceId: string, confirmConsoleHid?: boolean) => Promise<void>;
   onAllowDevice: (deviceId: string) => Promise<void>;
   onOpenWhitelistPrefill: (prefill: {
     deviceId: string;
@@ -34,7 +34,6 @@ interface DeviceInspectionDialogProps {
     vendorId: string;
     productId: string;
     serialNumber: string;
-    deviceClass?: string;
   }) => void;
   onRescanVolume: (volumePath: string, deviceId: string) => Promise<void>;
   onInspectFile: (file: FileAnalysisRecord) => void;
@@ -56,6 +55,7 @@ export function DeviceInspectionDialog({
   const [loadingEvents, setLoadingEvents] = useState(false);
   const [busyAction, setBusyAction] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
+  const [consoleHidConfirm, setConsoleHidConfirm] = useState<string | null>(null);
   const [eventsError, setEventsError] = useState<string | null>(null);
   // Keep rendering the last device while the native dialog closes (focus restore).
   const deviceId = useRetainedValue(deviceIdProp);
@@ -70,6 +70,7 @@ export function DeviceInspectionDialog({
     setDeviceEvents([]);
     setLoadingEvents(true);
     setActionError(null);
+    setConsoleHidConfirm(null);
     setEventsError(null);
     apiClient
       .getDeviceEvents(deviceIdProp, 50)
@@ -172,13 +173,55 @@ export function DeviceInspectionDialog({
   const isBlocked = verdictCat === "danger";
   const isWarning = verdictCat === "warning";
 
+  const handleClose = () => {
+    setActionError(null);
+    setConsoleHidConfirm(null);
+    onClose();
+  };
+
+  const executeBlock = async (confirmConsoleHid = false) => {
+    setBusyAction(true);
+    setActionError(null);
+    try {
+      await onBlockDevice(deviceId, confirmConsoleHid);
+      handleClose();
+    } catch (err) {
+      if (isConsoleHidConfirmationError(err)) {
+        setConsoleHidConfirm(err.message);
+      } else {
+        setActionError(err instanceof Error ? err.message : "Failed to block device");
+      }
+    } finally {
+      setBusyAction(false);
+    }
+  };
+
   const footer = (
     <>
-      <button type="button" className="btn-secondary btn-sm" onClick={onClose}>
+      <button type="button" className="btn-secondary btn-sm" onClick={handleClose}>
         Close
       </button>
       <div className="modal-footer-actions">
-        {isBlocked ? (
+        {consoleHidConfirm ? (
+          <>
+            <button
+              type="button"
+              className="btn-secondary btn-sm"
+              disabled={busyAction}
+              onClick={() => setConsoleHidConfirm(null)}
+            >
+              Cancel Block
+            </button>
+            <button
+              type="button"
+              className="btn-danger btn-sm"
+              disabled={busyAction}
+              onClick={() => void executeBlock(true)}
+            >
+              {busyAction ? "Blocking..." : "Confirm Block Console HID"}
+            </button>
+          </>
+        ) : isBlocked ? (
           <>
             {enforcementPres?.confirmedBlocked ? null : (
               // Threat whose port is not confirmed disabled: the operator can retry the block.
@@ -187,18 +230,7 @@ export function DeviceInspectionDialog({
                 className="btn-danger btn-sm"
                 disabled={busyAction}
                 title={enforcementPres?.label ?? "Port not confirmed disabled"}
-                onClick={async () => {
-                  setBusyAction(true);
-                  setActionError(null);
-                  try {
-                    await onBlockDevice(deviceId);
-                    onClose();
-                  } catch (err) {
-                    setActionError(err instanceof Error ? err.message : "Failed to block device");
-                  } finally {
-                    setBusyAction(false);
-                  }
-                }}
+                onClick={() => void executeBlock(false)}
               >
                 Retry Block
               </button>
@@ -212,7 +244,7 @@ export function DeviceInspectionDialog({
                 setActionError(null);
                 try {
                   await onAllowDevice(deviceId);
-                  onClose();
+                  handleClose();
                 } catch (err) {
                   setActionError(err instanceof Error ? err.message : "Failed to allow device");
                 } finally {
@@ -229,18 +261,7 @@ export function DeviceInspectionDialog({
               type="button"
               className="btn-danger btn-sm"
               disabled={busyAction}
-              onClick={async () => {
-                setBusyAction(true);
-                setActionError(null);
-                try {
-                  await onBlockDevice(deviceId);
-                  onClose();
-                } catch (err) {
-                  setActionError(err instanceof Error ? err.message : "Failed to block device");
-                } finally {
-                  setBusyAction(false);
-                }
-              }}
+              onClick={() => void executeBlock(false)}
             >
               Block Device
             </button>
@@ -253,7 +274,7 @@ export function DeviceInspectionDialog({
                 setActionError(null);
                 try {
                   await onAllowDevice(deviceId);
-                  onClose();
+                  handleClose();
                 } catch (err) {
                   setActionError(err instanceof Error ? err.message : "Failed to allow device");
                 } finally {
@@ -269,18 +290,7 @@ export function DeviceInspectionDialog({
             type="button"
             className="btn-danger btn-sm"
             disabled={busyAction}
-            onClick={async () => {
-              setBusyAction(true);
-              setActionError(null);
-              try {
-                await onBlockDevice(deviceId);
-                onClose();
-              } catch (err) {
-                setActionError(err instanceof Error ? err.message : "Failed to block device");
-              } finally {
-                setBusyAction(false);
-              }
-            }}
+            onClick={() => void executeBlock(false)}
           >
             Block Device
           </button>
@@ -290,15 +300,13 @@ export function DeviceInspectionDialog({
           type="button"
           className="btn-primary btn-sm"
           onClick={() => {
-            onClose();
+            handleClose();
             onOpenWhitelistPrefill({
               deviceId,
               name,
               vendorId: rawVid,
               productId: rawPid,
               serialNumber: serial !== "N/A" ? serial : "",
-              deviceClass:
-                summaryDevice?.device_type || String(connectEv?.details?.device_type ?? ""),
             });
           }}
         >
@@ -311,12 +319,26 @@ export function DeviceInspectionDialog({
   return (
     <ModalDialog
       open={open}
-      onClose={onClose}
+      onClose={handleClose}
       title="Device Forensic Inspection"
       size="wide"
       icon={<ShieldAlert size={18} className="modal-icon-loden" aria-hidden="true" />}
       footer={footer}
     >
+      {consoleHidConfirm ? (
+        <div className="inline-warning-banner" role="alert">
+          <AlertTriangle size={16} aria-hidden="true" />
+          <div className="inline-banner-copy">
+            <strong>Console Keyboard / Mouse Lockout Warning</strong>
+            <span>
+              {consoleHidConfirm} Blocking an enrolled console input device may immediately disable
+              your keyboard or mouse. Click &quot;Confirm Block Console HID&quot; only if you have
+              another input method available.
+            </span>
+          </div>
+        </div>
+      ) : null}
+
       {actionError ? (
         <div className="inline-danger-banner" role="alert">
           <AlertTriangle size={16} aria-hidden="true" />
@@ -508,13 +530,15 @@ export function DeviceInspectionDialog({
             </div>
           </div>
         ) : null}
-        <pre className="detail-json-box">
-          {JSON.stringify(
-            deviceEvents.length > 0 ? deviceEvents : [{ device_id: deviceId }],
-            null,
-            2,
-          )}
-        </pre>
+        <ScrollRegion className="detail-json-box" label="Raw telemetry record">
+          <pre className="detail-json-pre">
+            {JSON.stringify(
+              deviceEvents.length > 0 ? deviceEvents : [{ device_id: deviceId }],
+              null,
+              2,
+            )}
+          </pre>
+        </ScrollRegion>
       </div>
     </ModalDialog>
   );

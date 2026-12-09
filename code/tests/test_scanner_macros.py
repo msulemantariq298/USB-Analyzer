@@ -248,24 +248,24 @@ def test_ovba_round_trip(payload: bytes) -> None:
 
 
 def test_ovba_rejects_malformed_and_oversized_input() -> None:
-    with pytest.raises(OvbaError):
+    with pytest.raises(OvbaError, match="signature byte"):
         decompress_ovba(b"\x02\x00\x00")  # wrong signature byte
-    with pytest.raises(OvbaError):
+    with pytest.raises(OvbaError, match="invalid chunk signature"):
         decompress_ovba(b"\x01\xff\x0f" + b"\x00" * 10)  # bad chunk signature bits
-    with pytest.raises(OvbaError):
+    with pytest.raises(OvbaError, match="before chunk start"):
         decompress_ovba(b"\x01\x05\xb0\x01\x00\x10")  # copy token before any literal
-    with pytest.raises(OvbaError):
+    with pytest.raises(OvbaError, match="exceeds limit"):
         decompress_ovba(ovba_compress(b"A" * 20000), max_output=4096)
 
 
 def test_cfb_rejects_loops_and_garbage() -> None:
-    with pytest.raises(CfbError):
+    with pytest.raises(CfbError, match="not an OLE compound file"):
         CompoundFile(b"not an ole file" * 100)
     data = bytearray(build_vba_project({"Module1": "Sub Foo()\r\nEnd Sub\r\n"}))
     # Make the directory chain point at itself (sector loop).
     first_dir = struct.unpack_from("<I", data, 0x30)[0]
     struct.pack_into("<I", data, 512 + first_dir * 4, first_dir)
-    with pytest.raises(CfbError):
+    with pytest.raises(CfbError, match="sector chain loop"):
         CompoundFile(bytes(data))
 
 

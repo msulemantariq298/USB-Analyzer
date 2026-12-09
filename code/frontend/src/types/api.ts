@@ -70,8 +70,6 @@ export const QUARANTINE_STATES = [
 
 export type QuarantineState = (typeof QUARANTINE_STATES)[number];
 
-export type VolumePresence = "mounted" | "previously_mounted" | "disconnected" | "blocked";
-
 /** POST /auth/session response (C2). Older backends only return the first two keys. */
 export interface SessionBootstrapResponse {
   csrf_token: string;
@@ -435,7 +433,6 @@ export interface WhitelistEntry {
   vendor_id?: string | null;
   product_id?: string | null;
   device_id?: string | null;
-  device_class?: string | null;
   created_at?: string;
   notes?: string;
 }
@@ -479,6 +476,9 @@ export interface DatabaseRestoreResponse {
   source_schema_version?: number | null;
   migrated?: boolean | null;
   quarantine_reconciliation?: Record<string, unknown> | null;
+  chain_valid?: boolean;
+  broken_event_ids?: string[];
+  anchored_gaps?: number;
 }
 
 export interface RetentionPurgeResponse {
