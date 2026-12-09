@@ -215,6 +215,7 @@ class ScanResult:
     cancelled: bool = False
     cancel_reason: str = ""
     truncated_by_max_files: bool = False
+    truncated_by_max_depth: bool = False
     analysis_limit: int = 1000
     scan_notes: list[str] = field(default_factory=list)
     manifest: dict[str, tuple[int, int]] = field(default_factory=dict)
@@ -243,7 +244,13 @@ class ScanResult:
 
     @property
     def scan_complete(self) -> bool:
-        if self.cancelled or self.truncated_by_max_files or self.directory_errors:
+        if (
+            self.cancelled
+            or self.truncated_by_max_files
+            or self.truncated_by_max_depth
+            or self.errors
+            or (self.excluded_count and not self.files)
+        ):
             return False
         for f in self.files:
             if normalize_file_classification(f.classification) in (
@@ -262,9 +269,9 @@ class ScanResult:
         values = [normalize_file_classification(v) for v in values]
         if self.excluded_count:
             values.append(ScanClassification.EXCLUDED)
-        if self.cancelled or self.truncated_by_max_files:
+        if self.cancelled or self.truncated_by_max_files or self.truncated_by_max_depth:
             values.append(ScanClassification.PARTIALLY_SCANNED)
-        if self.directory_errors:
+        if self.directory_errors or any(e.get("kind") in ("stat", "scandir", "entry") for e in self.errors):
             values.append(ScanClassification.UNABLE_TO_SCAN)
         if any(e.get("threat") for e in self.errors):
             values.append(ScanClassification.CONFIRMED_MALICIOUS)
@@ -305,6 +312,8 @@ class ScanResult:
             notes.append(f"Scan cancelled ({self.cancel_reason or 'cancelled'}); results are incomplete")
         if self.truncated_by_max_files:
             notes.append("Per-scan file cap (scan_max_files) reached; remaining files were not inspected")
+        if self.truncated_by_max_depth:
+            notes.append("Maximum directory traversal depth reached; deeper subdirectories were not inspected")
         if self.excluded_count:
             notes.append(f"{self.excluded_count} OS metadata folder(s) excluded by policy: {', '.join(self.excluded_paths[:10])}")
         if len(self.files) > limit:
@@ -371,9 +380,92 @@ def flag_file(name: str, risky_extensions: frozenset[str] = RISKY_EXTENSIONS) ->
     return tuple(flags)
 
 
-# ----------------------------------------------------------------------------- NTFS ADS
+# ----------------------------------------------------------------------------- NTFS ADS & volume mounts
 
 _ADS_API: Any = None
+_VOLUME_API: Any = None
+_DRIVE_REMOVABLE = 2
+_NON_ADS_FILESYSTEMS = frozenset({"FAT", "FAT32", "EXFAT", "CDFS", "UDF"})
+
+
+def _volume_mount_api() -> Any:
+    global _VOLUME_API
+    if _VOLUME_API is None:
+        import ctypes
+        from ctypes import wintypes
+
+        from usb_analyzer.core.win32_ctypes import load_windll
+
+        kernel32 = load_windll("kernel32")
+        kernel32.GetVolumeNameForVolumeMountPointW.argtypes = [wintypes.LPCWSTR, wintypes.LPWSTR, wintypes.DWORD]
+        kernel32.GetVolumeNameForVolumeMountPointW.restype = wintypes.BOOL
+        kernel32.GetDriveTypeW.argtypes = [wintypes.LPCWSTR]
+        kernel32.GetDriveTypeW.restype = wintypes.UINT
+        kernel32.GetVolumeInformationW.argtypes = [
+            wintypes.LPCWSTR,
+            wintypes.LPWSTR,
+            wintypes.DWORD,
+            ctypes.POINTER(wintypes.DWORD),
+            ctypes.POINTER(wintypes.DWORD),
+            ctypes.POINTER(wintypes.DWORD),
+            wintypes.LPWSTR,
+            wintypes.DWORD,
+        ]
+        kernel32.GetVolumeInformationW.restype = wintypes.BOOL
+        _VOLUME_API = (ctypes, kernel32)
+    return _VOLUME_API
+
+
+def _is_removable_volume_mount_point(path: Path) -> bool:
+    """Return True on Windows only when ``path`` is a folder mount for a DRIVE_REMOVABLE volume."""
+    if os.name != "nt":
+        return False
+    try:
+        metadata = path.lstat()
+    except OSError:
+        return False
+    if stat.S_ISLNK(metadata.st_mode):
+        return False
+    if not (getattr(metadata, "st_file_attributes", 0) & _FILE_ATTRIBUTE_REPARSE_POINT):
+        return False
+    try:
+        ctypes, kernel32 = _volume_mount_api()
+    except (OSError, AttributeError):
+        return False
+    mount_str = str(path)
+    if not mount_str.endswith("\\"):
+        mount_str += "\\"
+    vol_buf = ctypes.create_unicode_buffer(128)
+    if not kernel32.GetVolumeNameForVolumeMountPointW(mount_str, vol_buf, len(vol_buf)):
+        return False
+    vol_name = vol_buf.value
+    if not vol_name:
+        return False
+    return int(kernel32.GetDriveTypeW(vol_name)) == _DRIVE_REMOVABLE
+
+
+def _is_ntfs_volume(path: Path) -> bool | None:
+    """Return True for NTFS/ReFS, False for FAT/exFAT/non-Windows, or None if undetermined."""
+    if os.name != "nt":
+        return False
+    try:
+        ctypes, kernel32 = _volume_mount_api()
+    except (OSError, AttributeError):
+        return None
+    try:
+        resolved = str(path.resolve())
+    except OSError:
+        resolved = str(path)
+    anchor = Path(resolved).anchor or resolved
+    if anchor and not anchor.endswith("\\"):
+        anchor += "\\"
+    fs_buf = ctypes.create_unicode_buffer(64)
+    if not kernel32.GetVolumeInformationW(anchor, None, 0, None, None, None, fs_buf, len(fs_buf)):
+        return None
+    fs_name = (fs_buf.value or "").strip().upper()
+    if not fs_name:
+        return None
+    return fs_name not in _NON_ADS_FILESYSTEMS
 
 
 def _ads_api() -> Any:
@@ -404,6 +496,7 @@ def _enumerate_ntfs_alternate_streams(path: Path) -> list[str] | None:
 
     Returns ``None`` when enumeration is unsupported (non-Windows host, or a file system without
     stream support such as FAT/exFAT); ``[]`` when supported and no extra streams exist.
+    Raises ``OSError`` when an ADS-capable filesystem fails enumeration unexpectedly.
     """
     if os.name != "nt":
         return None
@@ -411,13 +504,20 @@ def _enumerate_ntfs_alternate_streams(path: Path) -> list[str] | None:
         ctypes, kernel32, data_cls = _ads_api()
     except (OSError, AttributeError):
         return None
+    from usb_analyzer.core.win32_ctypes import get_last_win32_error
+
     data = data_cls()
     invalid_handle = ctypes.c_void_p(-1).value
     handle = kernel32.FindFirstStreamW(str(path), 0, ctypes.byref(data), 0)
     if handle in (None, 0, -1, invalid_handle):
-        from usb_analyzer.core.win32_ctypes import get_last_win32_error
-
-        return [] if get_last_win32_error() == 38 else None  # ERROR_HANDLE_EOF: no streams
+        err_code = get_last_win32_error()
+        if err_code == 38:  # ERROR_HANDLE_EOF: no streams
+            return []
+        if err_code in (1, 50, 87, 120):  # unsupported on non-NTFS filesystems
+            return None
+        if err_code:
+            raise OSError(0, f"FindFirstStreamW failed (WinError {err_code})")
+        return None
     streams: list[str] = []
     try:
         while True:
@@ -425,6 +525,9 @@ def _enumerate_ntfs_alternate_streams(path: Path) -> list[str] | None:
             if sname and sname.upper() not in ("::$DATA", ":ZONE.IDENTIFIER:$DATA"):
                 streams.append(sname)
             if not kernel32.FindNextStreamW(handle, ctypes.byref(data)):
+                err_code = get_last_win32_error()
+                if err_code not in (0, 38):  # ERROR_HANDLE_EOF
+                    raise OSError(0, f"FindNextStreamW failed (WinError {err_code})")
                 break
     finally:
         kernel32.FindClose(handle)
@@ -547,6 +650,7 @@ class _Scanner:
         self.result = ScanResult(root=str(root), analysis_limit=limits.analysis_limit)
         self.seen = 0
         self.ads_unavailable = 0
+        self._ntfs_volume: bool | None = _is_ntfs_volume(root)
 
     def _change_status(self, rel: str) -> str:
         return self.changed_files.get(rel, "existing") if self.changed_files is not None else "initial"
@@ -566,14 +670,22 @@ class _Scanner:
             self.result.scan_notes.append("Scan root lies inside an excluded OS metadata folder; nothing was inspected")
             self.result.files_total_seen = 0
             return self.result
-        pending = [root]
+        pending: list[tuple[Path, int]] = [(root, 0)]
+        visited_dirs: set[tuple[int, int]] = set()
+        try:
+            root_st = root.stat()
+            if root_st.st_dev and root_st.st_ino:
+                visited_dirs.add((int(root_st.st_dev), int(root_st.st_ino)))
+        except OSError:
+            pass
         stop = False
         while pending and not stop:
             if self._cancelled():
                 break
-            current = pending.pop()
+            current, depth = pending.pop()
             try:
-                entries = sorted(current.iterdir())
+                with os.scandir(current) as scandir_it:
+                    raw_entries = sorted(scandir_it, key=lambda e: e.name)
             except OSError as exc:
                 err = {"path": _rel(root, current), "error": type(exc).__name__, "detail": str(exc), "kind": "directory"}
                 if getattr(exc, "winerror", None) == 225:
@@ -585,25 +697,52 @@ class _Scanner:
                     stop = True
                 self.result.errors.append(err)
                 continue
-            dirs: list[Path] = []
-            for entry in entries:
+            dirs: list[tuple[Path, int]] = []
+            for dir_entry in raw_entries:
                 if self._cancelled():
                     stop = True
                     break
+                entry = Path(dir_entry.path)
                 try:
-                    if _is_reparse_point(entry):
+                    lstat_res = dir_entry.stat(follow_symlinks=False)
+                    is_reparse = stat.S_ISLNK(lstat_res.st_mode) or bool(
+                        getattr(lstat_res, "st_file_attributes", 0) & _FILE_ATTRIBUTE_REPARSE_POINT
+                    )
+                    if is_reparse and not _is_removable_volume_mount_point(entry):
                         continue
-                    if entry.is_dir():
+                    if dir_entry.is_dir(follow_symlinks=is_reparse):
                         if self.skip_system_dirs and is_excluded_dir_name(entry.name):
                             self.result.excluded_count += 1
                             self.result.excluded_paths.append(_rel(root, entry))
                             continue
-                        dirs.append(entry)
+                        if depth >= self.limits.max_dir_depth:
+                            self.result.truncated_by_max_depth = True
+                            self.result.errors.append(
+                                {
+                                    "path": _rel(root, entry),
+                                    "error": "MaxDirectoryDepthExceeded",
+                                    "detail": (
+                                        f"directory depth {depth + 1} exceeds max_dir_depth "
+                                        f"({self.limits.max_dir_depth}); subtree skipped"
+                                    ),
+                                    "kind": "depth_limit",
+                                }
+                            )
+                            continue
+                        dir_st = entry.stat()
+                        dir_key = (int(dir_st.st_dev), int(dir_st.st_ino))
+                        if dir_key[0] and dir_key[1]:
+                            if dir_key in visited_dirs:
+                                continue
+                            visited_dirs.add(dir_key)
+                        dirs.append((entry, depth + 1))
                         continue
-                    if not entry.is_file():
+                    if not dir_entry.is_file(follow_symlinks=False):
                         continue
                 except OSError as exc:
-                    self.result.errors.append({"path": _rel(root, entry), "error": type(exc).__name__, "detail": str(exc)})
+                    self.result.errors.append(
+                        {"path": _rel(root, entry), "error": type(exc).__name__, "detail": str(exc), "kind": "stat"}
+                    )
                     continue
                 self.seen += 1
                 if len(self.result.files) >= self.limits.max_files:
@@ -777,9 +916,17 @@ class _Scanner:
         ioc_matches = list(analysis.ioc_matches)
 
         # NTFS alternate data streams: enumerated and content-scanned (bounded) on Windows.
-        streams = _enumerate_ntfs_alternate_streams(entry) if not analysis.cancelled else []
+        try:
+            streams = _enumerate_ntfs_alternate_streams(entry) if not analysis.cancelled else []
+        except OSError as exc:
+            streams = []
+            coverage.add_gap(f"NTFS alternate data stream enumeration failed ({type(exc).__name__}: {exc})")
         if streams is None:
             self.ads_unavailable += 1
+            if os.name == "nt" and self._ntfs_volume is not False:
+                coverage.add_gap("NTFS alternate data stream enumeration unavailable")
+            else:
+                notes.append("NTFS alternate data streams unavailable on this host/filesystem; hidden streams not checked")
         elif streams:
             metadata["alternate_data_streams"] = streams
             if FLAG_ADS not in flags:
@@ -803,6 +950,10 @@ class _Scanner:
                     continue
                 for gap in ads.coverage.gaps:
                     coverage.add_gap(f"ADS {clean}: {gap}")
+                if ads.read_error is not None and ads.coverage.complete:
+                    coverage.add_gap(f"ADS {clean}: read failed ({type(ads.read_error).__name__})")
+                if ads.cancelled and ads.coverage.complete:
+                    coverage.add_gap(f"ADS {clean}: cancelled before stream inspection finished")
                 for f in ads.flags:
                     if f not in flags:
                         flags.append(f)
@@ -870,7 +1021,33 @@ class _Scanner:
                     flags=flags, risk_score=risk_score, yara_matches=yara_matches, coverage=coverage
                 )
             elif av_res.get("status") not in ("clean",):
-                notes.append(f"Host antivirus check {av_res.get('status')}: {av_res.get('detail')} (not treated as clean)")
+                gap_msg = f"Host antivirus check {av_res.get('status')}: {av_res.get('detail')} (not treated as clean)"
+                notes.append(gap_msg)
+                coverage.add_gap(gap_msg)
+                if FLAG_CONTENT_PARTIAL not in flags and not any(
+                    f in flags
+                    for f in (
+                        "archive_limit_exceeded",
+                        "encrypted_archive_unscannable",
+                        "unsupported_archive_unscannable",
+                        "corrupt_container_unscannable",
+                        FLAG_UNREADABLE_FILE,
+                        "disk_image_not_enumerated",
+                        "office_macro_container_unparsed",
+                    )
+                ):
+                    flags.append(FLAG_CONTENT_PARTIAL)
+                risk_score, risk_level, risk_factors = score_file_risk(
+                    flags=flags,
+                    entropy=entropy,
+                    file_type=type_info,
+                    metadata=metadata,
+                    size_bytes=analysis.size,
+                    yara_matches=yara_matches,
+                )
+                classification, confidence = classify_file_finding(
+                    flags=flags, risk_score=risk_score, yara_matches=yara_matches, coverage=coverage
+                )
 
         for gap in coverage.gaps:
             if gap not in notes:
@@ -919,7 +1096,7 @@ def scan_path(
     if chunk_size <= 0:
         raise ValueError("chunk_size must be greater than zero")
     root_path = Path(root)
-    if _is_reparse_point(root_path):
+    if _is_reparse_point(root_path) and not _is_removable_volume_mount_point(root_path):
         raise ValueError("Scan root must not be a symlink or reparse point")
     if not root_path.is_dir():
         raise NotADirectoryError(f"Not a directory: {root_path}")

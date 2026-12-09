@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -44,6 +45,11 @@ def _vault(tmp_path: Path) -> QuarantineVault:
         (EXT + "C:" + BS + "Windows", "C:" + BS + "Windows"),
         (DEV + "C:" + BS + "Windows", "C:" + BS + "Windows"),
         (EXT + "UNC" + BS + "server" + BS + "share" + BS + "x", UNC + "server" + BS + "share" + BS + "x"),
+        ("//?/C:/Windows", "C:" + BS + "Windows"),
+        ("//./C:/Windows", "C:" + BS + "Windows"),
+        ("/??/C:/Windows", "C:" + BS + "Windows"),
+        (BS + "??" + BS + "C:" + BS + "Windows", "C:" + BS + "Windows"),
+        ("//?/UNC/server/share/x", UNC + "server" + BS + "share" + BS + "x"),
         ("C:" + BS + "Windows", "C:" + BS + "Windows"),
     ],
 )
@@ -88,12 +94,67 @@ def test_non_local_destination_spellings_are_refused(tmp_path: Path) -> None:
         _share_spelling(dest, "localhost"),
         _share_spelling(dest, "127.0.0.1"),
         EXT + "UNC" + BS + "localhost" + BS + dest.drive.rstrip(":") + "$" + BS + str(dest)[len(dest.drive) :].lstrip(BS),
+        "//localhost/" + dest.drive.rstrip(":") + "$/" + str(dest)[len(dest.drive) :].lstrip(BS).replace(BS, "/"),
+        "//?/" + str(dest).replace(BS, "/"),
+        "//./" + str(dest).replace(BS, "/"),
+        "/??/" + str(dest).replace(BS, "/"),
+        "//?/UNC/localhost/" + dest.drive.rstrip(":") + "$/" + str(dest)[len(dest.drive) :].lstrip(BS).replace(BS, "/"),
+        BS + "/localhost/" + dest.drive.rstrip(":") + "$/" + str(dest)[len(dest.drive) :].lstrip(BS).replace(BS, "/"),
+        EXT + str(dest).replace(BS, "/"),
     ]
     vault = _vault(tmp_path)
     for target in spellings:
         with pytest.raises(RestoreTargetError, match="local drive path") as exc:
             vault._validate_restore_dir(target, [])
         assert exc.value.code == "target_dir_not_local", target
+
+
+@windows_only
+def test_drive_relative_and_mixed_slash_restore_targets_are_refused(tmp_path: Path) -> None:
+    dest = tmp_path / "dest"
+    dest.mkdir()
+    drive = dest.drive or "C:"
+    vault = _vault(tmp_path)
+
+    with pytest.raises(RestoreTargetError) as exc_rel:
+        vault._validate_restore_dir(f"{drive}relative_sub", [])
+    assert exc_rel.value.code == "target_dir_not_absolute"
+
+    mixed = str(dest) + "/child"
+    with pytest.raises(RestoreTargetError) as exc_mix:
+        vault._validate_restore_dir(mixed, [])
+    assert exc_mix.value.code == "invalid_target_dir"
+
+
+@windows_only
+def test_parent_directory_junction_is_rejected_for_restore_dir(tmp_path: Path) -> None:
+    outside = tmp_path / "outside"
+    child = outside / "nested_child"
+    child.mkdir(parents=True)
+    junction = tmp_path / "parent_junc"
+    cmd_exe = Path(os.environ.get("SYSTEMROOT", r"C:\Windows")) / "System32" / "cmd.exe"
+    res = subprocess.run(  # noqa: S603
+        [str(cmd_exe), "/c", "mklink", "/J", str(junction), str(outside)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if res.returncode != 0:
+        pytest.skip("NTFS directory junctions unavailable in this environment")
+    try:
+        vault = _vault(tmp_path)
+        with pytest.raises(ValueError, match="reparse point"):
+            vault._validate_restore_dir(str(junction / "nested_child"), [])
+    finally:
+        junction.rmdir()
+
+
+def test_raw_protected_check_rejects_even_nonexistent_child_inside_protected_dir(tmp_path: Path) -> None:
+    protected = tmp_path / "protected_dir"
+    protected.mkdir()
+    vault = _vault(tmp_path)
+    with pytest.raises(ValueError, match="Unsafe alternate restore directory"):
+        vault._validate_restore_dir(str(protected / "does_not_exist"), [protected])
 
 
 @windows_only
@@ -141,14 +202,26 @@ def test_end_to_end_restore_cannot_reach_a_protected_dir_through_an_alternate_sp
     assert hashlib.sha256(payload).hexdigest() == rec.sha256
 
     for spelling in (_share_spelling(protected, "localhost"), EXT + str(protected)):
-        with pytest.raises(RestoreTargetError):
+        with pytest.raises(RestoreTargetError, match="local drive path") as info:
             vault.restore_file(rec.id, allowed_roots=[], target_dir=spelling, protected_dirs=[protected])
+        assert info.value.code == "target_dir_not_local"
         assert not (protected / "dropper.ps1").exists(), f"file written via {spelling!r}"
 
     # The vault copy is intact and the record is still restorable to a legitimate place.
-    assert vault.get_record(rec.id).status == "quarantined"
+    rec_after = vault.get_record(rec.id)
+    assert rec_after is not None and rec_after.status == "quarantined"
     safe = tmp_path / "safe"
     safe.mkdir()
     done = vault.restore_file(rec.id, allowed_roots=[], target_dir=str(safe), protected_dirs=[protected])
     assert done.status == "restored"
     assert (safe / "dropper.ps1").read_bytes() == payload
+
+
+@windows_only
+@pytest.mark.parametrize("bad_segment", ["trailing_space ", "trailing_dot."])
+def test_validate_restore_dir_rejects_trailing_space_or_dot_segment(tmp_path: Path, bad_segment: str) -> None:
+    vault = _vault(tmp_path)
+    bad_path = f"{tmp_path}\\{bad_segment}"
+    with pytest.raises(RestoreTargetError, match="trailing space or dot") as info:
+        vault._validate_restore_dir(bad_path, [])
+    assert info.value.code == "invalid_target_dir"
