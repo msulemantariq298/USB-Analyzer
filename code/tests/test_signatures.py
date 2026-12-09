@@ -69,12 +69,22 @@ def test_signature_engine_rules():
 def test_disguised_pe_executable(tmp_path: Path):
     engine = SignatureEngine()
     fake_image = tmp_path / "avatar.jpg"
-    # Create fake PE file (MZ header at offset 0, valid size)
-    pe_header = b"MZ" + b"\x00" * 58 + b"\x80\x00\x00\x00" + b"\x00" * 68 + b"PE\x00\x00" + b"\x00" * 100
+    # Create valid PE header (MZ at 0, e_lfanew=0x80 at 0x3C, PE\0\0 at 0x80)
+    pe_header = b"MZ" + b"\x00" * 58 + b"\x80\x00\x00\x00" + b"\x00" * 64 + b"PE\x00\x00" + b"\x00" * 100
     fake_image.write_bytes(pe_header)
 
     flags = engine.scan_file(fake_image, sha256="abc123")
     assert "yara:Disguised_PE_Executable" in flags
+
+    # Benign .txt starting with MZ\x00\x00 (without valid PE\0\0 at e_lfanew) must NOT trigger Disguised_PE_Executable.
+    benign_txt = tmp_path / "notes.txt"
+    benign_txt.write_bytes(b"MZ\x00\x00" + b"A" * 120)
+    assert "yara:Disguised_PE_Executable" not in engine.scan_file(benign_txt, sha256="def456")
+
+    # Legitimate .pyd / .node extensions must NOT be flagged as disguised PE executables.
+    pyd = tmp_path / "native.pyd"
+    pyd.write_bytes(pe_header)
+    assert "yara:Disguised_PE_Executable" not in engine.scan_file(pyd, sha256="ghi789")
 
 
 def test_scenario_2_infected_drive_scan(tmp_path: Path):
@@ -197,15 +207,33 @@ def test_md5_ioc_file_pe_yar_rules_and_zip_member_inspection(tmp_path: Path) -> 
     assert engine.check_hash("unused", md5=EICAR_MD5) is not None
     assert engine.check_hash("ed01ebfbc9eb5bbea545af4d01bf5f1071661840480439c6e5babe8e080e41aa") is not None
 
-    # Compiled PE import & UPX rules
-    pe_sample = b"MZ" + b"\x00" * 60 + b"VirtualAlloc\x00WriteProcessMemory\x00SetWindowsHookEx\x00GetAsyncKeyState\x00UPX0"
+    # Compiled PE import & UPX rules: they now require a real PE header (file_is_pe) and API
+    # combinations (injection triad / hook + key state + key translation / UPX0+UPX1).
+    import struct
+
+    pe = bytearray(1024)
+    pe[0:2] = b"MZ"
+    struct.pack_into("<I", pe, 0x3C, 0x80)
+    pe[0x80:0x84] = b"PE\x00\x00"
+    struct.pack_into("<HHIIIHH", pe, 0x84, 0x14C, 3, 1700000000, 0, 0, 0xE0, 0x0102)
+    apis = (
+        b"VirtualAllocEx\x00WriteProcessMemory\x00CreateRemoteThread\x00SetWindowsHookExW\x00"
+        b"GetAsyncKeyState\x00GetKeyNameTextW\x00UPX0\x00UPX1\x00"
+    )
+    pe_sample = bytes(pe) + apis
     matched_rules = {m[0] for m in engine.scan_content(pe_sample, filename="spy.exe")}
     assert {"Suspicious_PE_Injection_APIs", "Suspicious_PE_Keylogger_APIs", "UPX_Packed_PE_Binary"}.issubset(matched_rules)
+    # The same strings without a PE header (e.g. a text file listing API names) match no PE rule
+    text_rules = {m[0] for m in engine.scan_content(b"API notes: " + apis, filename="notes.txt")}
+    assert not text_rules & {"Suspicious_PE_Injection_APIs", "Suspicious_PE_Keylogger_APIs", "UPX_Packed_PE_Binary"}
 
-    # Zip archive containing disguised script payload should be scanned safely
+    # Zip archive containing a script dropper payload should be scanned safely
     z_path = tmp_path / "bundle.zip"
     with zipfile.ZipFile(z_path, "w") as zf:
-        zf.writestr("inner_dropper.vbs", 'Set x = CreateObject("WScript.Shell"): Set a = CreateObject("ADODB.Stream")')
+        zf.writestr(
+            "inner_dropper.vbs",
+            'Set h = CreateObject("MSXML2.XMLHTTP"): Set a = CreateObject("ADODB.Stream"): a.SaveToFile "p.exe"',
+        )
     z_flags = engine.scan_file(z_path, sha256="0" * 64, md5="0" * 32)
     assert "yara:VBS_WScript_Download_Dropper" in z_flags
 
@@ -239,11 +267,18 @@ def test_yara_x_active_rule_set_version_and_detailed_matches(tmp_path: Path) -> 
     detailed = engine.scan_content_detailed(ps_payload, filename="payload.ps1")
     assert len(detailed) >= 1
     match = next(m for m in detailed if m["rule"] == "PowerShell_Encoded_Command")
-    assert match["severity"] == "critical"
+    # C4 match schema; encoded commands are a medium-confidence heuristic (also used by admin tooling)
+    assert match["severity"] == "high"
+    assert match["confidence"] == "medium"
+    assert match["source"] == "yara-x"
+    assert match["namespace"] == "usb_malware.yar"
+    assert isinstance(match["tags"], list)
     assert "T1027" in match["tactic"]
     assert match["description"]
     assert len(match["matched_patterns"]) >= 1
-    assert match["matched_patterns"][0]["identifier"] == "$enc"
+    first = match["matched_patterns"][0]
+    assert first["identifier"] == "$enc"
+    assert first["offset"] == 0 and first["length"] > 16
 
 
 def test_benign_files_with_action_directives_never_match_or_get_deleted(tmp_path: Path) -> None:
@@ -267,7 +302,8 @@ def test_benign_files_with_action_directives_never_match_or_get_deleted(tmp_path
     res = scan_path(usb_dir, signature_engine=engine)
     assert res.has_threats is False
     assert res.flagged == []
-    assert all(f.classification == "informational" for f in res.files)
+    assert all(f.classification == "clean" for f in res.files)
+    assert res.to_details()["scan_complete"] is True
 
     sink = FakeEventSink()
     with StorageScanService(sink) as service:
@@ -295,7 +331,7 @@ def test_zip_bomb_nested_depth_member_cap_and_zipslip_defense(tmp_path: Path) ->
 
     # 2. Spoofed huge ZipInfo.file_size header (claims 100 MB) must NOT bypass scanning, and budget cap bounds reads
     spoof_big = tmp_path / "spoof_big.zip"
-    vbs_payload = b'CreateObject("WScript.Shell"): CreateObject("ADODB.Stream")'
+    vbs_payload = b'CreateObject("MSXML2.XMLHTTP"): CreateObject("ADODB.Stream"): s.SaveToFile "x.exe"'
     with zipfile.ZipFile(spoof_big, "w", compression=zipfile.ZIP_DEFLATED) as zf:
         zf.writestr("dropper.vbs", vbs_payload)
     patched_big = bytearray(spoof_big.read_bytes()).replace(
@@ -305,6 +341,8 @@ def test_zip_bomb_nested_depth_member_cap_and_zipslip_defense(tmp_path: Path) ->
     spoof_big.write_bytes(patched_big)
     spoof_flags = engine._scan_zip_members(spoof_big)
     assert "yara:VBS_WScript_Download_Dropper" in spoof_flags
+    # The spoofed 100 MB declared size is itself reported as decompression-bomb characteristics
+    assert "zip_bomb_blocked" in spoof_flags
 
     budget_zip = tmp_path / "budget_limit.zip"
     with zipfile.ZipFile(budget_zip, "w", compression=zipfile.ZIP_STORED) as zf:
@@ -315,7 +353,7 @@ def test_zip_bomb_nested_depth_member_cap_and_zipslip_defense(tmp_path: Path) ->
     # 3. Nested archive depth limit: 1 nested level scans payload, 2+ nested levels hit archive_limit_exceeded
     inner_buf = io.BytesIO()
     with zipfile.ZipFile(inner_buf, "w") as z_inner:
-        z_inner.writestr("dropper.vbs", 'CreateObject("WScript.Shell"): CreateObject("ADODB.Stream")')
+        z_inner.writestr("dropper.vbs", 'CreateObject("MSXML2.XMLHTTP"): CreateObject("ADODB.Stream"): s.SaveToFile "x"')
     one_deep = tmp_path / "one_deep.zip"
     with zipfile.ZipFile(one_deep, "w") as z_outer:
         z_outer.writestr("nested.zip", inner_buf.getvalue())
@@ -405,6 +443,13 @@ def test_encrypted_zip_tar_gz_iso_and_reduced_pe_false_positives(tmp_path: Path)
     assert corrupt_finding.classification == "unable_to_scan"
     assert corrupt_finding.risk_score >= 20
 
+    # Disk image: raw bytes are scanned but the file system is not enumerated -> explicit coverage
+    # gap. ".iso" is also active content, so per C1 precedence the verdict is "untrusted"
+    # (ranked above partially_scanned); it is never clean.
     iso_finding = next(f for f in pe_scan.files if f.path == "payload.iso")
-    assert iso_finding.classification == "unable_to_scan"
+    assert "disk_image_not_enumerated" in iso_finding.flags
+    assert iso_finding.coverage["complete"] is False
+    assert any("not enumerated" in note for note in iso_finding.scan_notes)
+    assert iso_finding.classification == "untrusted"
     assert iso_finding.risk_score >= 40
+    assert pe_scan.to_details()["scan_complete"] is False

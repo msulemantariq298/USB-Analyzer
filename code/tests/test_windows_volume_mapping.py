@@ -1,4 +1,7 @@
 import contextlib
+import os
+
+import pytest
 
 from usb_analyzer.device_monitor.windows import (
     WindowsDeviceInventoryService,
@@ -320,12 +323,9 @@ def test_uasp_scsi_disk_resolves_usb_parent_and_ntfs_folder_mount() -> None:
     assert r"USB\VID_04E8&PID_61F5" in uasp_dev.hardware_ids
 
 
+@pytest.mark.skipif(os.name != "nt", reason="Live SetupAPI inventory requires Windows (read-only)")
 def test_live_windows_setupapi_inventory_runs_under_500ms() -> None:
-    import sys
     import time
-
-    if sys.platform != "win32":
-        return
 
     with WindowsWmiProvider() as provider:
         t0 = time.perf_counter()

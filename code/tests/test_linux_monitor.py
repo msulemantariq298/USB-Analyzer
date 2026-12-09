@@ -1,5 +1,6 @@
 from pathlib import Path
 
+from usb_analyzer.core.contracts import EnforcementStatus
 from usb_analyzer.device_monitor.linux import (
     LinuxUdevProvider,
     _block_matches_device,
@@ -167,40 +168,151 @@ def test_linux_sysfs_blocker_real_ids_non_collision_and_validation(tmp_path: Pat
         assert "refused" in msg_bad.lower()
 
 
-def test_block_matches_device_avoids_prefix_collision() -> None:
-    assert _block_matches_device("/dev/sda1", "sda") is True
+def test_block_matches_device_is_exact_not_prefix() -> None:
+    # NEW-11: the old helper treated any digit/"p<digit>" suffix as a match, so /dev/dm-10
+    # matched dm-1 and a host volume could be attributed to a USB device. Partitions and
+    # holders are now enumerated explicitly from sysfs, so matching is exact by kernel name.
     assert _block_matches_device("/dev/sda", "sda") is True
-    assert _block_matches_device("/dev/nvme0n1p1", "nvme0n1") is True
+    assert _block_matches_device("/dev/sda1", "sda1") is True
+    assert _block_matches_device("/dev/dm-1", "dm-1") is True
+    assert _block_matches_device("/dev/dm-10", "dm-1") is False
+    assert _block_matches_device("/dev/sda1", "sda") is False
+    assert _block_matches_device("/dev/nvme0n1p1", "nvme0n1") is False
     assert _block_matches_device("/dev/sdab1", "sda") is False
+    assert _block_matches_device("", "sda") is False
 
 
-def test_linux_luks_holder_mount_lookup_and_netlink_wait(tmp_path: Path, monkeypatch) -> None:
+def test_linux_luks_holder_mount_lookup(tmp_path: Path, monkeypatch) -> None:
+    """LUKS on a USB partition: sdb1 -> holders/dm-0 whose slaves/ is exactly sdb1."""
+    from tests.test_linux_sysfs_tree import COLON_ESCAPE, SysfsTree
     from usb_analyzer.device_monitor import linux as linux_mod
 
-    fake_sys_block = tmp_path / "sys_class_block"
-    holders = fake_sys_block / "sdb" / "sdb1" / "holders"
-    holders.mkdir(parents=True)
-    (holders / "dm-0").mkdir()
-    dm_dir = fake_sys_block / "dm-0" / "dm"
-    dm_dir.mkdir(parents=True)
-    (dm_dir / "name").write_text("luks_usb_vault\n", encoding="utf-8")
+    monkeypatch.setattr(linux_mod, "_COLON_ESCAPE", COLON_ESCAPE)
+    tree = SysfsTree(root=tmp_path / "root")
+    usb_vpath = tree.usb_storage("1-3", "sdb", major_minor="8:16", partitions={"sdb1": "8:17"},
+                                 vid="0951", pid="1666", serial="SN1")
+    tree.dm("dm-0", major_minor="253:0", dm_name="luks_usb_vault", uuid="CRYPT-LUKS2-1234-luks_usb_vault",
+            slaves=["sdb1"])
+    # dm-10 is a host volume whose name shares the "dm-1" prefix family; it must never leak in.
+    tree.host_disk("/sys/devices/pci0000:00/0000:00:1d.0/nvme/nvme0", "nvme0n1", major_minor="259:0",
+                   partitions={"nvme0n1p1": "259:1"})
+    tree.dm("dm-10", major_minor="253:10", dm_name="luks_home", uuid="CRYPT-LUKS2-99-luks_home",
+            slaves=["nvme0n1p1"])
+    tree.mount("/dev/mapper/luks_usb_vault", "/media/user/Vault USB", major_minor="253:0")
+    tree.mount("/dev/mapper/luks_home", "/home", major_minor="253:10")
+    tree.write_mount_tables()
 
-    usb_sysfs = tmp_path / "sys_usb" / "1-3"
-    (usb_sysfs / "block" / "sdb").mkdir(parents=True)
+    device_dir = tree.path(tree.usb_paths["1-3"])
+    assert usb_vpath.endswith("/block/sdb")
+    mounts = linux_mod._find_mount_points_for_sysfs(device_dir, tree.layout)
+    assert mounts == {"/media/user/Vault USB"}
 
-    fake_mounts = tmp_path / "mounts"
-    fake_mounts.write_text("/dev/mapper/luks_usb_vault /media/user/Vault\\040USB ext4 rw 0 0\n", encoding="utf-8")
+    # Holder without a verifiable slaves/ relationship is not attributed (was attributed before).
+    import shutil
 
-    orig_path = linux_mod.Path
+    shutil.rmtree(tree.path("/sys/devices/virtual/block/dm-0/slaves"))
+    assert linux_mod._find_mount_points_for_sysfs(device_dir, tree.layout) == set()
 
-    def mapped_path(p: str | Path) -> Path:
-        s = str(p)
-        if s == "/proc/mounts":
-            return fake_mounts
-        if s == "/sys/class/block":
-            return fake_sys_block
-        return orig_path(p)
 
-    monkeypatch.setattr(linux_mod, "Path", mapped_path)
-    mounts = linux_mod._find_mount_points_for_sysfs(usb_sysfs)
-    assert "/media/user/Vault USB" in mounts
+def _blocker_fixture(tmp_path: Path) -> tuple[LinuxSysfsBlocker, Path]:
+    sysfs_root = tmp_path / "sysfs_usb"
+    port_dir = sysfs_root / "1-3"
+    port_dir.mkdir(parents=True)
+    auth_file = port_dir / "authorized"
+    auth_file.write_text("1\n", encoding="utf-8")
+    return LinuxSysfsBlocker(sysfs_root=str(sysfs_root), dry_run=False), auth_file
+
+
+DEV_ID = "USB/1-3/VID_0951&PID_1666/SN1"
+
+
+def test_sysfs_blocker_result_success_and_unblock(tmp_path: Path) -> None:
+    blocker, auth_file = _blocker_fixture(tmp_path)
+    res = blocker.disable_device_result(DEV_ID)
+    assert res.status == EnforcementStatus.BLOCKED_ACTIVE_PORT
+    assert res.succeeded and res.device_id == DEV_ID
+    assert auth_file.read_text(encoding="utf-8").strip() == "0"
+    res_on = blocker.enable_device_result(DEV_ID)
+    assert res_on.status == EnforcementStatus.UNBLOCKED_ACTIVE_PORT
+    assert auth_file.read_text(encoding="utf-8").strip() == "1"
+
+
+def test_sysfs_blocker_result_permission_denied(tmp_path: Path, monkeypatch) -> None:
+    blocker, auth_file = _blocker_fixture(tmp_path)
+    original = Path.write_text
+
+    def _deny(self: Path, *args, **kwargs):
+        if self == auth_file:
+            raise PermissionError(13, "Permission denied", str(self))
+        return original(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "write_text", _deny)
+    res = blocker.disable_device_result(DEV_ID)
+    assert res.status == EnforcementStatus.BLOCK_REQUIRES_ELEVATION
+    assert not res.succeeded
+    assert blocker.disable_device(DEV_ID)[0] is False
+    assert "sysfs write error" in blocker.disable_device(DEV_ID)[1].lower()
+    assert blocker.enable_device_result(DEV_ID).status == EnforcementStatus.UNBLOCK_FAILED
+
+
+def test_sysfs_blocker_result_missing_node_and_invalid_id(tmp_path: Path) -> None:
+    blocker, _ = _blocker_fixture(tmp_path)
+    missing = blocker.disable_device_result("USB/1-9/VID_0951&PID_1666/SN_MISSING")
+    assert missing.status == EnforcementStatus.UNAVAILABLE
+    assert "not found" in missing.message.lower()
+    invalid = blocker.disable_device_result("../etc/passwd")
+    assert invalid.status == EnforcementStatus.UNAVAILABLE
+    assert "refused" in invalid.message.lower()
+
+
+def test_sysfs_blocker_result_readback_mismatch_is_unverified(tmp_path: Path, monkeypatch) -> None:
+    blocker, auth_file = _blocker_fixture(tmp_path)
+    original = Path.write_text
+    # Kernel accepted the write call but the attribute still reads "1" (e.g. driver refused).
+    monkeypatch.setattr(Path, "write_text", lambda self, *a, **k: 2 if self == auth_file else original(self, *a, **k))
+    res = blocker.disable_device_result(DEV_ID)
+    assert res.status == EnforcementStatus.UNVERIFIED
+    assert not res.succeeded
+    assert "verification failed" in res.message.lower()
+    assert blocker.disable_device(DEV_ID)[0] is False
+
+
+def test_sysfs_blocker_result_dry_run_is_unverified(tmp_path: Path) -> None:
+    _, auth_file = _blocker_fixture(tmp_path)
+    dry = LinuxSysfsBlocker(sysfs_root=str(auth_file.parent.parent), dry_run=True)
+    res = dry.disable_device_result(DEV_ID)
+    assert res.status == EnforcementStatus.UNVERIFIED
+    assert not res.succeeded
+    assert auth_file.read_text(encoding="utf-8").strip() == "1"
+    ok, msg = dry.disable_device(DEV_ID)  # legacy wrapper keeps its historical dry-run True
+    assert ok is True and "[DryRun]" in msg
+
+
+def test_linux_udev_provider_wait_for_change_blocks_on_stop_event_without_monitor(tmp_path: Path) -> None:
+    from threading import Event
+
+    provider = LinuxUdevProvider(sysfs_root=tmp_path)
+    provider._udev_context = None
+    provider._udev_monitor = None
+
+    waits: list[float | None] = []
+
+    class RecordingStopEvent:
+        def __init__(self) -> None:
+            self._set = False
+
+        def is_set(self) -> bool:
+            return self._set
+
+        def wait(self, timeout: float | None = None) -> bool:
+            waits.append(timeout)
+            return False
+
+    stop_ev = RecordingStopEvent()
+    assert provider.wait_for_change(timeout_seconds=0.42, stop_event=stop_ev) is False  # type: ignore[arg-type]
+    assert waits == [0.42]
+
+    # Real Event stop signal returns promptly when set
+    real_stop = Event()
+    real_stop.set()
+    assert provider.wait_for_change(timeout_seconds=5.0, stop_event=real_stop) is False

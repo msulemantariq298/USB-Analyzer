@@ -8,6 +8,8 @@ from usb_analyzer.policy.models import WhitelistEntry
 _USB_ID_PATTERN = re.compile(r"\b(VID|PID)_([0-9A-F]{4})\b", re.IGNORECASE)
 _REV_PATTERN = re.compile(r"\bREV_([0-9A-F]{4})\b", re.IGNORECASE)
 _MI_PATTERN = re.compile(r"\bMI_([0-9A-F]{2})\b", re.IGNORECASE)
+# Genuine Windows PnP location-synthesized instance IDs: <digits>&<hex>&<hex/digits>[&...]
+_WIN_SYNTH_INSTANCE_RE = re.compile(r"^[0-9]+&[0-9A-Fa-f]+&[0-9A-Fa-f]+(?:&[0-9A-Fa-f]+)*$")
 
 # Standard USB device class codes and names
 USB_DEVICE_CLASSES = {
@@ -66,16 +68,13 @@ class DeviceFingerprint:
 
 
 def is_synthesized_serial(value: str | None) -> bool:
-    """Return True when a serial string is a Windows location-synthesized PnP instance ID."""
+    """Return True only when a serial string matches a Windows location-synthesized PnP instance ID."""
     if not value:
         return False
     cleaned = value.strip()
     if not cleaned:
         return False
-    if cleaned.lower().startswith(("port:", "bus:", "synthesized:")):
-        return True
-    # Windows location-synthesized instance IDs take the form e.g. '6&1234567&0' or '6&1234567&0&1'
-    return len(cleaned.split("&")) >= 3
+    return bool(_WIN_SYNTH_INSTANCE_RE.fullmatch(cleaned))
 
 
 def analyze_serial_number(
@@ -94,12 +93,11 @@ def analyze_serial_number(
     if cleaned_id.upper().startswith("USB/"):
         linux_parts = cleaned_id.split("/")
         if len(linux_parts) >= 4 and linux_parts[3].strip():
-            raw = linux_parts[3].strip()
-            return raw, is_synthesized_serial(raw), "linux_sysfs_serial"
+            # Linux sysfs `serial` is the hardware iSerial descriptor, never OS-synthesized.
+            return linux_parts[3].strip(), False, "linux_sysfs_serial"
         if explicit_serial and explicit_serial.strip():
-            raw = explicit_serial.strip()
-            return raw, is_synthesized_serial(raw), "explicit_serial"
-        return None, False, "none"
+            return explicit_serial.strip(), False, "explicit_serial"
+        return None, False, "linux_no_serial"
 
     parts = cleaned_id.split("\\")
     if len(parts) >= 3:
@@ -111,16 +109,20 @@ def analyze_serial_number(
             # USBSTOR LUN suffix like SERIAL&0
             if len(amp_parts) == 2 and amp_parts[1].isdigit():
                 return amp_parts[0], False, "usbstor_lun_serial"
-            if len(amp_parts) >= 3:
-                if explicit_serial and explicit_serial.strip() and not is_synthesized_serial(explicit_serial):
+            if is_synthesized_serial(raw_serial):
+                if (
+                    explicit_serial
+                    and explicit_serial.strip()
+                    and not is_synthesized_serial(explicit_serial)
+                    and not is_placeholder_serial(explicit_serial)
+                ):
                     return explicit_serial.strip(), False, "explicit_parent_serial"
                 return raw_serial, True, "windows_location_synthesized"
             return raw_serial, False, "pnp_instance_serial"
         return raw_serial, False, "pnp_instance_serial"
 
     if explicit_serial and explicit_serial.strip():
-        raw = explicit_serial.strip()
-        return raw, is_synthesized_serial(raw), "explicit_serial"
+        return explicit_serial.strip(), False, "explicit_serial"
 
     return None, False, "none"
 
@@ -322,12 +324,22 @@ def extract_fingerprint(
         if len(linux_parts) >= 2 and linux_parts[1].strip():
             provenance["port_location"] = linux_parts[1].strip()
 
+    if serial_is_synthesized:
+        serial_quality = "synthesized"
+    elif not serial:
+        serial_quality = "missing"
+    elif _is_placeholder_serial(serial):
+        serial_quality = "placeholder"
+    else:
+        serial_quality = "factory"
+    provenance["serial_quality"] = serial_quality
+
     confidence = 1.0
     if not identifiers.get("vid") or not identifiers.get("pid"):
         confidence -= 0.35
     if serial_is_synthesized:
         confidence -= 0.25
-    elif not serial:
+    elif serial_quality in ("missing", "placeholder"):
         confidence -= 0.20
     if category == "Unrecognized USB Peripheral":
         confidence -= 0.15
@@ -349,7 +361,7 @@ def extract_fingerprint(
     )
 
 
-def _is_placeholder_serial(serial: str | None) -> bool:
+def is_placeholder_serial(serial: str | None) -> bool:
     """Return True for empty, whitespace-only, or trivial zero/placeholder serial strings."""
     if not serial:
         return True
@@ -362,61 +374,91 @@ def _is_placeholder_serial(serial: str | None) -> bool:
     return cleaned.upper() in {"NONE", "NULL", "N/A", "NA", "UNKNOWN", "DEFAULT", "FFFFFFFF", "12345678"}
 
 
+_is_placeholder_serial = is_placeholder_serial
+
+
+def normalize_serial_for_comparison(serial: str | None) -> str:
+    """Normalize a serial for identity comparison across Windows/Linux sources.
+
+    Strips whitespace, a USBSTOR ``&<lun>`` suffix, casefolds, and treats spaces and
+    underscores as equivalent (Windows instance IDs replace spaces with ``_``).
+    """
+    if not serial:
+        return ""
+    cleaned = serial.strip()
+    amp_parts = cleaned.split("&")
+    if len(amp_parts) == 2 and amp_parts[1].isdigit():
+        cleaned = amp_parts[0]
+    return re.sub(r"[\s_]+", "_", cleaned).casefold()
+
+
+def _entry_vid_pid(entry: WhitelistEntry) -> tuple[str, str]:
+    vid = (entry.vendor_id or "").strip().upper()
+    pid = (entry.product_id or "").strip().upper()
+    return vid, pid
+
+
 def detect_spoofed_identity(
     fingerprint: DeviceFingerprint,
     trusted_entries: Iterable[WhitelistEntry],
 ) -> tuple[bool, str | None, dict[str, Any]]:
-    """Detect VID/PID identity spoofing without flagging whitelisted twin hardware.
+    """Detect VID/PID identity spoofing without flagging legitimate twin hardware.
 
-    Evaluation rules:
-    1. Devices with Windows port-synthesized instance IDs (e.g. ``6&1234567&0``)
-       cannot reliably provide a factory USB serial and are never falsely accused.
-    2. Multiple whitelisted twin units sharing the same VID:PID (distinct factory
-       serials) are all trusted when the presented serial matches ANY entry.
-    3. A VID:PID whitelist entry without an explicit serial authorizes the model
-       as a class and suppresses serial-mismatch spoofing false positives.
-    4. If registered entries for this VID:PID require explicit hardware serials,
-       presenting an unrecognized, blank, or placeholder serial triggers a
-       spoofed-identity detection.
+    VID/PID alone never proves spoofing; a verdict requires a serial-bound trust entry for
+    that VID:PID *and* a serial that contradicts every bound serial. Rules:
+
+    1. Devices without VID/PID, or with Windows port-synthesized instance IDs
+       (e.g. ``6&1234567&0``, no factory serial), are never accused.
+    2. Twin units sharing a VID:PID are trusted when the presented serial matches ANY
+       entry (comparison normalizes case, whitespace/underscore and USBSTOR ``&0``).
+    3. A VID:PID entry without a serial (or with a synthesized/placeholder serial, which
+       cannot tell units apart) authorizes the model as a class: no spoof verdict.
+    4. Otherwise a blank/placeholder serial or an unregistered serial claiming a
+       serial-bound trusted identity is reported (``details["evidence"]`` says which).
     """
     if not fingerprint.vendor_id or not fingerprint.product_id:
         return False, None, {}
 
-    if fingerprint.serial_is_synthesized or (
-        fingerprint.serial_number and is_synthesized_serial(fingerprint.serial_number)
-    ):
+    observed_serial = (fingerprint.serial_number or "").strip()
+    serial_source = (fingerprint.provenance or {}).get("serial_source")
+    # Only skip spoofing checks for genuine Windows location-synthesized instance IDs
+    # or genuine serial-less Linux sysfs nodes (3-part USB/<port>/VID&PID without iSerial).
+    # Never treat hardware iSerial descriptors (even crafted "6&1234567&0") as OS-synthesized.
+    os_synthesized_provenance = serial_source in (None, "", "windows_location_synthesized")
+    is_genuine_synthesized = (
+        fingerprint.serial_is_synthesized
+        and os_synthesized_provenance
+        and (not observed_serial or is_synthesized_serial(observed_serial))
+    )
+    is_genuine_linux_no_serial = serial_source == "linux_no_serial" and not observed_serial
+    if is_genuine_synthesized or is_genuine_linux_no_serial:
         return False, None, {}
 
     vid_upper = fingerprint.vendor_id.upper()
     pid_upper = fingerprint.product_id.upper()
 
-    matching_vid_pid = [
-        entry
-        for entry in trusted_entries
-        if entry.vendor_id
-        and entry.product_id
-        and entry.vendor_id.strip().upper() == vid_upper
-        and entry.product_id.strip().upper() == pid_upper
-    ]
+    matching_vid_pid = [entry for entry in trusted_entries if _entry_vid_pid(entry) == (vid_upper, pid_upper)]
     if not matching_vid_pid:
         return False, None, {}
 
-    observed_serial = (fingerprint.serial_number or "").strip()
     observed_is_blank = _is_placeholder_serial(observed_serial)
+    observed_norm = normalize_serial_for_comparison(observed_serial)
 
     serial_bearing_entries: list[WhitelistEntry] = []
     for entry in matching_vid_pid:
         entry_serial = (entry.serial_number or "").strip()
-        # Model-level VID/PID whitelist (empty or synthesized entry serial) covers all matching units
-        if not entry_serial or is_synthesized_serial(entry_serial):
+        # Model-level whitelist: no serial, synthesized, or a placeholder that cannot distinguish units
+        if not entry_serial or is_synthesized_serial(entry_serial) or _is_placeholder_serial(entry_serial):
             return False, None, {}
         serial_bearing_entries.append(entry)
-        if not observed_is_blank and observed_serial.casefold() == entry_serial.casefold():
+        if not observed_is_blank and observed_norm == normalize_serial_for_comparison(entry_serial):
             return False, None, {}
 
     reference = serial_bearing_entries[0]
     expected_serials = [str(e.serial_number).strip() for e in serial_bearing_entries if e.serial_number]
     observed_display = observed_serial if not observed_is_blank else "<missing/placeholder serial>"
+    evidence = ["vid_pid_matches_serial_bound_entry"]
+    evidence.append("serial_missing_or_placeholder" if observed_is_blank else "serial_not_registered_for_vid_pid")
     reason = (
         f"Identity spoofing detected: device claims trusted VID {fingerprint.vendor_id}:"
         f"PID {fingerprint.product_id} ({reference.name}), but presents unauthorized serial "
@@ -431,6 +473,7 @@ def detect_spoofed_identity(
         "expected_serials": expected_serials,
         "observed_serial": observed_display,
         "serial_omitted_or_placeholder": observed_is_blank,
+        "evidence": evidence,
     }
     return True, reason, details
 

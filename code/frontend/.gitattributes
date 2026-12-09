@@ -1,0 +1,7 @@
+# Normalize frontend sources to LF in every checkout (Windows autocrlf included) so
+# Biome formatting (lineEnding: lf) is identical on Windows and Linux CI.
+* text=auto eol=lf
+*.png binary
+*.ico binary
+*.woff binary
+*.woff2 binary

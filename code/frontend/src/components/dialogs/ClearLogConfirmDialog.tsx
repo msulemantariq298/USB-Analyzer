@@ -1,9 +1,10 @@
 import { AlertTriangle, DatabaseBackup, ShieldCheck, Trash2 } from "lucide-react";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { apiClient } from "../../api/client";
 import type { DatabaseBackupResponse } from "../../types/api";
 import { formatBytes } from "../../utils/format";
 import { ModalDialog } from "../ModalDialog";
+import { isBackupIntegrityOk } from "./BackupResultDialog";
 
 interface ClearLogConfirmDialogProps {
   open: boolean;
@@ -23,6 +24,15 @@ export function ClearLogConfirmDialog({
   const [backupResult, setBackupResult] = useState<DatabaseBackupResponse | null>(null);
   const [backupError, setBackupError] = useState<string | null>(null);
   const [clearError, setClearError] = useState<string | null>(null);
+
+  // Reset per opening: Cancel used to bypass the reset, leaving stale banners.
+  useEffect(() => {
+    if (open) {
+      setBackupResult(null);
+      setBackupError(null);
+      setClearError(null);
+    }
+  }, [open]);
 
   const handleBackupFirst = async () => {
     setBackingUp(true);
@@ -109,10 +119,19 @@ export function ClearLogConfirmDialog({
       ) : null}
 
       {backupResult ? (
-        <output className="inline-safe-banner">
+        <output
+          className={
+            isBackupIntegrityOk(backupResult) ? "inline-safe-banner" : "inline-warning-banner"
+          }
+        >
           <ShieldCheck size={16} aria-hidden="true" />
           <div className="inline-banner-copy">
-            <strong>Verified Backup Created: {backupResult.backup_file}</strong>
+            <strong>
+              {isBackupIntegrityOk(backupResult)
+                ? "Verified Backup Created"
+                : "Backup Created — Integrity Not Confirmed"}
+              : {backupResult.backup_file}
+            </strong>
             <span>
               Integrity: {backupResult.integrity.toUpperCase()} · Schema v
               {backupResult.schema_version} · {formatBytes(backupResult.size_bytes)}

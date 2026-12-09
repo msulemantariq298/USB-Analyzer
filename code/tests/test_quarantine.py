@@ -91,9 +91,21 @@ def test_quarantine_restore_and_delete_lifecycle(tmp_path: Path) -> None:
     with closing(sqlite3.connect(db_path)) as conn:
         actions = [
             row[0]
-            for row in conn.execute("SELECT action FROM audit_log ORDER BY time ASC").fetchall()
+            for row in conn.execute("SELECT action FROM audit_log ORDER BY rowid ASC").fetchall()
         ]
-    assert actions == ["quarantine.isolate", "quarantine.restore", "quarantine.isolate", "quarantine.delete"]
+    # Every QuarantineState transition (contract C1) is audited, including the intermediate
+    # PENDING/RESTORING states and the post-commit source removal.
+    assert actions == [
+        "quarantine.pending",
+        "quarantine.isolate",
+        "quarantine.source_removed",
+        "quarantine.restoring",
+        "quarantine.restore",
+        "quarantine.pending",
+        "quarantine.isolate",
+        "quarantine.source_removed",
+        "quarantine.delete",
+    ]
 
 
 def test_quarantine_refuses_audit_only_and_outside_roots_and_traversal(tmp_path: Path) -> None:
@@ -160,7 +172,9 @@ def test_quarantine_blocks_symlinks_and_windows_junctions(tmp_path: Path) -> Non
     except OSError:
         symlink_supported = False
 
+    tested_any = False
     if symlink_supported:
+        tested_any = True
         with pytest.raises(ValueError, match="Symlinks and reparse points"):
             vault.quarantine_file(
                 file_link,
@@ -180,8 +194,9 @@ def test_quarantine_blocks_symlinks_and_windows_junctions(tmp_path: Path) -> Non
             check=False,
         )
         if res.returncode == 0:
+            tested_any = True
             try:
-                with pytest.raises(ValueError):
+                with pytest.raises(ValueError, match=r"(?:Symlinks and reparse points|outside allowed removable roots)"):
                     vault.quarantine_file(
                         junction / "secret.txt",
                         allowed_roots=[usb_root],
@@ -191,8 +206,9 @@ def test_quarantine_blocks_symlinks_and_windows_junctions(tmp_path: Path) -> Non
                 assert secret.read_text(encoding="utf-8") == "do not touch"
             finally:
                 junction.rmdir()
-    elif not symlink_supported:
-        pytest.skip("Symlinks unavailable on this platform")
+
+    if not tested_any:
+        pytest.skip("Neither symlinks nor Windows directory junctions are available in this environment")
 
 
 def test_restore_verifies_sha256_and_never_overwrites_existing_target(tmp_path: Path) -> None:
@@ -266,3 +282,144 @@ def test_quarantine_cross_drive_restore_and_unified_audit_log(tmp_path: Path) ->
     assert not Path(rec.quarantine_path).exists()
     audit = store.list_audit_log()
     assert any(entry["action"] == "quarantine.restore" for entry in audit)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows volume mount points only exist on Windows")
+def test_quarantine_and_restore_support_verified_removable_volume_mount_points_only(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import ctypes
+
+    from usb_analyzer.storage_scanner import quarantine as q
+
+    usb_backing = tmp_path / "usb_backing"
+    usb_backing.mkdir()
+    payload = b"removable-volume-mount-payload"
+    mount_point = tmp_path / "usb_mount"
+
+    cmd_exe = Path(os.environ.get("SYSTEMROOT", r"C:\Windows")) / "System32" / "cmd.exe"
+    res = subprocess.run(  # noqa: S603
+        [str(cmd_exe), "/c", "mklink", "/J", str(mount_point), str(usb_backing)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if res.returncode != 0:
+        pytest.skip("NTFS reparse points unavailable in this environment")
+
+    try:
+        # 1. Unmocked real NTFS directory junction is NOT a volume mount point and must be rejected.
+        assert q._is_removable_volume_mount_point(mount_point) is False
+        vault = QuarantineVault(tmp_path / "vault", tmp_path / "vault.db")
+        with pytest.raises(ValueError, match="reparse point"):
+            vault._resolve_allowed_roots([mount_point])
+
+        # 2. Simulate a real volume mount point targeting \\?\Volume{...}\ with DRIVE_REMOVABLE vs DRIVE_FIXED.
+        vol_guid = r"\\?\Volume{11111111-2222-3333-4444-555555555555}" + "\\"
+        drive_type_state = {"value": 3}  # DRIVE_FIXED initially
+
+        class _FakeKernel32:
+            class _GetVol:
+                argtypes: list[object] = []
+                restype: object = None
+
+                def __call__(self, lpszFileName: str, lpszVolumeName: object, cchBufferLength: int) -> int:
+                    if os.path.normcase(lpszFileName.rstrip("\\")) == os.path.normcase(str(mount_point)):
+                        lpszVolumeName.value = vol_guid  # type: ignore[attr-defined]
+                        return 1
+                    return 0
+
+            class _GetType:
+                argtypes: list[object] = []
+                restype: object = None
+
+                def __call__(self, root: str) -> int:
+                    if root == vol_guid:
+                        return drive_type_state["value"]
+                    return 0
+
+            GetVolumeNameForVolumeMountPointW = _GetVol()
+            GetDriveTypeW = _GetType()
+
+        real_windll = ctypes.WinDLL
+
+        def _fake_windll(name: str, **kwargs: object) -> object:
+            if name.lower() == "kernel32":
+                return _FakeKernel32()
+            return real_windll(name, **kwargs)  # type: ignore[arg-type]
+
+        monkeypatch.setattr(ctypes, "WinDLL", _fake_windll)
+
+        # Fixed-volume mount point (DRIVE_FIXED = 3) must still be rejected.
+        assert q._is_removable_volume_mount_point(mount_point) is False
+        with pytest.raises(ValueError, match="reparse point"):
+            vault._resolve_allowed_roots([mount_point])
+
+        # Genuine removable volume mount point (DRIVE_REMOVABLE = 2) is accepted for quarantine and restore.
+        drive_type_state["value"] = 2
+        assert q._is_removable_volume_mount_point(mount_point) is True
+
+        sample = mount_point / "nested" / "payload.ps1"
+        sample.parent.mkdir()
+        sample.write_bytes(payload)
+
+        rec = vault.quarantine_file(
+            sample,
+            allowed_roots=[mount_point],
+            device_id="USBSTOR\\DISK\\MOUNT_01",
+            reason="Removable mount test",
+        )
+        assert rec.status == "quarantined"
+        assert not sample.exists()
+
+        restored = vault.restore_file(rec.id, allowed_roots=[], target_dir=str(mount_point))
+        assert restored.status == "restored"
+        assert (mount_point / "nested" / "payload.ps1").read_bytes() == payload
+
+        # An arbitrary nested directory junction inside the removable mount point is STILL rejected
+        # (both when pointing outside and when pointing inside the mount point).
+        evil_outside = tmp_path / "evil_outside"
+        evil_outside.mkdir()
+        (evil_outside / "secret.txt").write_bytes(b"secret")
+        nested_junc = mount_point / "nested_junc"
+        res2 = subprocess.run(  # noqa: S603
+            [str(cmd_exe), "/c", "mklink", "/J", str(nested_junc), str(evil_outside)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if res2.returncode == 0:
+            try:
+                with pytest.raises(ValueError, match="outside allowed"):
+                    vault.quarantine_file(
+                        nested_junc / "secret.txt",
+                        allowed_roots=[mount_point],
+                        device_id="USBSTOR\\DISK\\MOUNT_01",
+                        reason="Nested junction escape",
+                    )
+            finally:
+                nested_junc.rmdir()
+
+        inner_dir = mount_point / "inner"
+        inner_dir.mkdir()
+        (inner_dir / "target.txt").write_bytes(b"inner-secret")
+        inner_junc = mount_point / "inner_junc"
+        res3 = subprocess.run(  # noqa: S603
+            [str(cmd_exe), "/c", "mklink", "/J", str(inner_junc), str(inner_dir)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if res3.returncode == 0:
+            try:
+                with pytest.raises(ValueError, match="reparse point"):
+                    vault.quarantine_file(
+                        inner_junc / "target.txt",
+                        allowed_roots=[mount_point],
+                        device_id="USBSTOR\\DISK\\MOUNT_01",
+                        reason="Inner junction escape",
+                    )
+            finally:
+                inner_junc.rmdir()
+    finally:
+        mount_point.rmdir()

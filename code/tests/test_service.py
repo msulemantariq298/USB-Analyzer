@@ -99,6 +99,11 @@ def test_stop_service_and_status_cli_json(
     monkeypatch.setattr(service, "is_pid_running", lambda pid: pid in (55501, 55502))
     monkeypatch.setattr(
         service,
+        "_is_verified_usb_analyzer_pid",
+        lambda pid, _ct=None: pid in (55501, 55502),
+    )
+    monkeypatch.setattr(
+        service,
         "_terminate_pid_tree",
         lambda pid, timeout_seconds=3.0: terminated.append(pid) or True,
     )
@@ -119,3 +124,90 @@ def test_stop_service_and_status_cli_json(
     parsed = json.loads(captured.out)
     assert parsed["api_active"] is True
     assert parsed["api_health"]["schema_version"] == 2
+
+
+def test_config_ipv6_api_base_url_formatting(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """AUD-DEPLOY-001: IPv6 hosts are bracketed cleanly in computed api_base_url."""
+    from usb_analyzer.core.config import Settings
+
+    monkeypatch.delenv("USB_ANALYZER_API_BASE_URL", raising=False)
+    monkeypatch.delenv("USB_ANALYZER_API_HOST", raising=False)
+    monkeypatch.delenv("USB_ANALYZER_API_PORT", raising=False)
+
+    cfg_bare = Settings(_env_file=None, data_dir=tmp_path / "d1", api_host="::1", api_port=8443)
+    assert cfg_bare.api_base_url == "http://[::1]:8443"
+
+    cfg_bracketed = Settings(_env_file=None, data_dir=tmp_path / "d2", api_host="[::1]", api_port=9001)
+    assert cfg_bracketed.api_base_url == "http://[::1]:9001"
+
+    cfg_explicit = Settings(
+        _env_file=None,
+        data_dir=tmp_path / "d3",
+        api_host="::1",
+        api_port=8443,
+        api_base_url="http://localhost:8443",
+    )
+    assert cfg_explicit.api_base_url == "http://localhost:8443"
+
+
+def test_loopback_guards_launch_ticket_and_corrupt_token_recovery(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from types import SimpleNamespace
+
+    from usb_analyzer.core.config import Settings
+
+    # Corrupt/short token is atomically replaced with a valid token
+    token_path = tmp_path / ".api_token"
+    token_path.write_text("short", encoding="utf-8")
+    repaired = service.ensure_api_token(token_path)
+    assert len(repaired) >= 16
+    assert token_path.read_text(encoding="utf-8").strip() == repaired
+
+    # Non-loopback URL is rejected before any network call
+    assert service._is_loopback_http_url("http://[::1]:8000/api/v1/health") is True
+    assert service._is_loopback_http_url("http://127.0.0.1:8000/api/v1/health") is True
+    assert service._is_loopback_http_url("https://localhost:8443/") is True
+    assert service._is_loopback_http_url("ftp://127.0.0.1/file") is False
+    assert service._is_loopback_http_url("http://evil.example:8000/") is False
+
+    monkeypatch.delenv("USB_ANALYZER_API_BASE_URL", raising=False)
+    monkeypatch.delenv("USB_ANALYZER_API_HOST", raising=False)
+    monkeypatch.delenv("USB_ANALYZER_API_PORT", raising=False)
+
+    remote_cfg = Settings(
+        _env_file=None,
+        data_dir=tmp_path / "remote",
+        auth_token_path=token_path,
+        api_base_url="http://evil.example:8000",
+    )
+    assert service.fetch_api_health(remote_cfg) is None
+    assert service.request_launch_ticket(remote_cfg) is None
+
+    local_cfg = Settings(
+        _env_file=None,
+        data_dir=tmp_path / "local",
+        auth_token_path=token_path,
+        api_host="::1",
+        api_port=8443,
+    )
+    # Rejects malformed ticket characters or non-200 responses
+    monkeypatch.setattr(
+        service.httpx,
+        "post",
+        lambda *_a, **_k: SimpleNamespace(status_code=200, json=lambda: {"ticket": "bad#ticket"}),
+    )
+    assert service.request_launch_ticket(local_cfg) is None
+    assert service.get_launch_url(local_cfg) == "http://[::1]:8443/"
+
+    # Valid ticket is placed only in URL fragment
+    monkeypatch.setattr(
+        service.httpx,
+        "post",
+        lambda *_a, **_k: SimpleNamespace(status_code=200, json=lambda: {"ticket": "valid_ticket_123"}),
+    )
+    opened: list[str] = []
+    monkeypatch.setattr(service.webbrowser, "open", lambda url: opened.append(url) or True)
+    plain = service.open_dashboard_in_browser(local_cfg)
+    assert plain == "http://[::1]:8443/"
+    assert opened == ["http://[::1]:8443/#launch=valid_ticket_123"]

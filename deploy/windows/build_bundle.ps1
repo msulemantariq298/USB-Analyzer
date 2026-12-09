@@ -9,7 +9,9 @@
       - Windows launchers and Scheduled Task / upgrade / uninstall scripts
       - Project documentation (README.md, docs\)
       - Optional offline Python wheelhouse (-IncludeWheelhouse)
-      - SHA-256 integrity manifest (MANIFEST.sha256)
+      - SHA-256 integrity manifest (MANIFEST.sha256) covering every staged file, including wheels;
+        post_install.ps1 verifies it (deploy\common\deploy_helpers.py verify-manifest) before
+        creating the venv.  Integrity anchor for distribution is the Authenticode-signed installer.
 
     If Inno Setup 6 (ISCC.exe) is installed locally and -BuildInstaller is requested (or detected),
     compiles deploy\windows\usb_analyzer.iss into dist\usb-analyzer-setup-0.2.0.exe.
@@ -73,6 +75,9 @@ if (Test-Path -LiteralPath (Join-Path $codeDir "uv.lock")) {
 }
 
 Copy-Item -Path (Join-Path $repoRoot "deploy\windows\*.ps1") -Destination (Join-Path $stageDir "deploy\windows") -Force
+Copy-Item -Path (Join-Path $repoRoot "deploy\windows\*.psm1") -Destination (Join-Path $stageDir "deploy\windows") -Force
+New-Item -ItemType Directory -Path (Join-Path $stageDir "deploy\common") -Force | Out-Null
+Copy-Item -Path (Join-Path $repoRoot "deploy\common\*.py") -Destination (Join-Path $stageDir "deploy\common") -Force
 Copy-Item -LiteralPath (Join-Path $repoRoot "deploy\windows\usb_analyzer.iss") -Destination (Join-Path $stageDir "deploy\windows\usb_analyzer.iss") -Force
 Copy-Item -LiteralPath (Join-Path $repoRoot "start_usb_analyzer.bat") -Destination $stageDir -Force
 Copy-Item -LiteralPath (Join-Path $repoRoot "stop_usb_analyzer.bat") -Destination $stageDir -Force
@@ -94,6 +99,11 @@ if ($IncludeWheelhouse) {
     if (-not $pyExe) {
         throw "Cannot build offline wheelhouse: no virtual environment python.exe found."
     }
+    $buildDir = Join-Path $codeDir "build"
+    if (Test-Path -LiteralPath $buildDir) {
+        Remove-Item -LiteralPath $buildDir -Recurse -Force
+    }
+    Get-ChildItem -LiteralPath $codeDir -Directory -Filter "*.egg-info" | Remove-Item -Recurse -Force
     $uvCmd = Get-Command uv -ErrorAction SilentlyContinue
     if ($uvCmd) {
         Write-Host "[*] Building wheel with uv build..."
@@ -105,6 +115,16 @@ if ($IncludeWheelhouse) {
         & $pyExe -m pip wheel --wheel-dir $wheelDir $codeDir
     } else {
         Write-Warning "pip is not installed in $pyExe; staged project wheel only (install pip or run uv sync online)."
+    }
+    # Record the interpreter ABI the wheels were built for; preinstall/bootstrap refuse a mismatch
+    # instead of failing half-way through an offline pip install.
+    $abiJson = & $pyExe -c "import json, sys, sysconfig; print(json.dumps({'python': f'{sys.version_info.major}.{sys.version_info.minor}', 'platform': sysconfig.get_platform()}))"
+    if ($LASTEXITCODE -ne 0 -or -not $abiJson) {
+        throw "Could not determine the wheelhouse Python ABI from $pyExe."
+    }
+    Set-Content -LiteralPath (Join-Path $wheelDir "wheelhouse.json") -Value $abiJson -Encoding ASCII
+    if (-not (Get-ChildItem -LiteralPath $wheelDir -Filter "usb_analyzer-*.whl" -File)) {
+        throw "Offline wheelhouse has no usb_analyzer-*.whl project wheel; offline installs would fail."
     }
 }
 
@@ -118,7 +138,7 @@ $manifestLines = Get-ChildItem -Path $stageDir -Recurse -File |
         $rel = $_.FullName.Substring($stageDir.Length + 1).Replace('\', '/')
         "$hash  $rel"
     }
-Set-Content -LiteralPath $manifestPath -Value $manifestLines -Encoding UTF8
+Set-Content -LiteralPath $manifestPath -Value $manifestLines -Encoding ASCII
 
 Write-Host "[OK] Windows standalone bundle staged at: $stageDir"
 Write-Host "     Files hashed in MANIFEST.sha256: $($manifestLines.Count)"

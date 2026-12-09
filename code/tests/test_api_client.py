@@ -82,9 +82,10 @@ def test_api_event_client_raises_for_api_failure() -> None:
             "/api/v1",
             transport=transport,
         ) as event_client,
-        pytest.raises(httpx.HTTPStatusError),
+        pytest.raises(httpx.HTTPStatusError, match="503") as exc_info,
     ):
         event_client.add(event)
+    assert exc_info.value.response.status_code == 503
 
 
 def test_api_event_client_attaches_x_api_token_from_explicit_or_file(tmp_path: Path) -> None:

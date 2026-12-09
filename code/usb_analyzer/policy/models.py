@@ -1,3 +1,4 @@
+import re
 from datetime import UTC, datetime
 from enum import StrEnum
 from typing import Any
@@ -12,10 +13,59 @@ class PolicyMode(StrEnum):
     AUDIT_ONLY = "audit_only"
 
 
+# Device categories that carry operator console input. Used both for the startup
+# console-HID enrollment (self-lockout guard) and for balanced-mode admission.
+# "Human Interface Device (HID)" is the category produced for generic HID devices:
+# USB device class 00 ("defined at interface level") whose interfaces are HID class 03
+# is the *normal* descriptor layout for keyboards, mice and wireless receivers, and many
+# NKRO / gaming keyboards expose a non-boot (protocol 00) HID interface that the
+# classifier cannot name "Keyboard". Excluding that category locked operators out.
+CONSOLE_HID_CATEGORIES: frozenset[str] = frozenset({
+    "Keyboard",
+    "Mouse",
+    "Keyboard & Mouse",
+    "Human Interface Device (HID)",
+})
+
+_HID_CLASS_MARKERS: tuple[str, ...] = (
+    "hidclass",
+    "human interface device",
+    "keyboard",
+    "mouse",
+)
+_HID_SERVICE_MARKERS: tuple[str, ...] = ("hidusb", "kbdhid", "mouhid", "usbhid", "hid-generic")
+
+
+def is_console_hid_candidate(
+    device_type: str | None = None,
+    *,
+    device_class: str | None = None,
+    pnp_class: str | None = None,
+    service: str | None = None,
+    hardware_ids: tuple[str, ...] | list[str] = (),
+) -> bool:
+    """Return True if the descriptor data describes a keyboard/mouse-capable HID device.
+
+    Covers named categories plus generic HID devices (device class 00 with HID class
+    03 interfaces, Windows ``HIDClass`` / ``HidUsb`` nodes, ``USB\\Class_03`` compatible ids).
+    """
+    if device_type and device_type in CONSOLE_HID_CATEGORIES:
+        return True
+    for raw in (device_class, pnp_class):
+        text = (raw or "").strip().lower()
+        if text and any(marker in text for marker in _HID_CLASS_MARKERS):
+            return True
+    svc = (service or "").strip().lower()
+    if svc and any(marker == svc or svc.startswith(marker) for marker in _HID_SERVICE_MARKERS):
+        return True
+    return any("class_03" in str(hw_id).lower() for hw_id in hardware_ids)
+
+
 DEFAULT_BALANCED_PERIPHERAL_CATEGORIES: frozenset[str] = frozenset({
     "Keyboard",
     "Mouse",
     "Keyboard & Mouse",
+    "Human Interface Device (HID)",
     "USB Hub",
     "Audio Device",
     "Webcam",
@@ -28,6 +78,17 @@ DEFAULT_BALANCED_PERIPHERAL_CATEGORIES: frozenset[str] = frozenset({
 
 def _normalize_identifier(value: str | None) -> str:
     return value.strip() if value else ""
+
+
+def _normalize_serial_for_rule_match(value: str | None, *, strip_usbstor_lun: bool = True) -> str:
+    if not value:
+        return ""
+    cleaned = value.strip()
+    if strip_usbstor_lun:
+        amp_parts = cleaned.split("&")
+        if len(amp_parts) == 2 and amp_parts[1].isdigit():
+            cleaned = amp_parts[0]
+    return re.sub(r"[\s_]+", "_", cleaned).casefold()
 
 
 class WhitelistEntry(BaseModel):
@@ -60,8 +121,10 @@ class WhitelistEntry(BaseModel):
 
         rule_serial = _normalize_identifier(self.serial_number)
         if rule_serial:
-            dev_serial = _normalize_identifier(serial_number)
-            if not dev_serial or rule_serial.casefold() != dev_serial.casefold():
+            strip_lun = not device_id or device_id.strip().upper().startswith("USBSTOR\\")
+            norm_rule_serial = _normalize_serial_for_rule_match(rule_serial, strip_usbstor_lun=strip_lun)
+            norm_dev_serial = _normalize_serial_for_rule_match(serial_number, strip_usbstor_lun=strip_lun)
+            if not norm_dev_serial or norm_rule_serial != norm_dev_serial:
                 return False
             matched_criteria += 1
 
@@ -97,5 +160,9 @@ class PolicyDecision(BaseModel):
     reason: str
     device_id: str
     matched_entry: WhitelistEntry | None = None
+    # True ONLY when the OS confirmed the port is disabled (EnforcementStatus.BLOCKED_ACTIVE_PORT).
     blocked_successfully: bool = False
+    # core.contracts.EnforcementStatus value; ``None`` when no containment was considered.
+    enforcement_status: str | None = None
+    enforcement_message: str = ""
     details: dict[str, Any] = Field(default_factory=dict)
