@@ -22,7 +22,7 @@
 - **Cause & Expected Truthful Reporting**:
   - In standalone API mode (monitor not running), `hid_monitoring.status` is `INACTIVE`.
   - When the monitor is running interactively out-of-process, `monitor_heartbeat` propagates live HID status cleanly (`DEGRADED` when running out-of-process until live desktop hook state reports ready; check `<log_dir>/monitor.log` for `"HID BadUSB backend active"`).
-  - Under Windows Session 0 (`install_service.ps1 -RunAsSystem`), `monitor_heartbeat` propagates Session-0 `UNAVAILABLE` directly to `/api/v1/capabilities`.
+  - Under Windows Session 0 (`install_service.ps1 -RunAsSystem`), `monitor_heartbeat` reports Session-0 `DEGRADED` directly to `/api/v1/capabilities`.
 - **Remediation**:
   - Reinstall without `-RunAsSystem` so `USBAnalyzerMonitor` runs in the interactive user's elevated desktop session (`AtLogOn`), where `WM_INPUT` can inspect hardware timing (`hDevice > 0`).
   - On Linux, ensure `code[linux]` (`evdev`, `pyudev`) is installed and that `/dev/input/event*` is readable. Nodes stay `root:input 0660`; the monitor reads them through `SupplementaryGroups=input` or the optional `usb_analyzer` ACL. If `setfacl` is missing or ACLs are unsupported, look for `usb-analyzer-udev` messages in `journalctl`. The monitor unit must keep `AF_NETLINK` in `RestrictAddressFamilies`, otherwise hot-plug events degrade to interval polling.
@@ -32,15 +32,15 @@
 ## 3. Windows SetupAPI / WMI COM Errors or Polling Fallback
 
 - **Symptom**: `monitor.log` notes WMI fallback or slow enumeration.
-- **Details**: USB Analyzer uses fast Win32 `setupapi.dll` + `cfgmgr32.dll` (`~31 ms`) paired with COM STA `WMI` (`Win32_DeviceChangeEvent` on `usb-wmi-events`) and automatic `1.0s` interval polling fallback.
+- **Details**: USB Analyzer uses fast Win32 `setupapi.dll` + `cfgmgr32.dll` paired with COM STA `WMI` (`Win32_DeviceChangeEvent` on `usb-wmi-events`) and automatic `1.0s` interval polling fallback.
 - **Remediation**: Verify `pywin32` / `wmi` imports in the venv and confirm Windows `Winmgmt` service is running (`sc.exe query Winmgmt`) if WMI fallback is ever needed.
 
 ---
 
 ## 4. Storage Scans Report `unable_to_scan` or `partially_scanned`
 
-- **Symptom**: A scanned USB drive or archive reports `unable_to_scan` or `partially_scanned` instead of `informational` (`0/100 SAFE`).
-- **Cause**: Password-protected/encrypted `.zip`/`.7z`/`.rar` containers, corrupted/truncated archives, `.iso`/`.img` disk images, oversized archives exceeding decompression bounds, NTFS Alternate Data Stream read errors, or OS real-time AV file locks (`WinError 225`) prevent full payload inspection, so USB Analyzer intentionally refuses to declare `0/100 SAFE`.
+- **Symptom**: A scanned USB drive or archive reports `unable_to_scan` or `partially_scanned` instead of `clean` (`0/100 CLEAN`; legacy `"informational"` values map to `clean` in `ScanClassification`).
+- **Cause**: Password-protected/encrypted `.zip`/`.7z`/`.rar` containers, corrupted/truncated archives (including corrupt TAR tails), `.iso`/`.img` disk images, oversized files/archives exceeding limits (`1 GiB` per-file cap, `300s` budget, or archive decompression bounds), NTFS Alternate Data Stream read errors, or OS real-time AV file locks (`WinError 225`) prevent full payload inspection, so USB Analyzer intentionally refuses to declare `0/100 CLEAN`.
 - **Remediation**: Inspect flagged files under **Hardware & Files -> Files -> Details** (**File Forensic Inspection** modal); isolate (`Isolate`) or avoid executing unverified encrypted/truncated payloads from untrusted USB drives.
 
 ---
@@ -48,7 +48,7 @@
 ## 5. Quarantine Restore Fails Due to Changed Drive Letter
 
 - **Symptom**: Original removable drive letter (`E:\`) is unmounted or mounted under a different drive (`F:\`).
-- **Remediation**: In **Quarantine Vault -> Restore** (**Restore Quarantined Artifact?**), enter a new destination folder on any currently mounted removable USB root inside **Alternate Removable USB Directory (Optional Cross-Drive Restore)** (or pass `target_dir` in `POST /api/v1/quarantine/{id}/restore`). Host system drives (`C:\`) and symlinks/reparse points remain strictly rejected.
+- **Remediation**: In **Quarantine Vault -> Restore** (**Restore Quarantined Artifact?**), enter a validated **local directory** (`target_dir`, such as `F:\Restored` or a local staging folder) or pass `target_dir` in `POST /api/v1/quarantine/{id}/restore`. All `\\` and `//` UNC/network/device paths, drive-relative paths, `..`, symlinks/reparse points, and protected OS/vault/app-data/Startup directories remain strictly rejected.
 
 ---
 
@@ -69,16 +69,16 @@
 
 - **421 `Misdirected Request`**: the `Host` header is not `127.0.0.1` / `localhost` / `[::1]` with the configured `USB_ANALYZER_API_PORT` (DNS-rebinding protection). Use the loopback URL printed by the launcher.
 - **403 Origin rejected**: only same-origin loopback origins are accepted. Vite dev origins (5173/4173) require `USB_ANALYZER_ALLOW_DEV_ORIGINS=true`, and `testserver` requires `USB_ANALYZER_ALLOW_TESTSERVER_ORIGIN=true` (set explicitly by the test suite only).
-- **401 Unauthorized**: requests need `X-API-Token` / `Authorization: Bearer` (from `.api_token`) **or** the `SameSite=Strict` HttpOnly session cookie plus a matching `X-CSRF-Token`. Sessions are created only by `POST /api/v1/auth/session` with a launch ticket, a valid cookie (renewal), or the API token. `GET /api/v1/auth/session` is a read-only probe and never issues credentials. Sessions last `USB_ANALYZER_SESSION_TOKEN_TTL_SECONDS` (3600 s), renewable up to `USB_ANALYZER_SESSION_ABSOLUTE_TTL_SECONDS` (12 h). Rotating the API token ends all sessions.
-- **WebSockets (`/api/v1/ws/telemetry`)**: authenticated by the session cookie (or a first-frame `{"type": "auth", "token": ...}`). Close code `4401` means re-authentication is needed (the client renews once); `1008` means an Origin/Host policy failure.
+- **401 Unauthorized**: requests need `X-API-Token` / `Authorization: Bearer` (from `.api_token`) **or** the `SameSite=Strict` HttpOnly session cookie plus a matching `X-CSRF-Token`. Sessions are created only by `POST /api/v1/auth/session` with a launch ticket (`POST /api/v1/auth/launch-ticket` -> `#launch=<ticket>`), a valid cookie (renewal), or the API token. `GET /api/v1/auth/session` is a read-only probe and never issues credentials; `POST /api/v1/auth/logout` revokes the active session immediately. Sessions last `USB_ANALYZER_SESSION_TOKEN_TTL_SECONDS` (3600 s), renewable up to `USB_ANALYZER_SESSION_ABSOLUTE_TTL_SECONDS` (43200 s / 12 h). Rotating the API token ends all sessions.
+- **WebSockets (`/api/v1/ws/telemetry`)**: browser cookie connections must send a first-frame `{"type": "auth", "csrf_token": "..."}` handshake within `5.0s` (API-token clients may use `X-API-Token` / `Bearer` headers or `{"type": "auth", "token": "..."}`). Close code `4401` means auth failure, session expiry/renewal, or logout; `1008` means an Origin/Host/Fetch-Metadata policy violation (never triggers session refresh).
 
 ---
 
 ## 8. SQLite Integrity, Schema Downgrade, Backup & Retention Issues
 
-- **Integrity or Hash-Chain Errors (`database_ok: false` / `valid: false`)**: Verify with `upgrade_backup.ps1` and restore a clean snapshot via **Settings -> Database Integrity, Retention & Recovery** or `POST /api/v1/database/restore` (after verifying `PRAGMA integrity_check`).
-- **Schema Version Newer Than Application**: Opening a `v4+` database in `v3` raises an explicit downgrade protection error (`RuntimeError`) to prevent silent corruption—upgrade USB Analyzer or restore a `v3`-compatible backup.
-- **Large Event Database**: Use **Prune Events Older Than (Days)** -> **Purge Old Events** in Settings (or `POST /api/v1/system/retention/purge`) to purge events older than configured retention days while preserving clean hash-chain continuity from genesis.
+- **Integrity or Hash-Chain Errors (`database_ok: false` / `valid: false` / HTTP `422` on restore)**: Verify with `upgrade_backup.ps1` and restore a clean snapshot via **Settings -> Database Integrity, Retention & Recovery** or `POST /api/v1/database/restore` (which verifies `PRAGMA integrity_check`, schema `CANONICAL_TABLES`, foreign keys, and the SHA-256 hash chain, rejecting broken chains with HTTP `422` unless `allow_broken_chain=true`, and rejecting reserved DOS/ADS/dot filenames).
+- **Schema Version Newer Than Application**: Opening a `v5+` database in `v4` (`SCHEMA_VERSION = 4`) raises an explicit downgrade protection error (`RuntimeError`) to prevent silent corruption—upgrade USB Analyzer or restore a `v4`-compatible backup.
+- **Large Event Database**: Use **Prune Events Older Than (Days)** -> **Purge Old Events** in Settings (or `POST /api/v1/system/retention/purge`) to purge events older than configured retention days while preserving verifiable hash-chain continuity via `event_chain_anchors`.
 
 ---
 

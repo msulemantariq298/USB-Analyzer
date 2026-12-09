@@ -137,11 +137,8 @@ export function OverviewSection({
         responsive: true,
         maintainAspectRatio: false,
         animation: prefersReducedMotion()
-          ? false
-          : {
-              duration: 600,
-              easing: "easeOutQuart",
-            },
+          ? { duration: 420, easing: "easeOutCubic" }
+          : { duration: 750, easing: "easeOutQuart" },
         cutout: "76%",
         plugins: {
           legend: { display: false },
@@ -200,7 +197,7 @@ export function OverviewSection({
       dataset.data = [safeDevices, warningDevices, blockedDevices];
       dataset.backgroundColor = ["#8AD4AC", "#F59E0B", "#F0422A"];
     }
-    chart.update(prefersReducedMotion() ? "none" : undefined);
+    chart.update();
   }, [safeDevices, warningDevices, blockedDevices, totalPostureDevices]);
 
   const healthBadgeState = !apiOnline

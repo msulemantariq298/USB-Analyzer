@@ -19,7 +19,7 @@ import {
   Trash2,
   Usb,
 } from "lucide-react";
-import { useId, useLayoutEffect, useRef } from "react";
+import { useId, useRef } from "react";
 import { REPORT_DOWNLOAD_URLS } from "../api/client";
 import type {
   AuditLogRecord,
@@ -61,6 +61,7 @@ import {
   scanClassificationPresentation,
   summarizeScanGaps,
 } from "../utils/status";
+import { useSegmentedGlider } from "../utils/useSegmentedGlider";
 import { CustomMenu, type MenuOptionItem } from "./CustomMenu";
 import { DeviceIcon } from "./DeviceIcon";
 import { ScrollRegion } from "./ScrollRegion";
@@ -274,34 +275,7 @@ export function InspectionSection({
   const gliderRef = useRef<HTMLSpanElement>(null);
   const baseId = useId();
 
-  useLayoutEffect(() => {
-    const container = tabListRef.current;
-    const glider = gliderRef.current;
-    if (!container || !glider) return;
-    const syncGlider = () => {
-      const activeBtn = container.querySelector<HTMLButtonElement>(`#${baseId}-tab-${activeTab}`);
-      if (!activeBtn || activeBtn.offsetWidth === 0) {
-        glider.style.opacity = "0";
-        return;
-      }
-      glider.style.opacity = "1";
-      glider.style.width = `${activeBtn.offsetWidth}px`;
-      glider.style.transform = `translateX(${activeBtn.offsetLeft}px)`;
-    };
-    syncGlider();
-    const frame = window.requestAnimationFrame(syncGlider);
-    window.addEventListener("resize", syncGlider);
-    let observer: ResizeObserver | null = null;
-    if (typeof ResizeObserver !== "undefined") {
-      observer = new ResizeObserver(syncGlider);
-      observer.observe(container);
-    }
-    return () => {
-      window.cancelAnimationFrame(frame);
-      window.removeEventListener("resize", syncGlider);
-      observer?.disconnect();
-    };
-  }, [activeTab, baseId]);
+  useSegmentedGlider(tabListRef, gliderRef, `[data-tab-id="${activeTab}"]`);
 
   const filterLabelMap: Record<VerdictFilterValue, string> = {
     all: "All",
@@ -448,6 +422,7 @@ export function InspectionSection({
                   id={`${baseId}-tab-${tab.id}`}
                   type="button"
                   role="tab"
+                  data-tab-id={tab.id}
                   aria-selected={selected}
                   tabIndex={selected ? 0 : -1}
                   className={`btn-audit-tab ${selected ? "active" : ""}`.trim()}

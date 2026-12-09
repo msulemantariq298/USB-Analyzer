@@ -36,6 +36,7 @@ Settings are loaded by `usb_analyzer.core.config.Settings`. Sources, lowest to h
 | Variable | Default | Description |
 | :--- | :--- | :--- |
 | `USB_ANALYZER_APP_NAME` | `USB Analyzer` | FastAPI application title |
+| `USB_ANALYZER_APP_VERSION` | `0.2.0` | Reported application version |
 | `USB_ANALYZER_DATA_DIR` | `<repo>/data` in a source checkout; otherwise `%LOCALAPPDATA%\USBAnalyzer` / `~/.local/share/usb-analyzer`. Windows installer: the desktop user's `%LOCALAPPDATA%\USBAnalyzer`; Linux installer: `/var/lib/usb-analyzer` | Root runtime data directory |
 | `USB_ANALYZER_DATABASE_PATH` | `<data_dir>/usb_analyzer.db` | SQLite WAL database |
 | `USB_ANALYZER_QUARANTINE_DIR` | `<data_dir>/quarantine` | Quarantine Vault |
@@ -59,9 +60,12 @@ Settings are loaded by `usb_analyzer.core.config.Settings`. Sources, lowest to h
 | `USB_ANALYZER_MAX_EVENT_RETENTION_DAYS` | `90` | Retention cutoff (`>= 0`) |
 | `USB_ANALYZER_HOST_AV_SCAN_ENABLED` | `false` | Opt-in host AV scan (`MpCmdRun.exe` / `clamscan`) |
 | `USB_ANALYZER_LOG_LEVEL` | `INFO` | Python logging level |
-| `USB_ANALYZER_DISABLE_NOTIFICATIONS` | unset | **Process environment only** (not read from `.env` files): `1` suppresses Windows toasts in headless/CI sessions |
+| `USB_ANALYZER_DISABLE_NOTIFICATIONS` | `false` | Suppress Windows toast notifications in headless/CI sessions (`Settings.disable_notifications`) |
+| `USB_ANALYZER_SERVICE_MANAGED` | `false` | `true` when Scheduled Tasks / `systemd` own the API & monitor (`usb-analyzer open` never spawns processes) |
+| `USB_ANALYZER_MONITOR_HEARTBEAT_MAX_AGE_SECONDS` | `20.0` | Age threshold after which a stale monitor heartbeat reports `stalled` |
+| `USB_ANALYZER_SERVICE_LOCK_TIMEOUT_SECONDS` | `20.0` | Cross-process service startup lock timeout |
 
-Storage-scanner limits (`USB_ANALYZER_SCAN_*`, `USB_ANALYZER_ARCHIVE_*`, `USB_ANALYZER_YARA_SCAN_TIMEOUT_SECONDS`, …) are documented with their defaults in the storage-scanner block of `code/usb_analyzer/core/config.py`.
+All 49 `Settings` fields—including storage-scanner, YARA-X, archive, MS-OVBA, ADS, Authenticode, and concurrency limits (`USB_ANALYZER_SCAN_*`, `USB_ANALYZER_ARCHIVE_*`, `USB_ANALYZER_OFFICE_MAX_CONTAINER_BYTES`, `USB_ANALYZER_YARA_SCAN_TIMEOUT_SECONDS`, `USB_ANALYZER_HOST_AV_TIMEOUT_SECONDS`)—are documented with their defaults in [`code/.env.example`](../code/.env.example) and `code/usb_analyzer/core/config.py`.
 
 ---
 
@@ -156,7 +160,7 @@ powershell -ExecutionPolicy Bypass -File .\deploy\windows\uninstall_service.ps1 
 ## 6. Linux Packaging, `systemd` & `udev` (`deploy/linux/`)
 
 > [!WARNING]
-> **Physical Linux verification pending.** `deploy/linux/*` is validated statically (`bash -n`, unit/udev/env structure tests in `code/tests/test_deploy_static.py`), **not** executed on a Linux host, systemd or udev. Test on a staging machine first.
+> **Physical Linux verification pending (`NOT_TESTED_ENVIRONMENT`).** `deploy/linux/*` (`usb-analyzer-api.service.in`, `usb-analyzer-monitor.service.in`, `usb-analyzer.env.in`, `99-usb-analyzer.rules`, `install.sh`, `uninstall.sh`, `build_wheelhouse.sh`) is validated only via static/mocked tests (`bash -n`, unit/udev/env structure tests in `code/tests/test_deploy_static.py`, mocked `tmp_path` fixtures)—**not** executed on a physical Linux kernel/VM with `systemd` or `udev`. Linux `sysfs` `authorized=0` blocking is **post-enumeration** (`ACCEPTED_LIMITATION`). Test on a staging machine first.
 
 ### Install / upgrade
 ```bash
@@ -210,7 +214,7 @@ sudo ./deploy/linux/install.sh [--prefix /opt/usb-analyzer] [--data-dir DIR] [--
 ### Opening the dashboard on Linux
 The API token belongs to the service account (`0600`). Print a one-time URL and open it in the desktop browser within the ticket TTL:
 ```bash
-sudo -u usb-analyzer env $(grep -v '^#' /etc/usb-analyzer/usb-analyzer.env | xargs) /opt/usb-analyzer/current/venv/bin/usb-analyzer launch-url
+sudo -u usb-analyzer bash -c 'set -a && source /etc/usb-analyzer/usb-analyzer.env && set +a && exec /opt/usb-analyzer/current/venv/bin/usb-analyzer launch-url'
 ```
 
 ### Uninstall
@@ -225,7 +229,7 @@ sudo ./deploy/linux/uninstall.sh [--purge-data [--yes]]
 
 ## 7. Online SQLite Backup, Restore & Retention
 
-- **UI / API:** use **Settings → Database Integrity, Retention & Recovery** (`GET /api/v1/database/backups`, `POST /api/v1/database/backup`, `POST /api/v1/database/restore`, `POST /api/v1/system/retention/purge`). Restores validate a staged copy and take a safety backup before an atomic replace.
+- **UI / API:** use **Settings → Database Integrity, Retention & Recovery** (`GET /api/v1/database/backups`, `POST /api/v1/database/backup`, `POST /api/v1/database/restore`, `POST /api/v1/system/retention/purge`). Restores validate a staged copy (including SHA-256 hash-chain verification, rejecting broken chains with HTTP `422` unless `allow_broken_chain=true`), reject reserved DOS/ADS/dot filenames, and take a safety backup before an atomic replace.
 - **Offline (service stopped), stdlib only:**
   ```powershell
   .\stop_usb_analyzer.bat
