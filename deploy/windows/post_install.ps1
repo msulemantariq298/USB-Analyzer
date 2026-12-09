@@ -23,6 +23,7 @@ param(
     [switch]$RegisterTasks,
     [string]$TaskUser,
     [ValidateRange(1, 65535)][int]$ApiPort = 8000,
+    [switch]$PreserveConfig,
     [switch]$SkipManifest,
     [string]$LogPath
 )
@@ -77,7 +78,13 @@ function Invoke-Rollback {
         Copy-Item -LiteralPath (Join-Path $snapshot "code\pyproject.toml") -Destination $layout.Pyproject -Force
         foreach ($item in @("deploy", "start_usb_analyzer.bat", "stop_usb_analyzer.bat", "MANIFEST.sha256", "usb_analyzer_layout.cmd")) {
             $source = Join-Path $snapshot $item
-            if (Test-Path -LiteralPath $source) { Copy-Item -LiteralPath $source -Destination $layout.AppDir -Recurse -Force }
+            $destItem = Join-Path $layout.AppDir $item
+            if (Test-Path -LiteralPath $source) {
+                if (Test-Path -LiteralPath $destItem -PathType Container) {
+                    Remove-Item -LiteralPath $destItem -Recurse -Force -ErrorAction SilentlyContinue
+                }
+                Copy-Item -LiteralPath $source -Destination $destItem -Recurse -Force
+            }
         }
         $layoutSnap = Join-Path $snapshot "usb_analyzer_layout.cmd"
         if (-not (Test-Path -LiteralPath $layoutSnap -PathType Leaf) -and (Test-Path -LiteralPath $layout.LayoutFile -PathType Leaf)) {
@@ -152,8 +159,32 @@ try {
     $ErrorActionPreference = $previous
     if ($compileCode -ne 0) { throw "Bytecode compilation failed (exit $compileCode)." }
 
-    # 4. Tasks / migration / health.
-    $serviceArgs = @("-RepoRoot", $layout.AppDir, "-UseLocalAppData", "-PolicyMode", $PolicyMode, "-ApiPort", [string]$ApiPort)
+    # 4. Tasks / migration / health (preserve prior operator configuration on upgrade).
+    $effectivePolicy = $PolicyMode
+    $effectivePort = $ApiPort
+    $effectiveHost = "127.0.0.1"
+    $effectiveRunAsSystem = $false
+    $effectiveDataDir = $null
+    if ($null -ne $state -and ($PreserveConfig -or (-not $PSBoundParameters.ContainsKey("PolicyMode") -and -not $PSBoundParameters.ContainsKey("ApiPort")))) {
+        if (($state.PSObject.Properties.Name -contains "policy_mode") -and $state.policy_mode) { $effectivePolicy = [string]$state.policy_mode }
+        if (($state.PSObject.Properties.Name -contains "api_port") -and $state.api_port) { $effectivePort = [int]$state.api_port }
+        if (($state.PSObject.Properties.Name -contains "api_host") -and $state.api_host) { $effectiveHost = [string]$state.api_host }
+        if (($state.PSObject.Properties.Name -contains "run_as_system") -and $state.run_as_system) { $effectiveRunAsSystem = [bool]$state.run_as_system }
+        if (($state.PSObject.Properties.Name -contains "task_data_dir") -and $state.task_data_dir) { $effectiveDataDir = [string]$state.task_data_dir }
+    } elseif ($null -ne $state) {
+        if (-not $PSBoundParameters.ContainsKey("PolicyMode") -and ($state.PSObject.Properties.Name -contains "policy_mode") -and $state.policy_mode) { $effectivePolicy = [string]$state.policy_mode }
+        if (-not $PSBoundParameters.ContainsKey("ApiPort") -and ($state.PSObject.Properties.Name -contains "api_port") -and $state.api_port) { $effectivePort = [int]$state.api_port }
+        if (($state.PSObject.Properties.Name -contains "api_host") -and $state.api_host) { $effectiveHost = [string]$state.api_host }
+        if (($state.PSObject.Properties.Name -contains "run_as_system") -and $state.run_as_system) { $effectiveRunAsSystem = [bool]$state.run_as_system }
+        if (($state.PSObject.Properties.Name -contains "task_data_dir") -and $state.task_data_dir) { $effectiveDataDir = [string]$state.task_data_dir }
+    }
+    $serviceArgs = @("-RepoRoot", $layout.AppDir, "-PolicyMode", $effectivePolicy, "-ApiHost", $effectiveHost, "-ApiPort", [string]$effectivePort)
+    if ($effectiveDataDir) {
+        $serviceArgs += @("-DataDir", $effectiveDataDir)
+    } else {
+        $serviceArgs += "-UseLocalAppData"
+    }
+    if ($effectiveRunAsSystem) { $serviceArgs += "-RunAsSystem" }
     if ($TaskUser) { $serviceArgs += @("-TaskUser", $TaskUser) }
     if ($LogPath) { $serviceArgs += @("-LogPath", $LogPath) }
     if ($RegisterTasks -or $tasksExist) {
@@ -166,7 +197,7 @@ try {
         $dataDir = Resolve-UADataDir -AppDir $layout.AppDir -UseLocalAppData -Target $target
         $paths = Get-UADataPaths -DataDir $dataDir
         if (Test-Path -LiteralPath $paths.DatabasePath -PathType Leaf) {
-            Set-UAProcessEnvironment -Paths $paths -CodeDir $layout.CodeDir -ApiPort $ApiPort
+            Set-UAProcessEnvironment -Paths $paths -CodeDir $layout.CodeDir -ApiHost $effectiveHost -ApiPort $effectivePort
             $env:PYTHONDONTWRITEBYTECODE = "1"
             $code = Invoke-UAMigrationPreflight -Python $layout.VenvPython -LogPath $LogPath
             if ($code -ne 0) { throw "Database migration preflight failed (exit $code)." }
@@ -174,7 +205,7 @@ try {
         } else {
             Write-UALog -LogPath $LogPath -Message "[*] No database yet at $($paths.DatabasePath); it is created on first start in the user's context."
         }
-        $layoutFile = Write-UALayoutFile -AppDir $layout.AppDir -Mode "installed" -DataMode "localappdata" -ApiPort $ApiPort
+        $layoutFile = Write-UALayoutFile -AppDir $layout.AppDir -Mode "installed" -DataMode "localappdata" -ApiHost $effectiveHost -ApiPort $effectivePort
         Write-UALog -LogPath $LogPath -Message "[+] Launcher layout written to $layoutFile (data: %LOCALAPPDATA%\USBAnalyzer)"
     }
 } catch {

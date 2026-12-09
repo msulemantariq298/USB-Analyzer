@@ -10,6 +10,7 @@ import io
 import json
 import logging
 import os
+import sqlite3
 import sys
 import threading
 import time
@@ -49,6 +50,7 @@ from usb_analyzer.api.schemas import (
     SummaryResponse,
 )
 from usb_analyzer.api.security import (
+    CSRF_HEADER_NAME,
     DEFAULT_CONTENT_SECURITY_POLICY,
     SESSION_COOKIE_NAME,
     WS_CLOSE_AUTH_FAILED,
@@ -74,6 +76,7 @@ from usb_analyzer.api.security import (
     set_session_cookie,
     validate_request_origin_and_fetch_metadata,
     validate_websocket_origin,
+    verify_session_cookie_and_csrf,
 )
 from usb_analyzer.core.capabilities import SystemCapabilities, collect_system_capabilities
 from usb_analyzer.core.config import Settings, clear_settings_cache, get_settings
@@ -92,7 +95,9 @@ from usb_analyzer.core.windows_notifier import (
 from usb_analyzer.device_monitor.monitor import UsbDevice, _event_for
 from usb_analyzer.policy.enforcement import (
     canonicalize_usb_parent_id,
+    extract_linux_usb_port,
     get_platform_blocker,
+    is_canonical_usb_parent,
     is_enforceable_usb_device_id,
 )
 from usb_analyzer.policy.engine import PolicyEngine
@@ -130,33 +135,52 @@ class ConnectionManager:
     """
 
     SEND_TIMEOUT_SECONDS = 2.0
+    MAX_CONNECTIONS = 32
 
-    def __init__(self, *, send_timeout_seconds: float | None = None) -> None:
+    def __init__(self, *, send_timeout_seconds: float | None = None, max_connections: int | None = None) -> None:
         self.active_connections: list[WebSocket] = []
         self._connection_sessions: dict[WebSocket, str] = {}
+        self._connection_token_fps: dict[WebSocket, str] = {}
         self.send_timeout_seconds = (
             float(send_timeout_seconds) if send_timeout_seconds is not None else self.SEND_TIMEOUT_SECONDS
         )
+        self.max_connections = int(max_connections) if max_connections is not None else self.MAX_CONNECTIONS
         self._background_closers: set[asyncio.Task[None]] = set()
 
-    def register(self, websocket: WebSocket, *, session_id: str | None = None) -> None:
+    def register(
+        self,
+        websocket: WebSocket,
+        *,
+        session_id: str | None = None,
+        token_fingerprint: str | None = None,
+    ) -> None:
         if websocket not in self.active_connections:
             self.active_connections.append(websocket)
         if session_id:
             self._connection_sessions[websocket] = session_id
+        if token_fingerprint:
+            self._connection_token_fps[websocket] = token_fingerprint
 
-    async def connect(self, websocket: WebSocket, *, session_id: str | None = None) -> None:
+    async def connect(
+        self,
+        websocket: WebSocket,
+        *,
+        session_id: str | None = None,
+        token_fingerprint: str | None = None,
+    ) -> None:
         await websocket.accept()
-        self.register(websocket, session_id=session_id)
+        self.register(websocket, session_id=session_id, token_fingerprint=token_fingerprint)
 
     def disconnect(self, websocket: WebSocket) -> None:
         if websocket in self.active_connections:
             self.active_connections.remove(websocket)
         self._connection_sessions.pop(websocket, None)
+        self._connection_token_fps.pop(websocket, None)
 
     def clear(self) -> None:
         self.active_connections.clear()
         self._connection_sessions.clear()
+        self._connection_token_fps.clear()
 
     async def close_session(
         self,
@@ -169,6 +193,27 @@ class ConnectionManager:
         if not session_id:
             return 0
         targets = [ws for ws, sid in self._connection_sessions.items() if sid == session_id]
+        for ws in targets:
+            self.disconnect(ws)
+            with suppress(Exception):
+                await asyncio.wait_for(ws.close(code=code, reason=reason), timeout=1.0)
+        return len(targets)
+
+    async def close_mismatched_tokens(
+        self,
+        current_fingerprint: str,
+        *,
+        code: int = WS_CLOSE_AUTH_FAILED,
+        reason: str = "API token rotated",
+    ) -> int:
+        """Disconnect and close any active WebSocket bound to an older API token."""
+        if not current_fingerprint:
+            return 0
+        targets = [
+            ws
+            for ws, fp in list(self._connection_token_fps.items())
+            if fp and fp != current_fingerprint
+        ]
         for ws in targets:
             self.disconnect(ws)
             with suppress(Exception):
@@ -253,10 +298,12 @@ class ApiRuntime:
         )
         self.ws_manager = ConnectionManager()
         self.rate_limiter = SlidingWindowRateLimiter(max_requests=60, window_seconds=60.0)
+        self.event_ingest_rate_limiter = SlidingWindowRateLimiter(max_requests=600, window_seconds=60.0)
         # Separate budget for /auth/* so auth traffic cannot starve (or be starved by) other buckets.
         self.auth_rate_limiter = SlidingWindowRateLimiter(max_requests=30, window_seconds=60.0)
+        self.auth_failure_rate_limiter = SlidingWindowRateLimiter(max_requests=60, window_seconds=60.0)
         self.launch_tickets = LaunchTicketStore()
-        self.session_revocations = SessionRevocationStore()
+        self.session_revocations = SessionRevocationStore(db_path=settings.data_dir / ".session_revocations.db")
         self.inventory_service: Any = None
         # Last failed Windows inventory enumeration (InventoryResult.to_dict()), kept so
         # /capabilities can report it instead of the failure reading as "no devices".
@@ -281,6 +328,9 @@ class ApiRuntime:
         return probe
 
     async def broadcast_telemetry(self, msg_type: str = "telemetry_update", payload: Any = None) -> None:
+        if self.settings.auth_enabled and self.ws_manager._connection_token_fps:
+            current_fp = await asyncio.to_thread(api_token_fingerprint, self.settings)
+            await self.ws_manager.close_mismatched_tokens(current_fp)
         await self.ws_manager.broadcast(
             {
                 "type": msg_type,
@@ -309,7 +359,6 @@ class ApiRuntime:
                 self.inventory_service.close()
             self.inventory_service = None
         self.ws_manager.clear()
-        self.session_revocations.clear()
 
 
 def _persist_scan_if_completed(store: EventStore, event: DeviceEvent) -> None:
@@ -413,6 +462,13 @@ def get_connected_usb_devices(runtime: ApiRuntime | None = None) -> dict[str, Us
     return {}
 
 
+def _is_system_drive_root(path: Path, system_drive: str) -> bool:
+    """Return True only for the Windows system drive root (e.g. ``C:\\``), not nested folders."""
+    if os.name != "nt" or path.drive.casefold() != system_drive:
+        return False
+    return len(path.parts) <= 1
+
+
 def get_mounted_usb_volumes(runtime: ApiRuntime | None = None) -> list[tuple[str, Path]]:
     """Independently discover mounted removable USB storage volume paths from OS hardware inventory."""
     active_rt = runtime if runtime is not None else _built_default_runtime()
@@ -425,13 +481,15 @@ def get_mounted_usb_volumes(runtime: ApiRuntime | None = None) -> list[tuple[str
         canonical_id = canonicalize_usb_parent_id(dev.device_id, inventory=devs) or dev.device_id
         for raw_vol in dev.volume_paths:
             vol_path = Path(raw_vol)
-            if os.name == "nt" and vol_path.drive.casefold() == system_drive:
+            if _is_system_drive_root(vol_path, system_drive):
                 continue
             try:
                 if not vol_path.exists() or _is_disallowed_reparse_point(vol_path, allow_removable_mount_points=True) or not vol_path.is_dir():
                     continue
                 resolved = _resolve_mount_safe(vol_path)
             except OSError:
+                continue
+            if _is_system_drive_root(resolved, system_drive):
                 continue
             if resolved not in seen_paths:
                 seen_paths.add(resolved)
@@ -440,18 +498,21 @@ def get_mounted_usb_volumes(runtime: ApiRuntime | None = None) -> list[tuple[str
     return mounted
 
 
-async def _ensure_enforceable_device_id(req: Any, rt: ApiRuntime) -> bool:
+async def _ensure_enforceable_device_id(
+    req: Any,
+    rt: ApiRuntime,
+    *,
+    engine: PolicyEngine | None = None,
+) -> bool:
     """Make ``req.device_id`` an enforceable USB identity, canonicalizing child nodes first.
 
-    A UASP storage device surfaces as ``SCSI\\DISK...`` and a composite function or HID node
-    under its own id; neither is enforceable, so the same physical device was accepted over
-    USB Mass Storage but refused (HTTP 400) over UASP. Ids that are already enforceable are left
-    untouched so existing behaviour is unchanged. Otherwise the id is mapped to its physical
-    USB parent through the live inventory (``canonicalize_usb_parent_id`` never guesses from
-    VID/PID alone); when that is not determinable the caller still rejects the request.
+    A UASP storage device surfaces as ``SCSI\\DISK...`` and a composite function, ``USBSTOR\\``,
+    or HID node under its own id; the handlers canonicalize child nodes to their physical USB
+    parent through the live inventory (or persisted blocked-device records when disconnected),
+    falling back to directly enforceable IDs (e.g. standalone ``USBSTOR\\``) when no parent exists.
     """
-    raw = str(req.device_id)
-    if is_enforceable_usb_device_id(raw):
+    raw = str(req.device_id).strip()
+    if is_canonical_usb_parent(raw) or extract_linux_usb_port(raw) is not None:
         return True
     inventory = await asyncio.to_thread(get_connected_usb_devices, rt)
     canonical = canonicalize_usb_parent_id(raw, inventory=inventory)
@@ -459,7 +520,14 @@ async def _ensure_enforceable_device_id(req: Any, rt: ApiRuntime) -> bool:
         logger.info("Canonicalized device id %r to physical USB parent %r", raw, canonical)
         req.device_id = canonical
         return True
-    return False
+    if engine is not None:
+        linked = await asyncio.to_thread(engine._linked_blocked_ids, [raw])
+        for cand in linked:
+            if is_enforceable_usb_device_id(cand):
+                logger.info("Resolved disconnected device id %r from blocked records to %r", raw, cand)
+                req.device_id = cand
+                return True
+    return is_enforceable_usb_device_id(raw)
 
 
 _WINDOWS_RESERVED_BACKUP_NAMES = frozenset(
@@ -562,13 +630,26 @@ def _emit_post_scan_notifications(
                     settings=settings,
                 )
             elif ev.severity == EventSeverity.WARNING:
-                send_desktop_notification(
-                    "USB Analyzer — Suspicious USB Files",
-                    str(ev_details.get("summary") or "Suspicious files detected on USB storage"),
-                    severity="warning",
-                    device_id=ev.device_id,
-                    settings=settings,
+                is_clean_incomplete = (
+                    bool(ev_details.get("excluded_only_clean"))
+                    or (int(ev_details.get("flagged_count") or 0) == 0 and int(ev_details.get("max_risk_score") or 0) < 20)
                 )
+                if is_clean_incomplete:
+                    send_desktop_notification(
+                        "USB Analyzer — Scan Coverage Incomplete",
+                        str(ev_details.get("summary") or "USB storage scan coverage was incomplete."),
+                        severity="info",
+                        device_id=ev.device_id,
+                        settings=settings,
+                    )
+                else:
+                    send_desktop_notification(
+                        "USB Analyzer — Suspicious USB Files",
+                        str(ev_details.get("summary") or "Suspicious files detected on USB storage"),
+                        severity="warning",
+                        device_id=ev.device_id,
+                        settings=settings,
+                    )
 
 
 def _count_quarantined_records(vault: Any) -> int:
@@ -598,22 +679,74 @@ def _get_runtime_from_request(request: Request) -> ApiRuntime:
 RuntimeDep = Annotated[ApiRuntime, Depends(_get_runtime_from_request)]
 
 
-def _require_auth(request: Request, runtime: RuntimeDep) -> str:
-    return authenticate_http_request(
-        request,
-        runtime.settings,
-        revocation_store=runtime.session_revocations,
-    )
+async def _require_auth(request: Request, runtime: RuntimeDep) -> str:
+    try:
+        actor = await asyncio.to_thread(
+            authenticate_http_request,
+            request,
+            runtime.settings,
+            revocation_store=runtime.session_revocations,
+        )
+    except HTTPException as exc:
+        if exc.status_code == 401:
+            runtime.auth_failure_rate_limiter.check("auth.failed", _client_key(request))
+        raise
+    if runtime.settings.auth_enabled and runtime.ws_manager._connection_token_fps:
+        current_fp = await asyncio.to_thread(api_token_fingerprint, runtime.settings)
+        await runtime.ws_manager.close_mismatched_tokens(current_fp)
+    return actor
 
 
 AuthDep = Annotated[str, Depends(_require_auth)]
 
 
-def _rate_limit(bucket: str) -> Any:
-    def _dep(request: Request, runtime: RuntimeDep) -> None:
-        runtime.rate_limiter.check(bucket, _client_key(request))
+async def _require_api_token_auth(request: Request, runtime: RuntimeDep) -> str:
+    """Require daemon ``X-API-Token`` / Bearer auth (rejects browser cookie sessions)."""
+    if not runtime.settings.auth_enabled:
+        return "local-unauthenticated"
+    if await asyncio.to_thread(request_has_valid_api_token, request, runtime.settings):
+        if runtime.ws_manager._connection_token_fps:
+            current_fp = await asyncio.to_thread(api_token_fingerprint, runtime.settings)
+            await runtime.ws_manager.close_mismatched_tokens(current_fp)
+        return "api-token"
+    cookie_val = request.cookies.get(SESSION_COOKIE_NAME)
+    csrf_val = request.headers.get(CSRF_HEADER_NAME)
+    if await asyncio.to_thread(
+        verify_session_cookie_and_csrf,
+        cookie_val,
+        csrf_val,
+        runtime.settings,
+        revocation_store=runtime.session_revocations,
+    ):
+        raise HTTPException(
+            status_code=403,
+            detail="Forbidden: telemetry event ingestion requires daemon X-API-Token authorization.",
+        )
+    runtime.auth_failure_rate_limiter.check("auth.failed", _client_key(request))
+    raise HTTPException(
+        status_code=401,
+        detail="Unauthorized: provide X-API-Token or Authorization Bearer token.",
+        headers={"WWW-Authenticate": "Bearer"},
+    )
+
+
+ApiTokenAuthDep = Annotated[str, Depends(_require_api_token_auth)]
+
+
+def _rate_limit(bucket: str, *, api_token_only: bool = False) -> Any:
+    if api_token_only:
+        def _dep_token(request: Request, runtime: RuntimeDep, actor: ApiTokenAuthDep) -> None:
+            runtime.event_ingest_rate_limiter.check(bucket, f"{_client_key(request)}:{actor}")
+
+        return Depends(_dep_token)
+
+    def _dep(request: Request, runtime: RuntimeDep, actor: AuthDep) -> None:
+        runtime.rate_limiter.check(bucket, f"{_client_key(request)}:{actor}")
 
     return Depends(_dep)
+
+
+_RL_EVENTS_CREATE = _rate_limit("events.create", api_token_only=True)
 
 
 _RL_EVENTS_CLEAR = _rate_limit("events.clear")
@@ -683,7 +816,7 @@ def create_app(
                 )
             except ValueError as exc:
                 logger.error("Startup retention purge aborted: %s", exc)
-            except OSError as exc:
+            except (OSError, sqlite3.Error) as exc:
                 logger.warning("Startup retention purge skipped: %s", exc)
             else:
                 if pruned:
@@ -840,7 +973,7 @@ def create_app(
         )
 
     @fastapi_app.post(f"{prefix}/auth/session", response_model=SessionBootstrapResponse)
-    def create_auth_session(
+    async def create_auth_session(
         request: Request,
         response: Response,
         rt: RuntimeDep,
@@ -887,6 +1020,11 @@ def create_app(
 
         if old_claims is not None:
             rt.session_revocations.revoke(old_claims.session_id, old_claims.expires_at)
+            await rt.ws_manager.close_session(
+                old_claims.session_id,
+                code=WS_CLOSE_AUTH_FAILED,
+                reason="Session rotated",
+            )
 
         set_session_cookie(response, issued)
         return SessionBootstrapResponse(
@@ -980,8 +1118,31 @@ def create_app(
 
             counts = store.get_summary_counts()
             total_count = int(counts["total_events"])
-            events = store.list(limit=10000)
-            summary = summarize_telemetry(events)
+            svc = _active_storage_scan_service(rt)
+            with svc._state_lock:
+                active_scans = len(svc._active_scans)
+            if total_count <= 10000:
+                events = store.list(limit=10000)
+                summary = summarize_telemetry(events)
+                recent_truncated = False
+                flagged_files = summary.flagged_files
+                activity_labels = summary.activity_labels
+                activity_counts = summary.activity_counts
+                window_events = summary.window_events
+                window_alerts = summary.window_alerts
+            else:
+                events = store.list_device_summary_events()
+                summary = summarize_telemetry(events)
+                recent_truncated = True
+                flagged_files = int(counts.get("flagged_files", summary.flagged_files))
+                window_start = datetime.now(UTC) - timedelta(hours=1)
+                win_events = store.list_since(since=window_start, limit=10000)
+                win_summary = summarize_telemetry(win_events)
+                activity_labels = win_summary.activity_labels
+                activity_counts = win_summary.activity_counts
+                window_events = win_summary.window_events
+                window_alerts = win_summary.window_alerts
+
             quarantined_count = _count_quarantined_records(vault)
             enforcement_status_by_device: dict[str, str] = {}
             for ev in events:
@@ -993,10 +1154,8 @@ def create_app(
             by_sev = counts["by_severity"]
             by_type = counts["by_event_type"]
             finished_scans = int(by_type.get("scan.completed", 0)) + int(by_type.get("scan.failed", 0))
-            started_scans = int(by_type.get("scan.started", 0))
             critical_alerts = int(by_sev.get("critical", 0))
             warning_alerts = int(by_sev.get("warning", 0))
-            active_scans = max(0, started_scans - finished_scans)
 
             return SummaryResponse(
                 total_events=total_count,
@@ -1008,7 +1167,7 @@ def create_app(
                 safe_devices=summary.safe_devices,
                 storage_scans=finished_scans,
                 active_scans=active_scans,
-                flagged_files=summary.flagged_files,
+                flagged_files=flagged_files,
                 quarantined_count=quarantined_count,
                 health_score_pct=summary.health_score_pct,
                 policy_mode=mode.value,
@@ -1033,11 +1192,11 @@ def create_app(
                     )
                     for d in summary.devices
                 ],
-                recent_events_truncated=(total_count > len(events)),
-                activity_labels=summary.activity_labels,
-                activity_counts=summary.activity_counts,
-                window_events=summary.window_events,
-                window_alerts=summary.window_alerts,
+                recent_events_truncated=recent_truncated,
+                activity_labels=activity_labels,
+                activity_counts=activity_counts,
+                window_events=window_events,
+                window_alerts=window_alerts,
             )
 
         return await asyncio.to_thread(_build_summary)
@@ -1049,6 +1208,24 @@ def create_app(
         if not validate_websocket_origin(websocket, settings=rt.settings):
             await websocket.close(code=WS_CLOSE_POLICY_VIOLATION, reason="Origin or Host rejected")
             return
+        if len(rt.ws_manager.active_connections) >= rt.ws_manager.max_connections:
+            await websocket.close(code=1013, reason="Too many active WebSocket connections")
+            return
+
+        ws_client_key = websocket.client.host if websocket.client and websocket.client.host else "local"
+        try:
+            # Peek without charging unless auth fails, or reject if already rate-limited.
+            with rt.auth_rate_limiter._lock:
+                entries = rt.auth_rate_limiter._buckets.get(("auth.ws", ws_client_key))
+                if entries and len(entries) >= rt.auth_rate_limiter.max_requests:
+                    cutoff = time.monotonic() - rt.auth_rate_limiter.window_seconds
+                    while entries and entries[0] <= cutoff:
+                        entries.popleft()
+                    if len(entries) >= rt.auth_rate_limiter.max_requests:
+                        await websocket.close(code=4408, reason="Too many failed WebSocket auth attempts")
+                        return
+        except Exception:
+            pass
 
         await websocket.accept()
         # Authentication failure => 4401 (closed inside authenticate_websocket_connection).
@@ -1058,6 +1235,8 @@ def create_app(
             revocation_store=rt.session_revocations,
         )
         if principal is None:
+            with suppress(HTTPException):
+                rt.auth_rate_limiter.check("auth.ws", ws_client_key)
             return
 
         expiry_watchdog: asyncio.Task[None] | None = None
@@ -1067,8 +1246,26 @@ def create_app(
                 close_websocket_at_session_expiry(websocket, principal.expires_at)
             )
 
+        token_fp = (
+            await asyncio.to_thread(api_token_fingerprint, rt.settings)
+            if rt.settings.auth_enabled
+            else None
+        )
         rt.main_event_loop = asyncio.get_running_loop()
-        rt.ws_manager.register(websocket, session_id=principal.session_id)
+        rt.ws_manager.register(
+            websocket,
+            session_id=principal.session_id,
+            token_fingerprint=token_fp,
+        )
+        if principal.session_id and rt.session_revocations.is_revoked(principal.session_id):
+            rt.ws_manager.disconnect(websocket)
+            with suppress(Exception):
+                await websocket.close(code=WS_CLOSE_AUTH_FAILED, reason="Session revoked")
+            if expiry_watchdog is not None:
+                expiry_watchdog.cancel()
+                with suppress(asyncio.CancelledError, Exception):
+                    await expiry_watchdog
+            return
         try:
             await websocket.send_json(
                 {
@@ -1079,6 +1276,12 @@ def create_app(
             )
             while True:
                 data = await websocket.receive_text()
+                if rt.settings.auth_enabled and token_fp is not None:
+                    current_fp = await asyncio.to_thread(api_token_fingerprint, rt.settings)
+                    if current_fp != token_fp:
+                        with suppress(Exception):
+                            await websocket.close(code=WS_CLOSE_AUTH_FAILED, reason="API token rotated")
+                        break
                 if data == "ping":
                     await websocket.send_text("pong")
         except (WebSocketDisconnect, RuntimeError, OSError, KeyError):
@@ -1127,10 +1330,11 @@ def create_app(
         f"{prefix}/events",
         response_model=DeviceEvent,
         status_code=201,
+        dependencies=[_RL_EVENTS_CREATE],
     )
     async def create_event(
         event: DeviceEvent,
-        _actor: AuthDep,
+        _actor: ApiTokenAuthDep,
         rt: RuntimeDep,
     ) -> DeviceEvent:
         def _persist() -> DeviceEvent:
@@ -1224,7 +1428,7 @@ def create_app(
         store = _active_event_store(rt)
         eng = _active_policy_engine(rt)
         original_device_id = req.device_id
-        if not await _ensure_enforceable_device_id(req, rt):
+        if not await _ensure_enforceable_device_id(req, rt, engine=eng):
             await asyncio.to_thread(
                 store.log_audit_action,
                 actor=actor,
@@ -1368,7 +1572,7 @@ def create_app(
         store = _active_event_store(rt)
         wl_store = _active_whitelist_store(rt)
         eng = _active_policy_engine(rt)
-        if not await _ensure_enforceable_device_id(req, rt):
+        if not await _ensure_enforceable_device_id(req, rt, engine=eng):
             await asyncio.to_thread(
                 store.log_audit_action,
                 actor=actor,
@@ -1550,11 +1754,11 @@ def create_app(
 
             def _canon(raw_id: str) -> str:
                 nonlocal inventory_cache
-                if is_enforceable_usb_device_id(raw_id):
-                    return raw_id
+                if is_canonical_usb_parent(raw_id) or extract_linux_usb_port(raw_id) is not None:
+                    return raw_id.strip()
                 if inventory_cache is None:
                     inventory_cache = get_connected_usb_devices(rt)
-                return canonicalize_usb_parent_id(raw_id, inventory=inventory_cache) or raw_id
+                return canonicalize_usb_parent_id(raw_id, inventory=inventory_cache) or raw_id.strip()
 
             targets: list[tuple[str, str]] = []
             if req and req.volume_path:
@@ -1587,8 +1791,37 @@ def create_app(
                         status_code=403,
                         detail=f"Forbidden: '{req.volume_path}' is not inside a verified mounted removable USB volume.",
                     )
-                matched_dev_id, _ = max(matching, key=lambda item: len(item[1].parts))
-                dev_id = _canon(req.device_id or matched_dev_id)
+                best_depth = max(len(item[1].parts) for item in matching)
+                deepest_matches = [(_canon(d), r) for d, r in matching if len(r.parts) == best_depth]
+                if req.device_id:
+                    req_canon = _canon(req.device_id)
+                    matched_owner = next(
+                        (d for d, _ in deepest_matches if d.casefold() == req_canon.casefold()),
+                        None,
+                    )
+                    if matched_owner is None:
+                        store.log_audit_action(
+                            actor=actor,
+                            action="storage.scan",
+                            target_type="volume",
+                            target_id=str(resolved_target),
+                            status="forbidden",
+                            details={
+                                "reason": "Requested device_id does not match the mounted volume owner",
+                                "requested_device_id": req.device_id,
+                                "volume_owner_device_id": deepest_matches[0][0],
+                            },
+                        )
+                        raise HTTPException(
+                            status_code=403,
+                            detail=(
+                                f"Forbidden: device_id '{req.device_id}' does not match mounted volume owner "
+                                f"'{deepest_matches[0][0]}'."
+                            ),
+                        )
+                    dev_id = matched_owner
+                else:
+                    dev_id = deepest_matches[0][0]
                 targets.append((dev_id, str(resolved_target)))
             else:
                 req_canon = _canon(req.device_id) if (req and req.device_id) else None
@@ -1615,13 +1848,20 @@ def create_app(
             targets = deduped
 
             scanned: list[dict[str, Any]] = []
-            with rt.scan_mutex:
+            if not rt.scan_mutex.acquire(blocking=False):
+                raise HTTPException(
+                    status_code=409,
+                    detail="A storage scan is already in progress; retry once the active scan completes.",
+                )
+            try:
                 rt.scan_sink.clear_pending()
                 for dev_id, vol_path in targets:
                     details = svc.scan_volume_now(dev_id, vol_path)
                     if details:
                         scanned.append({"device_id": dev_id, "volume_path": vol_path, **details})
                 drained = rt.scan_sink.drain_pending()
+            finally:
+                rt.scan_mutex.release()
 
             target_audit = targets[0][1] if targets else None
             store.log_audit_action(
@@ -1731,10 +1971,23 @@ def create_app(
 
         from usb_analyzer.storage_scanner.quarantine import QuarantineSourceChangedError, classify_quarantine_error
 
-        # Contract C5: a mounted, verified USB volume OR a recorded scan row (SHA-256 re-verified
-        # by the vault) authorizes the source, so quarantine still works after the port was blocked.
+        # Contract C5: a mounted, verified USB volume belonging to THIS device OR a recorded
+        # scan row (SHA-256 re-verified by the vault) authorizes the source, so quarantine still
+        # works after the port was blocked without letting one device isolate another's files.
         mounted = await asyncio.to_thread(_resolve_mounted_volumes, rt)
-        allowed_roots = [root for _, root in mounted]
+        canon_req_id = req.device_id.casefold()
+        inv_cache: dict[str, Any] | None = None
+        allowed_roots: list[Path] = []
+        for mounted_dev_id, root in mounted:
+            if mounted_dev_id.casefold() == canon_req_id:
+                allowed_roots.append(root)
+                continue
+            if not is_canonical_usb_parent(mounted_dev_id) and extract_linux_usb_port(mounted_dev_id) is None:
+                if inv_cache is None:
+                    inv_cache = await asyncio.to_thread(get_connected_usb_devices, rt)
+                canon_mounted = canonicalize_usb_parent_id(mounted_dev_id, inventory=inv_cache)
+                if canon_mounted and canon_mounted.casefold() == canon_req_id:
+                    allowed_roots.append(root)
 
         vault = _active_quarantine_vault(rt)
         store = _active_event_store(rt)
@@ -1805,7 +2058,7 @@ def create_app(
 
         vault = _active_quarantine_vault(rt)
         store = _active_event_store(rt)
-        target_dir = req.target_dir if req and req.target_dir else None
+        target_dir = req.target_dir if (req is not None and req.target_dir is not None) else None
         try:
             record = await asyncio.to_thread(
                 vault.restore_file,

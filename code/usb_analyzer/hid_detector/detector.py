@@ -174,7 +174,7 @@ class WindowsRawInputBackend:
     def __init__(
         self,
         *,
-        cache_ttl_seconds: float = 3600.0,
+        cache_ttl_seconds: float = 5.0,
         max_cache_entries: int = 256,
     ) -> None:
         self._salt = secrets.token_bytes(16)
@@ -225,20 +225,27 @@ class WindowsRawInputBackend:
         self._ready.wait(timeout=3.0)
         return self._status in ("ACTIVE", "DEGRADED")
 
+    def invalidate_device_cache(self) -> None:
+        """Clear cached hDevice -> PNP path entries (e.g., on USB attach/detach to avoid handle reuse)."""
+        with self._lock:
+            self._device_cache.clear()
+            self._device_cache_ts.clear()
+
     def stop(self) -> None:
         with self._lock:
             self._stopping = True
             hwnd = self._hwnd
             thread = self._thread
-            if hwnd and os.name == "nt":
-                try:
-                    user32 = load_windll("user32")
-                    _configure_basic_user32_signatures(user32)
-                    user32.PostMessageW(hwnd, 0x0010, 0, 0)  # WM_CLOSE
-                except OSError as exc:
-                    logger.debug("Error posting WM_CLOSE to Raw Input window: %s", exc)
-            if thread is not None and thread.is_alive():
-                thread.join(timeout=2.0)
+        if hwnd and os.name == "nt":
+            try:
+                user32 = load_windll("user32")
+                _configure_basic_user32_signatures(user32)
+                user32.PostMessageW(hwnd, 0x0010, 0, 0)  # WM_CLOSE
+            except OSError as exc:
+                logger.debug("Error posting WM_CLOSE to Raw Input window: %s", exc)
+        if thread is not None and thread.is_alive():
+            thread.join(timeout=2.0)
+        with self._lock:
             self._thread = None
             self._hwnd = None
             self._wndproc_ref = None
@@ -250,18 +257,19 @@ class WindowsRawInputBackend:
                 self._detail = "Windows Raw Input listener stopped"
 
     def get_status(self) -> dict[str, Any]:
-        thread = self._thread
-        if self._status in ("ACTIVE", "DEGRADED") and (thread is None or not thread.is_alive()) and not self._stopping:
-            self._status = "ERROR"
-            self._detail = "Windows Raw Input message pump is no longer running"
-            self._last_error = self._last_error or self._detail
-        return {
-            "status": self._status,
-            "per_device_attribution": self._status == "ACTIVE",
-            "backend": self.name,
-            "detail": self._detail,
-            "last_error": self._last_error,
-        }
+        with self._lock:
+            thread = self._thread
+            if self._status in ("ACTIVE", "DEGRADED") and (thread is None or not thread.is_alive()) and not self._stopping:
+                self._status = "ERROR"
+                self._detail = "Windows Raw Input message pump is no longer running"
+                self._last_error = self._last_error or self._detail
+            return {
+                "status": self._status,
+                "per_device_attribution": self._status == "ACTIVE",
+                "backend": self.name,
+                "detail": self._detail,
+                "last_error": self._last_error,
+            }
 
     def _fail(self, detail: str) -> None:
         self._status = "UNAVAILABLE"
@@ -416,7 +424,7 @@ class WindowsRawInputBackend:
         rim_typekeyboard = 1
         ri_key_break = 0x0001
 
-        def _evict_device_cache(now: float) -> None:
+        def _evict_device_cache_locked(now: float) -> None:
             expired = [h for h, ts in self._device_cache_ts.items() if (now - ts) > self._cache_ttl_seconds]
             for h in expired:
                 self._device_cache.pop(h, None)
@@ -431,13 +439,14 @@ class WindowsRawInputBackend:
             if handle_int == 0:
                 return {"pnp_id": None, "vendor_id": None, "product_id": None, "instance_id": None}
             now = time.monotonic()
-            cached = self._device_cache.get(handle_int)
-            cached_at = self._device_cache_ts.get(handle_int, 0.0)
-            if cached is not None and (now - cached_at) <= self._cache_ttl_seconds:
-                self._device_cache_ts[handle_int] = now
-                return cached
-            self._device_cache.pop(handle_int, None)
-            self._device_cache_ts.pop(handle_int, None)
+            with self._lock:
+                cached = self._device_cache.get(handle_int)
+                cached_at = self._device_cache_ts.get(handle_int, 0.0)
+                if cached is not None and (now - cached_at) <= self._cache_ttl_seconds:
+                    self._device_cache_ts[handle_int] = now
+                    return cached
+                self._device_cache.pop(handle_int, None)
+                self._device_cache_ts.pop(handle_int, None)
 
             cch = wintypes.UINT(0)
             user32.GetRawInputDeviceInfoW(hdevice, ridi_devicename, None, ctypes.byref(cch))
@@ -448,9 +457,10 @@ class WindowsRawInputBackend:
             if written == 0xFFFFFFFF:
                 return {"pnp_id": None, "vendor_id": None, "product_id": None, "instance_id": None}
             parsed = parse_raw_input_device_path(buf.value)
-            _evict_device_cache(now)
-            self._device_cache[handle_int] = parsed
-            self._device_cache_ts[handle_int] = now
+            with self._lock:
+                _evict_device_cache_locked(now)
+                self._device_cache[handle_int] = parsed
+                self._device_cache_ts[handle_int] = now
             return parsed
 
         def wndproc(hwnd: Any, msg: int, wparam: Any, lparam: Any) -> int:
@@ -589,8 +599,12 @@ class WindowsRawInputBackend:
                 self._detail = "Windows Raw Input message pump exited unexpectedly"
                 self._last_error = self._detail
         finally:
-            self._device_cache.clear()
-            self._device_cache_ts.clear()
+            with self._lock:
+                self._device_cache.clear()
+                self._device_cache_ts.clear()
+                self._hwnd = None
+            with suppress(OSError):
+                user32.DestroyWindow(hwnd)
             rid_remove = RAWINPUTDEVICE(
                 usUsagePage=0x01,
                 usUsage=0x06,
@@ -696,28 +710,34 @@ class LinuxEvdevBackend:
         return resolved
 
     def _emit_evdev_event(self, ev: Any, dev: Any, ecodes: Any) -> None:
-        if ev.type != ecodes.EV_KEY or ev.value not in (1, 2) or self._on_event is None:
+        cb = self._on_event
+        if ev.type != ecodes.EV_KEY or ev.value not in (1, 2) or cb is None:
             return
         info = getattr(dev, "info", None)
         vid = f"{int(info.vendor):04X}" if info and getattr(info, "vendor", 0) else None
         pid = f"{int(info.product):04X}" if info and getattr(info, "product", 0) else None
         dev_path = getattr(dev, "path", None)
         dev_id = self._resolve_device_id(str(dev_path)) if dev_path else None
-        self._on_event(
-            HidKeystrokeEvent(
-                timestamp=time.monotonic(),
-                key_token=self._hash_code(int(ev.code)),
-                device_path=getattr(dev, "path", None),
-                device_id=dev_id,
-                vendor_id=vid,
-                product_id=pid,
-                device_name=getattr(dev, "name", None),
-                attribution_method="linux_evdev",
-                is_auto_repeat=(ev.value == 2),
+        try:
+            cb(
+                HidKeystrokeEvent(
+                    timestamp=time.monotonic(),
+                    key_token=self._hash_code(int(ev.code)),
+                    device_path=getattr(dev, "path", None),
+                    device_id=dev_id,
+                    vendor_id=vid,
+                    product_id=pid,
+                    device_name=getattr(dev, "name", None),
+                    attribution_method="linux_evdev",
+                    is_auto_repeat=(ev.value == 2),
+                )
             )
-        )
+        except (RuntimeError, ValueError, TypeError, OSError, LookupError) as exc:
+            self._last_error = f"Dispatch error: {type(exc).__name__}: {exc}"
+            logger.exception("Error dispatching Linux evdev keystroke timing event")
 
     def start(self, on_event: Callable[[HidKeystrokeEvent], None]) -> bool:
+        self._last_error = None
         if not sys.platform.startswith("linux") and self._evdev_module is None:
             self._status = "UNAVAILABLE"
             self._detail = "Linux evdev backend is only supported on Linux"
@@ -1000,6 +1020,19 @@ class LinuxEvdevBackend:
                     if callable(close_udev):
                         close_udev()
             self._close_wake_pipe()
+            with self._devices_lock:
+                open_devs = list(self._devices)
+                self._devices = []
+            seen_ids = {id(d) for d in open_devs}
+            for dev in fd_map.values():
+                if id(dev) not in seen_ids:
+                    open_devs.append(dev)
+                    seen_ids.add(id(dev))
+            for dev in open_devs:
+                close_fn = getattr(dev, "close", None)
+                if callable(close_fn):
+                    with suppress(OSError, AttributeError):
+                        close_fn()
 
     def stop(self) -> None:
         self._stop_event.set()
@@ -1108,7 +1141,7 @@ class BadUsbDetector:
         self.pending_attribution_seconds = pending_attribution_seconds
         self.tracker_ttl_seconds = max(1.0, float(tracker_ttl_seconds))
         self.max_device_trackers = max(16, int(max_device_trackers))
-        self._recent_hid_devices: deque[dict[str, Any]] = deque(maxlen=32)
+        self._recent_hid_devices: deque[dict[str, Any]] = deque(maxlen=256)
         self._trackers_by_device: dict[str, KeystrokeDynamicsTracker] = {}
         self._tracker_last_seen: dict[str, float] = {}
         self._pending_alerts: dict[tuple[str, str], tuple[float, InjectionAlert]] = {}
@@ -1180,12 +1213,15 @@ class BadUsbDetector:
         with self._lock:
             self._recent_hid_devices = deque(
                 [d for d in self._recent_hid_devices if d["device_id"].casefold() != device_id.casefold()],
-                maxlen=32,
+                maxlen=256,
             )
             self._recent_hid_devices.append(record)
             pending = None
             if vid and pid and not is_initial_inventory:
                 pending = self._pending_alerts.pop((vid.upper(), pid.upper()), None)
+        invalidate_cache = getattr(self.backend, "invalidate_device_cache", None)
+        if callable(invalidate_cache):
+            invalidate_cache()
         logger.info("Registered active HID device for monitoring: %s", device_id)
 
         # A newly enumerated device whose injection burst was seen before the monitor
@@ -1215,9 +1251,13 @@ class BadUsbDetector:
                     removed.append(item)
                 else:
                     kept.append(item)
-            self._recent_hid_devices = deque(kept, maxlen=32)
+            self._recent_hid_devices = deque(kept, maxlen=256)
             self._trackers_by_device.pop(target_cf, None)
             self._tracker_last_seen.pop(target_cf, None)
+        invalidate_cache = getattr(self.backend, "invalidate_device_cache", None)
+        if callable(invalidate_cache):
+            invalidate_cache()
+        with self._lock:
             for item in removed:
                 for key_val in (item.get("device_id"), item.get("policy_device_id")):
                     if key_val:
@@ -1314,7 +1354,10 @@ class BadUsbDetector:
                 hinted = [
                     item
                     for item in matches
-                    if (sn := (item.get("serial_number") or "").strip().casefold()) and sn in path_cf
+                    if (sn := (item.get("serial_number") or "").strip().casefold())
+                    and len(sn) >= 4
+                    and set(sn) - {"0", "-", "_"}
+                    and re.search(rf"(?<![0-9a-z]){re.escape(sn)}(?![0-9a-z])", path_cf)
                 ]
                 if len(hinted) == 1:
                     chosen = hinted[0]

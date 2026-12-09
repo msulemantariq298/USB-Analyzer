@@ -45,10 +45,13 @@ def _powershell() -> str | None:
     return shutil.which("powershell") or shutil.which("pwsh")
 
 
+@pytest.mark.skipif(
+    _powershell() is None,
+    reason="PowerShell is not available on this host; AST parse not possible",
+)
 def test_all_powershell_files_parse_without_errors() -> None:
     exe = _powershell()
-    if exe is None:
-        pytest.skip("PowerShell is not available on this host; AST parse not possible")
+    assert exe is not None
     files = sorted([*WINDOWS.glob("*.ps1"), *WINDOWS.glob("*.psm1")])
     assert files, "no PowerShell deployment scripts found"
     script = (
@@ -92,11 +95,14 @@ def _bash() -> str | None:
     return None
 
 
+@pytest.mark.skipif(
+    _bash() is None,
+    reason="No working bash (Git Bash / Linux bash) available for `bash -n`",
+)
 @pytest.mark.parametrize("script", sorted(LINUX.glob("*.sh")), ids=lambda p: p.name)
 def test_shell_scripts_pass_bash_syntax_check(script: Path) -> None:
     bash = _bash()
-    if bash is None:
-        pytest.skip("No working bash (Git Bash / Linux bash) available for `bash -n`")
+    assert bash is not None
     # Index content is LF; normalise in case the Windows checkout converted to CRLF.
     result = subprocess.run(  # noqa: S603
         [bash, "-n", "-s"], input=_read(script), capture_output=True, text=True, timeout=30, check=False
@@ -478,3 +484,11 @@ def test_helper_preflight_accepts_current_interpreter(capsys: pytest.CaptureFixt
     assert json.loads(capsys.readouterr().out)["ok"] is True
     assert helpers.main(["preflight", "--require-minor", "2.7"]) == 3
     capsys.readouterr()
+
+
+def test_deployment_doc_settings_field_count_matches_config() -> None:
+    from usb_analyzer.core.config import Settings
+
+    doc = (REPO_ROOT / "docs" / "DEPLOYMENT.md").read_text(encoding="utf-8")
+    expected_count = len(Settings.model_fields)
+    assert f"All {expected_count} `Settings` fields" in doc

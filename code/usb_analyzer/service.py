@@ -248,7 +248,13 @@ def open_dashboard_in_browser(settings: Settings | None = None) -> str:
     """Open the dashboard with a fresh launch ticket; returns the plain dashboard URL."""
     cfg = settings or get_settings()
     launch_url = get_launch_url(cfg)
-    webbrowser.open(launch_url)
+    opened = webbrowser.open(launch_url)
+    if not opened:
+        print(
+            "[!] Could not launch the default web browser automatically. "
+            "Run `usb-analyzer launch-url` for a one-time sign-in URL.",
+            file=sys.stderr,
+        )
     return get_dashboard_url(cfg)
 
 
@@ -330,7 +336,9 @@ def is_pid_running(pid: int) -> bool:
     except psutil.AccessDenied:
         return True
     except psutil.Error:
-        tasklist_exe = shutil.which("tasklist") if os.name == "nt" else None
+        from usb_analyzer.core.win32_ctypes import resolve_system32_executable
+
+        tasklist_exe = resolve_system32_executable("tasklist") if os.name == "nt" else None
         if tasklist_exe:
             try:
                 res = subprocess.run(  # noqa: S603
@@ -421,8 +429,7 @@ def _is_verified_usb_analyzer_pid(pid: int, expected_create_time: float | None =
         proc = psutil.Process(pid)
         cmdline = proc.cmdline()
     except psutil.NoSuchProcess:
-        # Process already exited (or mocked unit test); nothing unrelated can be killed here
-        return True
+        return False
     except (psutil.AccessDenied, psutil.Error):
         return False
     if not cmdline:
@@ -680,6 +687,13 @@ def stop_service(*, settings: Settings | None = None, grace_seconds: float = 1.5
     only for verified processes that did not exit cleanly.
     """
     cfg = settings or get_settings()
+    with service_lock(
+        cfg.data_dir / "service.lock", timeout_seconds=float(cfg.service_lock_timeout_seconds)
+    ):
+        return _stop_service_locked(cfg, grace_seconds=grace_seconds)
+
+
+def _stop_service_locked(cfg: Settings, *, grace_seconds: float = 1.5) -> int:
     pid_file = get_pid_file(cfg)
 
     print("=" * 72)
@@ -766,16 +780,23 @@ def stop_service(*, settings: Settings | None = None, grace_seconds: float = 1.5
             pid_file.unlink()
 
     survivor = assess_monitor(cfg, pid_alive=is_pid_running)
-    if survivor.running:
-        print(
-            f"[!] A monitor (PID {survivor.pid}) is still running and could not be stopped from this "
-            "session (elevated, or managed by a Scheduled Task/systemd unit). Stop it with that "
-            "manager or from an elevated shell."
-        )
-
-    print("\n" + "=" * 72)
-    print("  [STOPPED] USB Analyzer background service has been shut down.")
-    print("=" * 72)
+    api_still_up = is_api_running(cfg)
+    if survivor.running or api_still_up:
+        if survivor.running:
+            print(
+                f"[!] A monitor (PID {survivor.pid}) is still running and could not be stopped from this "
+                "session (elevated, or managed by a Scheduled Task/systemd unit). Stop it with that "
+                "manager or from an elevated shell."
+            )
+        if api_still_up:
+            print("[!] The USB Analyzer API is still responding and could not be stopped from this session.")
+        print("\n" + "=" * 72)
+        print("  [INCOMPLETE] USB Analyzer could not be fully stopped from this session.")
+        print("=" * 72)
+    else:
+        print("\n" + "=" * 72)
+        print("  [STOPPED] USB Analyzer background service has been shut down.")
+        print("=" * 72)
     return killed
 
 
@@ -908,6 +929,9 @@ def main(argv: list[str] | None = None) -> None:
         start_service(open_browser=not args.no_browser, monitor_platform=args.monitor)
     elif cmd == "stop":
         stop_service()
+        cfg = get_settings()
+        if is_api_running(cfg) or assess_monitor(cfg, pid_alive=is_pid_running).running:
+            raise SystemExit(1)
     elif cmd in ("open", "open_dashboard", "dashboard"):
         exit_code = open_dashboard(no_start=args.no_start)
         if exit_code:

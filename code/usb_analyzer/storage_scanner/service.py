@@ -187,6 +187,24 @@ class StorageScanService:
         self._last_scan_times: dict[str, float] = {}
         self._volume_manifests: dict[str, dict[str, tuple[int, int]]] = {}
 
+    def _record_manifest_locked(
+        self,
+        norm_path: str,
+        manifest: dict[str, tuple[int, int]],
+        now: float,
+    ) -> None:
+        self._volume_manifests[norm_path] = manifest
+        self._last_scan_times[norm_path] = now
+        while len(self._volume_manifests) > 64:
+            oldest_key = min(
+                self._volume_manifests,
+                key=lambda k: self._last_scan_times.get(k, 0.0),
+            )
+            if oldest_key == norm_path and len(self._volume_manifests) == 1:
+                break
+            self._volume_manifests.pop(oldest_key, None)
+            self._last_scan_times.pop(oldest_key, None)
+
     # ------------------------------------------------------------------ scheduling
 
     def check_and_reschedule_async(self, device_id: str, volume_path: str) -> None:
@@ -231,16 +249,14 @@ class StorageScanService:
         with self._state_lock:
             prev_manifest = self._volume_manifests.get(norm_path)
             if prev_manifest is None:
-                self._volume_manifests[norm_path] = cur_manifest
-                self._last_scan_times[norm_path] = now
+                self._record_manifest_locked(norm_path, cur_manifest, now)
                 return
 
             last_time = self._last_scan_times.get(norm_path, 0.0)
             if (now - last_time) < 1.5 or cur_manifest == prev_manifest:
                 return
             changes = _diff_manifests(prev_manifest, cur_manifest)
-            self._volume_manifests[norm_path] = cur_manifest
-            self._last_scan_times[norm_path] = now
+            self._record_manifest_locked(norm_path, cur_manifest, now)
 
         if changes:
             logger.info(
@@ -422,13 +438,11 @@ class StorageScanService:
                 result.files = [replace(f, change_status=changes.get(f.path, "existing")) for f in result.files]
             if not result.cancelled:
                 with self._state_lock:
-                    self._volume_manifests[norm_path] = dict(result.manifest)
-                    self._last_scan_times[norm_path] = time.monotonic()
+                    self._record_manifest_locked(norm_path, dict(result.manifest), time.monotonic())
         elif Path(volume_path).is_dir():
             updated_manifest = _snapshot_volume(Path(volume_path))
             with self._state_lock:
-                self._volume_manifests[norm_path] = updated_manifest
-                self._last_scan_times[norm_path] = time.monotonic()
+                self._record_manifest_locked(norm_path, updated_manifest, time.monotonic())
 
         sig_engine = SignatureEngine()
         details = result.to_details()
@@ -489,6 +503,8 @@ class StorageScanService:
                 if aggregate == ScanClassification.EXCLUDED.value and len(result.files) == 0:
                     details["risk"] = "Scan Incomplete (excluded)"
                     details["action_taken"] = "Scan Incomplete — Not Verified Clean"
+                    details["excluded_only_clean"] = True
+                    details["suppress_toast"] = True
                     details["summary"] = (
                         f"USB storage ({volume_path}) had 0 inspected files and {excluded_cnt} excluded "
                         "directory/directories; coverage is incomplete and it is NOT reported as clean."
@@ -505,6 +521,8 @@ class StorageScanService:
                 excluded_cnt = int(details.get("excluded_count") or 0)
                 details["risk"] = f"Partial Coverage ({excluded_cnt} excluded)"
                 details["action_taken"] = "Partial Coverage — Excluded Directories Not Inspected"
+                details["excluded_only_clean"] = True
+                details["suppress_toast"] = True
                 details["summary"] = (
                     f"USB storage ({volume_path}) scanned {len(result.files)} file(s) with 0 threats found, "
                     f"but {excluded_cnt} OS metadata folder(s) were excluded by policy; coverage is not complete."

@@ -8,6 +8,9 @@ its physical USB parent through the live inventory, and still refuse when that c
 
 from __future__ import annotations
 
+import os
+import subprocess
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -294,3 +297,104 @@ def test_storage_scan_rejects_ancestor_reparse_point_component(
     )
     assert resp.status_code == 403
     assert "reparse point" in resp.json()["detail"].lower()
+
+
+def test_cross_device_storage_scan_and_quarantine_are_rejected(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    usb_a = tmp_path / "usb_a"
+    usb_b = tmp_path / "usb_b"
+    usb_a.mkdir()
+    usb_b.mkdir()
+    (usb_b / "other.ps1").write_text("Invoke-Expression 'bad'\n", encoding="utf-8")
+
+    dev_a = r"USB\VID_0951&PID_1666\DEV_A"
+    dev_b = r"USB\VID_0951&PID_1666\DEV_B"
+    monkeypatch.setattr(
+        api_main,
+        "get_mounted_usb_volumes",
+        lambda rt=None: [(dev_a, usb_a), (dev_b, usb_b)],
+    )
+
+    client = TestClient(api_main.app)
+    scan_resp = client.post(
+        "/api/v1/storage/scan",
+        json={"device_id": dev_a, "volume_path": str(usb_b)},
+        headers=_headers(),
+    )
+    assert scan_resp.status_code == 403
+
+    quar_resp = client.post(
+        "/api/v1/quarantine",
+        json={"source_path": str(usb_b / "other.ps1"), "device_id": dev_a, "reason": "Cross-drive"},
+        headers=_headers(),
+    )
+    assert quar_resp.status_code == 403
+    assert (usb_b / "other.ps1").exists()
+
+
+def test_disconnected_uasp_unblock_uses_persisted_blocked_record(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from usb_analyzer.core.contracts import EnforcementResult, EnforcementStatus
+    from usb_analyzer.policy.engine import PolicyEngine
+    from usb_analyzer.policy.models import PolicyMode
+    from usb_analyzer.policy.store import WhitelistStore
+
+    class FakeBlocker:
+        def __init__(self) -> None:
+            self.enable_calls: list[str] = []
+
+        def disable_device_result(self, device_id: str) -> EnforcementResult:
+            return EnforcementResult(EnforcementStatus.BLOCKED_ACTIVE_PORT, "Disabled", device_id)
+
+        def enable_device_result(self, device_id: str) -> EnforcementResult:
+            self.enable_calls.append(device_id)
+            return EnforcementResult(EnforcementStatus.UNBLOCKED_ACTIVE_PORT, "Enabled", device_id)
+
+    blocker = FakeBlocker()
+    engine = PolicyEngine(store=WhitelistStore(tmp_path / "uasp_disconn.db"), blocker=blocker, mode=PolicyMode.ENFORCE)
+    engine.update_inventory(_inventory())
+    engine.block_threat(SCSI_NODE, "Malware on UASP drive", threat_type="storage_malware")
+
+    # Simulate physical disconnect / parent disabled so live inventory is now empty.
+    engine.update_inventory({})
+    monkeypatch.setattr(api_main, "get_connected_usb_devices", lambda rt=None: {})
+
+    unblock_res = engine.unblock_device_result(SCSI_NODE, reason="Operator cleared")
+    assert unblock_res.status == EnforcementStatus.UNBLOCKED_ACTIVE_PORT
+    assert blocker.enable_calls == [PARENT]
+    assert engine.blocked_device_records() == {}
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="NTFS directory junctions are Windows-only")
+def test_storage_scan_rejects_unmocked_real_junction_on_windows(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    usb = tmp_path / "usb_real"
+    usb.mkdir()
+    outside = tmp_path / "outside_target"
+    outside.mkdir()
+    (outside / "secret.bin").write_bytes(b"secret")
+    junc = usb / "nested_real_junc"
+    cmd_exe = Path(os.environ.get("SYSTEMROOT", r"C:\Windows")) / "System32" / "cmd.exe"
+    mk = subprocess.run(  # noqa: S603 - fixed local Windows cmd.exe mklink /J
+        [str(cmd_exe), "/c", "mklink", "/J", str(junc), str(outside)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if mk.returncode != 0:
+        pytest.skip(f"NTFS directory junctions unavailable: {mk.stderr or mk.stdout}")
+    try:
+        monkeypatch.setattr(api_main, "get_mounted_usb_volumes", lambda rt=None: [(PARENT, usb)])
+        resp = TestClient(api_main.app).post(
+            "/api/v1/storage/scan",
+            json={"volume_path": str(junc)},
+            headers=_headers(),
+        )
+        assert resp.status_code == 403
+        assert "reparse point" in resp.json()["detail"].lower()
+    finally:
+        if junc.exists():
+            junc.rmdir()

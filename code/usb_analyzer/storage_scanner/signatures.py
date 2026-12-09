@@ -148,9 +148,11 @@ rule Disguised_PE_Executable
         scan_window_offset == 0 and
         filesize >= 64 and
         uint16(0) == 0x5A4D and
-        (uint16(2) == 0 or uint32(0x3C) < filesize - 4 and uint32(uint32(0x3C)) == 0x00004550) and
+        uint32(0x3C) >= 64 and
+        uint32(0x3C) < filesize - 4 and
+        uint32(uint32(0x3C)) == 0x00004550 and
         filename matches /\.[A-Za-z0-9]+$/ and
-        not (filename matches /\.(exe|dll|sys|scr|com|efi|drv|ocx|cpl|mui)$/i)
+        not (filename matches /\.(exe|dll|sys|scr|com|efi|drv|ocx|cpl|mui|pyd|node|ax|winmd)$/i)
 }
 """
 
@@ -885,7 +887,9 @@ class SignatureEngine:
         read_error: BaseException | None = None
 
         def _flush() -> None:
-            nonlocal tail, pending_start, windows
+            nonlocal tail, pending_start, windows, file_is_pe
+            if file_is_pe is None:
+                file_is_pe = header_is_pe(bytes(header[:4096]))
             data = tail + bytes(pending)
             start = pending_start - len(tail)
             self._scan_window(
@@ -931,8 +935,6 @@ class SignatureEngine:
                 break
             if not chunk:
                 break
-            if file_is_pe is None:
-                file_is_pe = header_is_pe(chunk[:4096])
             sha.update(chunk)
             md5.update(chunk)
             entropy.update(chunk)
@@ -1278,16 +1280,26 @@ class SignatureEngine:
         if entries == 0xFFFF:
             loc = tail.rfind(b"PK\x06\x07", 0, pos)
             if loc >= 0:
-                zip64_off = struct.unpack_from("<Q", tail, loc + 8)[0]
+                if loc + 20 > len(tail):
+                    _append_unique(ctx.flags, FLAG_CORRUPT_CONTAINER)
+                    ctx.gap(f"{name}: corrupt ZIP64 end-of-central-directory locator")
+                    return False
                 try:
+                    zip64_off = struct.unpack_from("<Q", tail, loc + 8)[0]
                     handle.seek(zip64_off)
                     rec = handle.read(56)
                     handle.seek(0)
                     if rec[:4] == b"PK\x06\x06":
+                        if len(rec) < 48:
+                            _append_unique(ctx.flags, FLAG_CORRUPT_CONTAINER)
+                            ctx.gap(f"{name}: truncated ZIP64 end-of-central-directory record")
+                            return False
                         entries = struct.unpack_from("<Q", rec, 32)[0]
                         cd_size = struct.unpack_from("<Q", rec, 40)[0]
-                except OSError:
-                    pass
+                except (OSError, struct.error, ValueError, OverflowError) as exc:
+                    _append_unique(ctx.flags, FLAG_CORRUPT_CONTAINER)
+                    ctx.gap(f"{name}: corrupt ZIP64 locator/record ({type(exc).__name__})")
+                    return False
         if entries > ctx.limits.archive_max_central_directory_entries or cd_size > 64 * 1024 * 1024:
             _append_unique(ctx.flags, FLAG_ARCHIVE_LIMIT)
             ctx.gap(
@@ -1482,6 +1494,29 @@ class SignatureEngine:
                     ctx.gap(f"{name}: archive inspection stopped (cancelled / time budget)")
                     break
                 if ctx.budget <= 0:
+                    try:
+                        extra = tf.next()
+                    except _StreamStoppedError as exc:
+                        _append_unique(ctx.flags, FLAG_ARCHIVE_LIMIT)
+                        ctx.gap(f"{name}: archive inspection stopped ({exc})")
+                        break
+                    except _ArchiveBombError as exc:
+                        _append_unique(ctx.flags, FLAG_ZIP_BOMB)
+                        _append_unique(ctx.flags, FLAG_ARCHIVE_LIMIT)
+                        ctx.gap(f"{name}: {exc}")
+                        break
+                    except _ArchiveLimitError as exc:
+                        _append_unique(ctx.flags, FLAG_ARCHIVE_LIMIT)
+                        ctx.members_skipped += 1
+                        ctx.gap(f"{name}: {exc}")
+                        break
+                    except (tarfile.TarError, OSError, EOFError, zlib.error, lzma.LZMAError) as exc:
+                        _append_unique(ctx.flags, FLAG_CORRUPT_CONTAINER)
+                        ctx.gap(f"{name}: corrupt TAR after {headers} entries ({type(exc).__name__})")
+                        break
+                    _drop_parsed_tar_members(tf)
+                    if extra is None:
+                        break
                     _append_unique(ctx.flags, FLAG_ARCHIVE_LIMIT)
                     ctx.members_skipped += 1
                     ctx.gap(f"{name}: archive byte budget exhausted")

@@ -363,10 +363,13 @@ export function App() {
     [eventsPage, verdictFilter, searchTerm, eventTypeFilter],
   );
 
+  const rangeSeqRef = useRef(0);
+  const rangeAbortRef = useRef<AbortController | null>(null);
   const coreInFlightRef = useRef<Promise<void> | null>(null);
   const coreRerunRef = useRef(false);
 
   const runCoreRefresh = useCallback(async (targetRange: ActivityTimeRange) => {
+    const rangeSeqAtStart = rangeSeqRef.current;
     // Each endpoint settles independently: one failing call no longer discards the
     // others, and failures are surfaced instead of being rendered as empty data.
     const results = await Promise.allSettled([
@@ -399,7 +402,13 @@ export function App() {
     if (summaryRes.status === "fulfilled") setSummary(summaryRes.value);
     if (capsRes.status === "fulfilled") setCapabilities(capsRes.value);
     if (healthRes.status === "fulfilled") setHealth(healthRes.value);
-    if (analyticsRes.status === "fulfilled") setAnalytics(analyticsRes.value);
+    if (
+      analyticsRes.status === "fulfilled" &&
+      targetRange === activeRangeRef.current &&
+      rangeSeqAtStart === rangeSeqRef.current
+    ) {
+      setAnalytics(analyticsRes.value);
+    }
     if (storageRes.status === "fulfilled") {
       const scans = Array.isArray(storageRes.value.scans) ? storageRes.value.scans : [];
       latestStorageScansCountRef.current = scans.length;
@@ -1050,13 +1059,20 @@ export function App() {
       const res = await apiClient.verifyEventsIntegrity();
       setIntegrity(res);
       if (res.valid) {
+        const gapNote = res.anchored_gaps
+          ? ` (${res.anchored_gaps} anchored retention gap(s))`
+          : "";
         pushToast(
-          `SHA-256 event hash chain verified (${res.checked_count} event(s) intact).`,
+          `SHA-256 event hash chain verified (${res.checked_count} event(s) intact)${gapNote}.`,
           "safe",
         );
       } else {
+        const details: string[] = [];
+        if (res.first_broken_id) details.push(`first broken ${res.first_broken_id}`);
+        if (res.errors?.length) details.push(`${res.errors.length} error(s)`);
+        const detailSuffix = details.length ? ` (${details.join(", ")})` : "";
         pushToast(
-          `Event hash chain integrity warning: ${res.broken_ids.length} broken record(s)!`,
+          `Event hash chain integrity warning: ${res.broken_ids.length} broken record(s)${detailSuffix}!`,
           "danger",
         );
       }
@@ -1157,9 +1173,6 @@ export function App() {
         pushToast(`Download failed: ${formatApiError(err, "Report error")}`, "danger");
       });
   };
-
-  const rangeSeqRef = useRef(0);
-  const rangeAbortRef = useRef<AbortController | null>(null);
 
   useEffect(() => {
     return () => {

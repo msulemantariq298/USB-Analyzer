@@ -93,12 +93,11 @@ def analyze_serial_number(
     if cleaned_id.upper().startswith("USB/"):
         linux_parts = cleaned_id.split("/")
         if len(linux_parts) >= 4 and linux_parts[3].strip():
-            raw = linux_parts[3].strip()
-            return raw, is_synthesized_serial(raw), "linux_sysfs_serial"
+            # Linux sysfs `serial` is the hardware iSerial descriptor, never OS-synthesized.
+            return linux_parts[3].strip(), False, "linux_sysfs_serial"
         if explicit_serial and explicit_serial.strip():
-            raw = explicit_serial.strip()
-            return raw, is_synthesized_serial(raw), "explicit_serial"
-        return None, False, "none"
+            return explicit_serial.strip(), False, "explicit_serial"
+        return None, False, "linux_no_serial"
 
     parts = cleaned_id.split("\\")
     if len(parts) >= 3:
@@ -111,15 +110,19 @@ def analyze_serial_number(
             if len(amp_parts) == 2 and amp_parts[1].isdigit():
                 return amp_parts[0], False, "usbstor_lun_serial"
             if is_synthesized_serial(raw_serial):
-                if explicit_serial and explicit_serial.strip() and not is_synthesized_serial(explicit_serial):
+                if (
+                    explicit_serial
+                    and explicit_serial.strip()
+                    and not is_synthesized_serial(explicit_serial)
+                    and not is_placeholder_serial(explicit_serial)
+                ):
                     return explicit_serial.strip(), False, "explicit_parent_serial"
                 return raw_serial, True, "windows_location_synthesized"
             return raw_serial, False, "pnp_instance_serial"
         return raw_serial, False, "pnp_instance_serial"
 
     if explicit_serial and explicit_serial.strip():
-        raw = explicit_serial.strip()
-        return raw, is_synthesized_serial(raw), "explicit_serial"
+        return explicit_serial.strip(), False, "explicit_serial"
 
     return None, False, "none"
 
@@ -358,7 +361,7 @@ def extract_fingerprint(
     )
 
 
-def _is_placeholder_serial(serial: str | None) -> bool:
+def is_placeholder_serial(serial: str | None) -> bool:
     """Return True for empty, whitespace-only, or trivial zero/placeholder serial strings."""
     if not serial:
         return True
@@ -369,6 +372,9 @@ def _is_placeholder_serial(serial: str | None) -> bool:
     if not stripped_zeros:
         return True
     return cleaned.upper() in {"NONE", "NULL", "N/A", "NA", "UNKNOWN", "DEFAULT", "FFFFFFFF", "12345678"}
+
+
+_is_placeholder_serial = is_placeholder_serial
 
 
 def normalize_serial_for_comparison(serial: str | None) -> str:
@@ -414,14 +420,18 @@ def detect_spoofed_identity(
         return False, None, {}
 
     observed_serial = (fingerprint.serial_number or "").strip()
+    serial_source = (fingerprint.provenance or {}).get("serial_source")
     # Only skip spoofing checks for genuine Windows location-synthesized instance IDs
-    # (or genuinely absent serials marked synthesized by the OS). Never treat arbitrary
-    # 'port:', 'bus:', 'synthesized:', or '&' tokens as a free pass when a serial-bound
-    # trust entry exists for this VID:PID.
-    is_genuine_synthesized = fingerprint.serial_is_synthesized and (
-        not observed_serial or is_synthesized_serial(observed_serial)
+    # or genuine serial-less Linux sysfs nodes (3-part USB/<port>/VID&PID without iSerial).
+    # Never treat hardware iSerial descriptors (even crafted "6&1234567&0") as OS-synthesized.
+    os_synthesized_provenance = serial_source in (None, "", "windows_location_synthesized")
+    is_genuine_synthesized = (
+        fingerprint.serial_is_synthesized
+        and os_synthesized_provenance
+        and (not observed_serial or is_synthesized_serial(observed_serial))
     )
-    if is_genuine_synthesized:
+    is_genuine_linux_no_serial = serial_source == "linux_no_serial" and not observed_serial
+    if is_genuine_synthesized or is_genuine_linux_no_serial:
         return False, None, {}
 
     vid_upper = fingerprint.vendor_id.upper()

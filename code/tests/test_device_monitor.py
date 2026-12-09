@@ -474,9 +474,9 @@ def test_monitor_tracks_identical_usb_instances_independently_across_attach_deta
         ("device.connected", parent_a),
     ]
     assert scheduler.schedule.call_args_list == [
-        call(disk_a, "E:\\"),
-        call(disk_b, "F:\\"),
-        call(disk_a, "E:\\"),
+        call(parent_a, "E:\\"),
+        call(parent_b, "F:\\"),
+        call(parent_a, "E:\\"),
     ]
 
 

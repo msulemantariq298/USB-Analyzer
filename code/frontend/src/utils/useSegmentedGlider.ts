@@ -50,6 +50,9 @@ export function useSegmentedGlider(
     if (typeof ResizeObserver !== "undefined") {
       observer = new ResizeObserver(syncGlider);
       observer.observe(container);
+      for (const btn of container.querySelectorAll("button")) {
+        observer.observe(btn);
+      }
     }
 
     return () => {

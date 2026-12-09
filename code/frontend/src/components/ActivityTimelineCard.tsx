@@ -41,7 +41,7 @@ export function ActivityTimelineCard({
   const chartRef = useRef<Chart<"line", number[], string> | null>(null);
   const renderedRangeRef = useRef<ActivityTimeRange | null>(null);
   const hasRenderedDataRef = useRef(false);
-  const switcherRef = useRef<HTMLDivElement>(null);
+  const switcherRef = useRef<HTMLFieldSetElement>(null);
   const gliderRef = useRef<HTMLSpanElement>(null);
 
   useEffect(() => {
@@ -90,9 +90,7 @@ export function ActivityTimelineCard({
       options: {
         responsive: true,
         maintainAspectRatio: false,
-        animation: prefersReducedMotion()
-          ? { duration: 450, easing: "easeOutCubic" }
-          : { duration: 850, easing: "easeOutQuart" },
+        animation: prefersReducedMotion() ? false : { duration: 850, easing: "easeOutQuart" },
         scales: {
           x: {
             ticks: {
@@ -169,13 +167,14 @@ export function ActivityTimelineCard({
       !hasRenderedDataRef.current || renderedRangeRef.current !== analytics.range;
     chart.data.labels = analytics.labels;
 
-    if (isRangeTransition && analytics.data.length > 0) {
+    const reducedMotion = prefersReducedMotion();
+    if (!reducedMotion && isRangeTransition && analytics.data.length > 0) {
       dataset.data = analytics.data.map(() => 0);
       chart.update("none");
     }
 
     dataset.data = analytics.data;
-    chart.update();
+    chart.update(reducedMotion ? "none" : undefined);
     renderedRangeRef.current = analytics.range;
     hasRenderedDataRef.current = true;
   }, [analytics]);
@@ -190,11 +189,12 @@ export function ActivityTimelineCard({
           <p className="band-subtitle">USB event cadence &amp; threat spikes.</p>
         </div>
 
-        <div
+        <fieldset
           ref={switcherRef}
           className="time-range-switcher has-glider"
           aria-label="Analytics time range"
         >
+          <legend className="visually-hidden">Analytics time range</legend>
           <span ref={gliderRef} className="seg-glider" aria-hidden="true" />
           {RANGES.map((range) => (
             <button
@@ -208,7 +208,7 @@ export function ActivityTimelineCard({
               {range}
             </button>
           ))}
-        </div>
+        </fieldset>
       </div>
 
       <div className="analytics-card-body">

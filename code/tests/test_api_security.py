@@ -262,11 +262,20 @@ def test_sensitive_get_endpoints_require_auth(client: TestClient, path: str) -> 
 
 def test_csrf_missing_or_wrong_rejected_on_mutating_endpoint(client: TestClient) -> None:
     csrf = _browser_session(client)["csrf_token"]
+    payload = {"mode": "balanced"}
+    assert client.post(f"{API}/policy/mode", json=payload).status_code == 401
+    assert client.post(f"{API}/policy/mode", json=payload, headers={CSRF_HEADER_NAME: "0" * 64}).status_code == 401
+    ok = client.post(f"{API}/policy/mode", json=payload, headers={CSRF_HEADER_NAME: csrf})
+    assert ok.status_code == 200, ok.text
+
+
+def test_events_ingestion_rejects_browser_cookie_and_allows_api_token(client: TestClient) -> None:
+    csrf = _browser_session(client)["csrf_token"]
     event = {"device_id": "USB\\VID_1111&PID_2222\\A", "source": "test", "event_type": "device.connected"}
-    assert client.post(f"{API}/events", json=event).status_code == 401
-    assert client.post(f"{API}/events", json=event, headers={CSRF_HEADER_NAME: "0" * 64}).status_code == 401
-    ok = client.post(f"{API}/events", json=event, headers={CSRF_HEADER_NAME: csrf})
-    assert ok.status_code in (200, 201), ok.text
+    cookie_resp = client.post(f"{API}/events", json=event, headers={CSRF_HEADER_NAME: csrf})
+    assert cookie_resp.status_code == 403
+    token_resp = client.post(f"{API}/events", json=event, headers=_api_headers())
+    assert token_resp.status_code == 201, token_resp.text
 
 
 # ---------------------------------------------------------------------------
@@ -688,6 +697,49 @@ def test_token_cache_avoids_per_request_reload_and_reloads_after_rotation(
     assert len(calls) == baseline + 1
 
 
+def test_renewed_websocket_closes_and_revocations_persist_across_restart(
+    app_factory: Any,
+) -> None:
+    client_app = app_factory()
+    c = TestClient(client_app)
+    token_hdr = {"X-API-Token": load_api_token(client_app.state.runtime.settings)}
+    ticket = c.post(f"{API}/auth/launch-ticket", headers=token_hdr).json()["ticket"]
+    s1 = c.post(f"{API}/auth/session", json={"launch_ticket": ticket}, headers=TESTSERVER_ORIGIN).json()
+    s1_cookie = c.cookies[SESSION_COOKIE_NAME]
+
+    with c.websocket_connect(f"{API}/ws/telemetry", headers={"origin": "http://testserver"}) as ws1:
+        ws1.send_json({"type": "auth", "csrf_token": s1["csrf_token"]})
+        assert ws1.receive_json()["type"] == "connected"
+        # Renew S1 -> S2: pre-renewal S1 WebSocket must close with 4401 immediately
+        renewed = c.post(f"{API}/auth/session", headers=TESTSERVER_ORIGIN)
+        assert renewed.status_code == 200
+        with pytest.raises(WebSocketDisconnect) as exc_info:
+            ws1.receive_text()
+        assert exc_info.value.code == 4401
+
+    # Persisted revocation survives a fresh SessionRevocationStore pointing at the same data_dir
+    db_file = client_app.state.runtime.settings.data_dir / ".session_revocations.db"
+    reloaded = sec.SessionRevocationStore(db_path=db_file)
+    assert reloaded.is_revoked(_session_id(s1_cookie)) is True
+
+
+def test_unauthenticated_flood_does_not_rate_limit_valid_operator(client: TestClient) -> None:
+    api_main.app.state.runtime.rate_limiter.max_requests = 3
+    api_main.app.state.runtime.rate_limiter.reset()
+    api_main.app.state.runtime.auth_rate_limiter.reset()
+    # Unauthenticated flood hits auth.failed, never quarantine.create
+    for _ in range(10):
+        resp = client.post(f"{API}/quarantine", json={"source_path": "x", "device_id": "USB\\VID_1111&PID_2222\\1"})
+        assert resp.status_code == 401
+    # Valid operator is NOT locked out with 429
+    valid_resp = client.post(
+        f"{API}/quarantine",
+        json={"source_path": "C:\\nonexistent_file.bin", "device_id": "USB\\VID_1111&PID_2222\\1"},
+        headers=_api_headers(),
+    )
+    assert valid_resp.status_code != 429
+
+
 def test_ensure_api_token_is_concurrency_safe(tmp_path: Path) -> None:
     target = tmp_path / "tok" / ".api_token"
     workers = 12
@@ -786,3 +838,57 @@ def test_module_import_is_lazy_and_factory_works(tmp_path: Path) -> None:
     )
     assert proc.returncode == 0, proc.stderr
     assert proc.stdout.strip().endswith("ok")
+
+
+def test_websocket_closed_4401_on_logout_and_api_token_rotation(
+    client: TestClient, app_factory: Any
+) -> None:
+    csrf = _browser_session(client)["csrf_token"]
+    with client.websocket_connect(f"{API}/ws/telemetry", headers={"origin": "http://testserver"}) as ws:
+        ws.send_json({"type": "auth", "csrf_token": csrf})
+        assert ws.receive_json()["type"] == "connected"
+        logout_resp = client.post(
+            f"{API}/auth/logout",
+            headers={**TESTSERVER_ORIGIN, CSRF_HEADER_NAME: csrf},
+        )
+        assert logout_resp.status_code == 200
+        with pytest.raises(WebSocketDisconnect) as exc_info:
+            ws.receive_text()
+        assert exc_info.value.code == 4401
+
+    app = app_factory()
+    token_cli = TestClient(app)
+    token_path = app.state.runtime.settings.auth_token_path
+    old_token = load_api_token(app.state.runtime.settings)
+    with token_cli.websocket_connect(
+        f"{API}/ws/telemetry",
+        headers={"origin": "http://testserver", "X-API-Token": old_token},
+    ) as ws_tok:
+        assert ws_tok.receive_json()["type"] == "connected"
+        token_path.write_text("rotated-secret-token-value-12345", encoding="utf-8")
+        sec.clear_api_token_cache()
+        ws_tok.send_text("ping")
+        with pytest.raises(WebSocketDisconnect) as exc_tok:
+            while True:
+                ws_tok.receive_text()
+        assert exc_tok.value.code == 4401
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="System32 precedence check is Windows-only")
+def test_resolve_system32_executable_ignores_hijacked_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from usb_analyzer.core.win32_ctypes import resolve_system32_executable
+
+    fake_bin_dir = tmp_path / "hijack_path"
+    fake_bin_dir.mkdir()
+    spoofed = fake_bin_dir / "pnputil.exe"
+    spoofed.write_bytes(b"MZ")
+    monkeypatch.setenv("PATH", f"{fake_bin_dir};{os.environ.get('PATH', '')}")
+
+    resolved = resolve_system32_executable("pnputil.exe")
+    system_root = Path(os.environ.get("SYSTEMROOT", r"C:\Windows")).resolve()
+    assert resolved is not None
+    resolved_path = Path(resolved).resolve()
+    assert resolved_path != spoofed.resolve()
+    assert system_root in resolved_path.parents or resolved_path.parent == system_root / "System32"

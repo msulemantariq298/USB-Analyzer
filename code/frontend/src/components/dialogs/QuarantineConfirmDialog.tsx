@@ -35,7 +35,10 @@ export function describeQuarantineError(
 }
 
 /** Client-side pre-check only; the backend validates the directory per contract C5. */
-export function validateRestoreTargetDir(value: string): string | null {
+export function validateRestoreTargetDir(
+  value: string,
+  platformHint?: "windows" | "posix",
+): string | null {
   const trimmed = value.trim();
   if (!trimmed) return null;
   if (trimmed.includes("\0")) {
@@ -55,12 +58,29 @@ export function validateRestoreTargetDir(value: string): string | null {
   if (isWindowsDriveAbs && trimmed.includes("/") && trimmed.includes("\\")) {
     return "Restore directory must not mix forward and backslashes.";
   }
+  const runningOnWindows =
+    platformHint === "windows" ||
+    (platformHint === undefined &&
+      typeof navigator !== "undefined" &&
+      (/^win/i.test(navigator.platform ?? "") || /windows/i.test(navigator.userAgent ?? "")));
+  if (runningOnWindows && !isWindowsDriveAbs) {
+    return "Enter a local Windows drive directory path (for example E:\\Recovered).";
+  }
   const isPosixAbs = /^\/(?!\/)/.test(trimmed);
   if (!isWindowsDriveAbs && !isPosixAbs) {
     return "Enter a local absolute directory path (for example E:\\Recovered or /media/usb/recovered).";
   }
   if (/(^|[\\/])\.\.([\\/]|$)/.test(trimmed)) {
     return 'The destination path must not contain ".." segments.';
+  }
+  const segments = trimmed.split(/[\\/]/);
+  for (let i = 0; i < segments.length; i++) {
+    const seg = segments[i];
+    if (!seg) continue;
+    if (i === 0 && /^[a-zA-Z]:$/.test(seg)) continue;
+    if (seg.endsWith(".") || seg.endsWith(" ")) {
+      return "Restore directory segments must not end with a dot or trailing space.";
+    }
   }
   return null;
 }

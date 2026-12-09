@@ -87,6 +87,24 @@ try {
     $tasksDir = Join-Path $snapshot "tasks"
     $snapshottedTasks = @(Save-UATaskXmlSnapshots -DestinationDir $tasksDir -LogPath $LogPath)
     $tasksPresent = ($snapshottedTasks.Count -gt 0) -or (@(Get-UATaskNames | Where-Object { $null -ne (Get-ScheduledTask -TaskName $_ -ErrorAction SilentlyContinue) }).Count -gt 0)
+    $prevPolicyMode = $null
+    $prevApiHost = $null
+    $prevApiPort = $null
+    $prevRunAsSystem = $false
+    $prevTaskDataDir = $null
+    $apiTask = Get-ScheduledTask -TaskName "USBAnalyzerAPI" -ErrorAction SilentlyContinue
+    if ($null -ne $apiTask) {
+        if ($apiTask.Principal -and $apiTask.Principal.UserId -eq "NT AUTHORITY\SYSTEM") {
+            $prevRunAsSystem = $true
+        }
+        $taskArgs = ($apiTask.Actions | Select-Object -First 1).Arguments
+        if ($taskArgs) {
+            if ($taskArgs -match '-PolicyMode\s+"?([A-Za-z_]+)"?') { $prevPolicyMode = $Matches[1] }
+            if ($taskArgs -match '-ApiHost\s+"?([^\s"]+)"?') { $prevApiHost = $Matches[1] }
+            if ($taskArgs -match '-ApiPort\s+"?(\d+)"?') { $prevApiPort = [int]$Matches[1] }
+            if ($taskArgs -match '-DataDir\s+"([^"]+)"') { $prevTaskDataDir = $Matches[1] }
+        }
+    }
     Write-UALog -LogPath $LogPath -Message "[+] Code snapshot saved to $snapshot"
 
     # 5. Database backup (stdlib helper; independent of the code being replaced).
@@ -129,6 +147,11 @@ try {
     $state = [ordered]@{
         from_version   = $fromVersion
         data_dir       = $resolvedDataDir
+        task_data_dir  = $prevTaskDataDir
+        policy_mode    = $prevPolicyMode
+        api_host       = $prevApiHost
+        api_port       = $prevApiPort
+        run_as_system  = $prevRunAsSystem
         database_path  = $paths.DatabasePath
         backup_path    = $backupPath
         schema_before  = $schemaBefore

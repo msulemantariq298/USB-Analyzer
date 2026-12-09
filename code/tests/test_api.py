@@ -731,10 +731,22 @@ def test_quarantine_endpoints_lifecycle(tmp_path: Path, monkeypatch: pytest.Monk
     assert alt_resp.json()["status"] == "restored"
     assert (alt_vol / "payload.ps1").is_file()
 
-    # Re-isolate & delete
+    # Cross-device quarantine using dev_id on alt_vol (owned by QVOL_ALT) must be refused (403)
+    cross_resp = client.post(
+        "/api/v1/quarantine",
+        json={"source_path": str(alt_vol / "payload.ps1"), "device_id": dev_id, "reason": "Wrong owner"},
+        headers=headers,
+    )
+    assert cross_resp.status_code == 403
+
+    # Re-isolate under alt_vol's actual owner & delete
     q_resp2 = client.post(
         "/api/v1/quarantine",
-        json={"source_path": str(alt_vol / "payload.ps1"), "device_id": dev_id, "reason": "Confirmed threat"},
+        json={
+            "source_path": str(alt_vol / "payload.ps1"),
+            "device_id": "USBSTOR\\DISK&VEN_TEST\\QVOL_ALT",
+            "reason": "Confirmed threat",
+        },
         headers=headers,
     )
     assert q_resp2.status_code == 201

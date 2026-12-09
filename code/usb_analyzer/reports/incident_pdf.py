@@ -713,6 +713,17 @@ def _draw_paginated_table(
         chunk_idx += 1
 
 
+def _pdf_block_verdict_label(enforcement_status: str | None, blocked_flag: Any = None) -> str:
+    """Return an honest PDF verdict badge label grounded in enforcement evidence."""
+    if enforcement_status == "blocked_active_port" or (
+        enforcement_status is None and blocked_flag is True
+    ):
+        return "BLOCKED"
+    if enforcement_status == "detection_only":
+        return "DETECT ONLY"
+    return "UNVERIFIED"
+
+
 def _summarize_block_kpi(devices: list[DeviceReportState]) -> tuple[str, str]:
     """Return truthful KPI (label, footer) for blocked/flagged devices without overclaiming isolation."""
     blocked_devs = [d for d in devices if d.verdict == "BLOCKED"]
@@ -921,10 +932,23 @@ def generate_incident_pdf(
 
     legend_x = split_x + 82.0
     legend_right = _MARGIN_X + _CONTENT_W - 12.0
+    blocked_legend_label = (
+        "Detection Only"
+        if (
+            summary.blocked_devices > 0
+            and block_kpi_label == "BLOCK REQUESTS"
+            and all(
+                d.enforcement_status == "detection_only"
+                for d in summary.devices
+                if d.verdict == "BLOCKED"
+            )
+        )
+        else ("Block Requests" if (summary.blocked_devices > 0 and block_kpi_label == "BLOCK REQUESTS") else "Blocked")
+    )
     legend_rows = [
         ("Safe", C_SAFE, summary.safe_devices),
         ("Warnings", C_WARN, summary.warning_devices),
-        ("Blocked", C_DANGER, summary.blocked_devices),
+        (blocked_legend_label, C_DANGER, summary.blocked_devices),
     ]
     for li, (l_name, l_rgb, l_count) in enumerate(legend_rows):
         ly = ah_bot + 54.0 - li * 16.0
@@ -950,12 +974,21 @@ def generate_incident_pdf(
         sn_disp = d.serial_number[:12] + ("..." if len(d.serial_number) > 12 else "")
         id_line = f"VID: {d.vendor_id} | PID: {d.product_id} | SN: {sn_disp}"
         row_h = max(28.0, 10.0 + max(len(reason_lines), len(action_lines)) * 9.5)
-        v_style = "danger" if d.verdict == "BLOCKED" else ("warning" if d.verdict == "CONTAINED" else "safe")
+        badge_verdict = (
+            _pdf_block_verdict_label(d.enforcement_status)
+            if d.verdict == "BLOCKED"
+            else d.verdict
+        )
+        v_style = (
+            "warning"
+            if d.verdict == "BLOCKED" and d.enforcement_status == "detection_only"
+            else ("danger" if d.verdict == "BLOCKED" else ("warning" if d.verdict == "CONTAINED" else "safe"))
+        )
 
         def _make_dev_drawer(
             _n: str = name_txt,
             _id: str = id_line,
-            _v: str = d.verdict,
+            _v: str = badge_verdict,
             _vs: str = v_style,
             _rl: list[str] = reason_lines,
             _al: list[str] = action_lines,
@@ -1155,12 +1188,24 @@ def generate_incident_pdf(
         summary_str = f"{dev_name} - {reason}"
         sum_lines = wrap_text(summary_str, 268.0, font="F1", size=7.1, max_lines=2)
         row_h = max(21.0, 7.0 + len(sum_lines) * 9.0)
-        v_style = "danger" if verdict == "BLOCKED" else ("warning" if verdict == "CONTAINED" else "safe")
+        ev_det = ev.details or {}
+        ev_enf = ev_det.get("enforcement_status")
+        ev_enf_str = str(ev_enf).strip() if isinstance(ev_enf, str) and ev_enf.strip() else None
+        badge_verdict = (
+            _pdf_block_verdict_label(ev_enf_str, ev_det.get("blocked"))
+            if verdict == "BLOCKED"
+            else verdict
+        )
+        v_style = (
+            "warning"
+            if verdict == "BLOCKED" and ev_enf_str == "detection_only"
+            else ("danger" if verdict == "BLOCKED" else ("warning" if verdict == "CONTAINED" else "safe"))
+        )
 
         def _make_ev_drawer(
             _tm: str = ev_time,
             _et: str = ev.event_type[:22],
-            _vd: str = verdict,
+            _vd: str = badge_verdict,
             _vs: str = v_style,
             _sl: list[str] = sum_lines,
         ) -> Callable[[float], None]:

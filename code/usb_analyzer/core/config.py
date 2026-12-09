@@ -91,9 +91,10 @@ def _resolve_env_files() -> tuple[str, ...]:
         candidates.append((repo_root / ".env").resolve())
         candidates.append((repo_root / "code" / ".env").resolve())
     candidates.append((_get_os_app_data_dir() / ".env").resolve())
-    cwd_env = Path(".env").resolve()
-    if cwd_env not in candidates:
-        candidates.append(cwd_env)
+    if os.environ.get("USB_ANALYZER_LOAD_CWD_ENV", "").strip() == "1":
+        cwd_env = Path(".env").resolve()
+        if cwd_env not in candidates:
+            candidates.append(cwd_env)
     return tuple(str(path) for path in candidates)
 
 
@@ -383,10 +384,11 @@ def restrict_path_permissions(path: Path, *, is_dir: bool = False) -> None:
     except ImportError:
         pass
 
-    import shutil
     import subprocess
 
-    icacls_exe = shutil.which("icacls") or str(
+    from usb_analyzer.core.win32_ctypes import resolve_system32_executable
+
+    icacls_exe = resolve_system32_executable("icacls") or str(
         Path(os.environ.get("SYSTEMROOT", r"C:\Windows")) / "System32" / "icacls.exe"
     )
     if not Path(icacls_exe).is_file():

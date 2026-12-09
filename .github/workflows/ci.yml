@@ -220,8 +220,9 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          rm -rf build ../dist/ci-wheel
           uv build --wheel --out-dir ../dist/ci-wheel
-          uv run --frozen python -c "import zipfile; from pathlib import Path; wheels = list(Path('../dist/ci-wheel').glob('usb_analyzer-*.whl')); assert len(wheels) == 1, f'Expected 1 wheel, got {wheels}'; zf = zipfile.ZipFile(wheels[0]); names = set(zf.namelist()); zf.close(); assert 'usb_analyzer/api/static/dist/index.html' in names; assert 'usb_analyzer/storage_scanner/rules/usb_malware.yar' in names; print(f'Verified wheel contents ({len(names)} files): {wheels[0].name}')"
+          uv run --frozen python -c "import zipfile; from pathlib import Path; wheels = list(Path('../dist/ci-wheel').glob('usb_analyzer-*.whl')); assert len(wheels) == 1, f'Expected 1 wheel, got {wheels}'; zf = zipfile.ZipFile(wheels[0]); names = set(zf.namelist()); zf.close(); assert 'usb_analyzer/api/static/dist/index.html' in names; assert 'usb_analyzer/storage_scanner/rules/usb_malware.yar' in names; wheel_dist = sorted(n.removeprefix('usb_analyzer/api/static/dist/') for n in names if n.startswith('usb_analyzer/api/static/dist/')); disk_dist = sorted(p.relative_to('usb_analyzer/api/static/dist').as_posix() for p in Path('usb_analyzer/api/static/dist').rglob('*') if p.is_file()); assert wheel_dist == disk_dist, f'Wheel dist mismatch! Extra={set(wheel_dist)-set(disk_dist)}, Missing={set(disk_dist)-set(wheel_dist)}'; print(f'Verified wheel contents ({len(names)} files, {len(wheel_dist)} dist assets): {wheels[0].name}')"
           WHEEL_PATH="$(cd ../dist/ci-wheel && pwd)/$(ls ../dist/ci-wheel/usb_analyzer-*.whl | xargs -n1 basename)"
           SMOKE_DIR="${RUNNER_TEMP:-/tmp}/wheel-smoke"
           rm -rf "$SMOKE_DIR"

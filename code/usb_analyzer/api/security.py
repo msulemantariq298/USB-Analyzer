@@ -34,6 +34,7 @@ import json
 import os
 import re
 import secrets
+import sqlite3
 import threading
 import time
 import urllib.parse
@@ -340,7 +341,7 @@ def build_content_security_policy(script_hashes: Iterable[str] = ()) -> str:
         "style-src 'self' 'unsafe-inline'",
         "img-src 'self' data:",
         "font-src 'self' data:",
-        "connect-src 'self' ws://127.0.0.1:* ws://localhost:*",
+        "connect-src 'self' ws://127.0.0.1:* ws://localhost:* ws://[::1]:*",
         "object-src 'none'",
         "frame-ancestors 'none'",
         "base-uri 'none'",
@@ -454,16 +455,54 @@ def create_session_tokens(settings: Settings) -> tuple[str, str]:
 
 
 class SessionRevocationStore:
-    """Thread-safe in-memory revocation registry for logged-out or rotated session ids."""
+    """Thread-safe revocation registry for logged-out or rotated session ids.
 
-    def __init__(self) -> None:
+    When ``db_path`` is supplied, revocations are persisted in SQLite so logged-out and
+    rotated session cookies remain revoked across API restarts, bounded to ``max_entries``.
+    """
+
+    def __init__(self, db_path: Path | str | None = None, *, max_entries: int = 4096) -> None:
+        self._db_path = Path(db_path) if db_path is not None else None
+        self._max_entries = max(64, int(max_entries))
         self._revoked: dict[str, float] = {}
         self._lock = threading.Lock()
+        if self._db_path is not None:
+            self._init_and_load_db()
+
+    def _connect(self) -> sqlite3.Connection:
+        assert self._db_path is not None
+        conn = sqlite3.connect(self._db_path, timeout=10.0)
+        conn.execute("PRAGMA journal_mode = WAL")
+        conn.execute("PRAGMA synchronous = NORMAL")
+        return conn
+
+    def _init_and_load_db(self) -> None:
+        assert self._db_path is not None
+        self._db_path.parent.mkdir(parents=True, exist_ok=True)
+        now = time.time()
+        with contextlib.closing(self._connect()) as conn:
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS revoked_sessions "
+                "(session_id TEXT PRIMARY KEY, expires_at REAL NOT NULL)"
+            )
+            conn.execute("DELETE FROM revoked_sessions WHERE expires_at <= ?", (now,))
+            rows = conn.execute(
+                "SELECT session_id, expires_at FROM revoked_sessions WHERE expires_at > ? "
+                "ORDER BY expires_at DESC LIMIT ?",
+                (now, self._max_entries),
+            ).fetchall()
+            conn.commit()
+        with self._lock:
+            self._revoked = {str(sid): float(exp) for sid, exp in rows}
 
     def _prune_locked(self, now: float) -> None:
         expired = [sid for sid, exp in self._revoked.items() if exp <= now]
         for sid in expired:
             self._revoked.pop(sid, None)
+        if len(self._revoked) > self._max_entries:
+            overflow = len(self._revoked) - self._max_entries
+            for sid, _ in sorted(self._revoked.items(), key=lambda kv: kv[1])[:overflow]:
+                self._revoked.pop(sid, None)
 
     def revoke(self, session_id: str, expires_at: float | int) -> None:
         """Record ``session_id`` as revoked until ``expires_at`` (epoch seconds)."""
@@ -475,6 +514,18 @@ class SessionRevocationStore:
             self._prune_locked(now)
             if exp > now:
                 self._revoked[session_id] = exp
+                self._prune_locked(now)
+        if self._db_path is not None and exp > now:
+            try:
+                with contextlib.closing(self._connect()) as conn:
+                    conn.execute(
+                        "INSERT OR REPLACE INTO revoked_sessions (session_id, expires_at) VALUES (?, ?)",
+                        (session_id, exp),
+                    )
+                    conn.execute("DELETE FROM revoked_sessions WHERE expires_at <= ?", (now,))
+                    conn.commit()
+            except sqlite3.Error:
+                pass
 
     def is_revoked(self, session_id: str) -> bool:
         """Return True if ``session_id`` has been revoked and has not yet expired."""
@@ -483,12 +534,33 @@ class SessionRevocationStore:
         now = time.time()
         with self._lock:
             self._prune_locked(now)
-            return session_id in self._revoked
+            if session_id in self._revoked:
+                return True
+        if self._db_path is not None:
+            try:
+                with contextlib.closing(self._connect()) as conn:
+                    row = conn.execute(
+                        "SELECT expires_at FROM revoked_sessions WHERE session_id = ? AND expires_at > ?",
+                        (session_id, now),
+                    ).fetchone()
+                if row is not None:
+                    with self._lock:
+                        self._revoked[session_id] = float(row[0])
+                        self._prune_locked(now)
+                    return True
+            except sqlite3.Error:
+                pass
+        return False
 
     def clear(self) -> None:
         """Clear all recorded revocations."""
         with self._lock:
             self._revoked.clear()
+        if self._db_path is not None:
+            with contextlib.suppress(sqlite3.Error):
+                with contextlib.closing(self._connect()) as conn:
+                    conn.execute("DELETE FROM revoked_sessions")
+                    conn.commit()
 
     def __len__(self) -> int:
         now = time.time()
@@ -814,17 +886,31 @@ async def close_websocket_at_session_expiry(websocket: WebSocket, expires_at: in
 
 
 class SlidingWindowRateLimiter:
-    """Thread-safe per-bucket sliding window rate limiter for destructive/scan/auth endpoints."""
+    """Thread-safe bounded per-bucket sliding window rate limiter for destructive/scan/auth endpoints."""
 
-    def __init__(self, *, max_requests: int = 60, window_seconds: float = 60.0) -> None:
+    def __init__(self, *, max_requests: int = 60, window_seconds: float = 60.0, max_buckets: int = 2048) -> None:
         if max_requests < 1:
             raise ValueError("max_requests must be at least 1")
         if window_seconds <= 0:
             raise ValueError("window_seconds must be positive")
         self.max_requests = max_requests
         self.window_seconds = window_seconds
+        self.max_buckets = max(64, int(max_buckets))
         self._buckets: dict[tuple[str, str], deque[float]] = defaultdict(deque)
         self._lock = threading.Lock()
+
+    def _prune_buckets_locked(self, cutoff: float) -> None:
+        stale = [
+            bkey
+            for bkey, q in self._buckets.items()
+            if not q or q[-1] <= cutoff
+        ]
+        for bkey in stale:
+            self._buckets.pop(bkey, None)
+        if len(self._buckets) > self.max_buckets:
+            overflow = len(self._buckets) - self.max_buckets
+            for bkey, _ in sorted(self._buckets.items(), key=lambda kv: kv[1][-1] if kv[1] else 0.0)[:overflow]:
+                self._buckets.pop(bkey, None)
 
     def check(self, bucket: str, client_key: str) -> None:
         now = time.monotonic()
@@ -832,6 +918,8 @@ class SlidingWindowRateLimiter:
         key = (bucket, client_key)
 
         with self._lock:
+            if len(self._buckets) >= self.max_buckets:
+                self._prune_buckets_locked(cutoff)
             entries = self._buckets[key]
             while entries and entries[0] <= cutoff:
                 entries.popleft()

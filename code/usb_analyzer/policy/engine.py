@@ -1334,7 +1334,7 @@ class PolicyEngine:
             rec_alts = [
                 str(a).strip() for a in (record.get("alternate_device_ids") or ()) if isinstance(a, str) and a.strip()
             ]
-            rec_group = _dedup_device_ids([rec_dev, rec_canon, *rec_alts])
+            rec_group = _dedup_device_ids([rec_canon, rec_dev, *rec_alts])
             if any(item.casefold() in seeds_cf for item in rec_group):
                 linked.extend(rec_group)
         return _dedup_device_ids(linked)
@@ -1347,10 +1347,21 @@ class PolicyEngine:
         alternate_device_ids: Iterable[str] = (),
     ) -> EnforcementResult:
         """Re-enable a contained device at the OS port and update the shared blocked set."""
+        pre_linked = self._linked_blocked_ids([device_id, *alternate_device_ids])
         target_id, merged_alts = self._resolve_target_and_alternates(
             device_id,
-            alternate_device_ids=alternate_device_ids,
+            alternate_device_ids=[*alternate_device_ids, *pre_linked],
         )
+        if not is_enforceable_usb_device_id(target_id):
+            fallback_target = next(
+                (cid for cid in pre_linked if is_enforceable_usb_device_id(cid)),
+                None,
+            )
+            if fallback_target:
+                merged_alts = _dedup_device_ids(
+                    [c for c in [target_id, device_id, *merged_alts, *pre_linked] if c.casefold() != fallback_target.casefold()]
+                )
+                target_id = fallback_target
         linked = self._linked_blocked_ids([target_id, device_id, *merged_alts])
         result = self._call_blocker(target_id, unblock=True)
         if result.status == EnforcementStatus.UNBLOCKED_ACTIVE_PORT:

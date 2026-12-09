@@ -139,6 +139,23 @@ _WIN_NT_UNC_PREFIX = "\\??\\UNC\\"
 _DRIVE_REMOVABLE = 2
 _VOLUME_GUID_RE = re.compile(r"^\\\\\?\\Volume\{[0-9a-fA-F-]+\}\\$")
 _VOLUME_GUID_PREFIX_RE = re.compile(r"^\\\\\?\\Volume\{[0-9a-fA-F-]+\}\\", re.IGNORECASE)
+_WINDOWS_RESERVED_DEVICE_STEMS = frozenset(
+    {"CON", "PRN", "AUX", "NUL", *(f"COM{i}" for i in range(1, 10)), *(f"LPT{i}" for i in range(1, 10))}
+)
+_POSIX_SYSTEM_SYMLINK_ANCESTORS = frozenset(
+    {
+        Path("/var"),
+        Path("/tmp"),
+        Path("/var/tmp"),
+        Path("/var/run"),
+        Path("/run"),
+        Path("/bin"),
+        Path("/sbin"),
+        Path("/lib"),
+        Path("/lib64"),
+        Path("/etc"),
+    }
+)
 
 
 def _strip_win_namespace_prefix(text: str) -> str:
@@ -181,6 +198,27 @@ def _is_drive_relative_windows_path(text: str) -> bool:
     except (TypeError, ValueError):
         return False
     return bool(parsed.drive and not parsed.root)
+
+
+def _windows_unsafe_segment_reason(raw_text: str, parsed: Path) -> str | None:
+    """Detect Windows ADS ``:``, DOS reserved device stems, and trailing space/dot segments."""
+    if os.name != "nt":
+        return None
+    body = raw_text
+    if len(body) >= 2 and body[0].isalpha() and body[1] == ":":
+        body = body[2:]
+    if ":" in body:
+        return "NTFS Alternate Data Stream ':' syntax is forbidden"
+    skip_parts = {parsed.drive + "\\", parsed.drive, "\\", "/"}
+    for part in parsed.parts:
+        if not part or part in skip_parts:
+            continue
+        if part.endswith((" ", ".")):
+            return "Path contains a trailing space or dot segment"
+        stem = part.split(".", 1)[0].strip().upper()
+        if stem in _WINDOWS_RESERVED_DEVICE_STEMS:
+            return f"Path contains reserved Windows device name '{part}'"
+    return None
 
 
 def _get_volume_name_for_mount_point(path: Path) -> str | None:
@@ -257,13 +295,15 @@ def _has_reparse_point_component(
     """Return True if ``path`` or any ancestor (down to ``stop_root`` if given) is a disallowed reparse point."""
     cur = path
     while True:
-        try:
-            if _is_disallowed_reparse_point(cur, allow_removable_mount_points=allow_removable_mount_points):
+        skip_posix_sys = os.name != "nt" and stop_root is None and cur in _POSIX_SYSTEM_SYMLINK_ANCESTORS
+        if not skip_posix_sys:
+            try:
+                if _is_disallowed_reparse_point(cur, allow_removable_mount_points=allow_removable_mount_points):
+                    return True
+            except FileNotFoundError:
+                pass
+            except OSError:
                 return True
-        except FileNotFoundError:
-            pass
-        except OSError:
-            return True
         if stop_root is not None:
             try:
                 if cur.exists() and _resolve_mount_safe(cur) == stop_root:
@@ -460,9 +500,7 @@ class QuarantineVault:
             return None
         if raw.suffix != ".quar" or raw.name == ".quar":
             return None
-        if os.name == "nt" and any(
-            p.endswith((" ", ".")) for p in raw.parts if p not in {raw.drive + "\\", "\\"}
-        ):
+        if _windows_unsafe_segment_reason(normalized, raw) is not None:
             return None
         try:
             if _is_reparse_point(self.quarantine_dir):
@@ -503,9 +541,7 @@ class QuarantineVault:
             return None
         if ".." in target.parts or not target.is_absolute():
             return None
-        if os.name == "nt" and any(
-            p.endswith((" ", ".")) for p in target.parts if p not in {target.drive + "\\", "\\"}
-        ):
+        if _windows_unsafe_segment_reason(normalized, target) is not None:
             return None
         if self._is_protected(target) or self._is_protected(target.parent):
             return None
@@ -608,10 +644,26 @@ class QuarantineVault:
         except FileExistsError:
             raise
         except OSError:
-            # Filesystems without hard links (FAT/exFAT USB media): check-then-rename.
-            if target.exists() or target.is_symlink():
-                raise FileExistsError(errno.EEXIST, "Refusing to overwrite existing target file", str(target)) from None
-            os.rename(tmp, target)
+            # Filesystems without hard links (FAT/exFAT USB media): exclusive atomic creation
+            # via O_CREAT|O_EXCL so an existing file or symlink can never be clobbered.
+            flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+            if hasattr(os, "O_NOFOLLOW"):
+                flags |= os.O_NOFOLLOW
+            dst_fd = os.open(target, flags, 0o600)
+            try:
+                with os.fdopen(dst_fd, "wb") as dst_fh, open(tmp, "rb") as src_fh:
+                    while True:
+                        chunk = src_fh.read(_COPY_CHUNK_SIZE)
+                        if not chunk:
+                            break
+                        dst_fh.write(chunk)
+                    dst_fh.flush()
+                    os.fsync(dst_fh.fileno())
+            except BaseException:
+                with suppress(OSError):
+                    target.unlink(missing_ok=True)
+                raise
+            tmp.unlink(missing_ok=True)
             return
         tmp.unlink(missing_ok=True)
 
@@ -930,6 +982,9 @@ class QuarantineVault:
         raw_input = Path(source_path)
         if ".." in raw_input.parts:
             raise ValueError(f"Path traversal sequence '..' rejected: {source_path}")
+        unsafe_reason = _windows_unsafe_segment_reason(raw_str, raw_input)
+        if unsafe_reason is not None:
+            raise ValueError(f"Unsafe source path ({unsafe_reason}): {source_path}")
         raw_src = Path(os.path.abspath(raw_input))
 
         src_lstat = raw_src.lstat()  # raises FileNotFoundError if absent
@@ -1136,11 +1191,10 @@ class QuarantineVault:
         raw = Path(target_dir)
         if ".." in raw.parts:
             raise ValueError(f"Unsafe alternate restore directory: {target_dir}")
-        if os.name == "nt" and any(
-            p.endswith((" ", ".")) for p in raw.parts if p not in {raw.drive + "\\", "\\"}
-        ):
+        unsafe_reason = _windows_unsafe_segment_reason(raw_str, raw)
+        if unsafe_reason is not None:
             raise RestoreTargetError(
-                "Restore directory path contains a trailing space or dot segment",
+                f"Restore directory rejected: {unsafe_reason}",
                 code="invalid_target_dir",
             )
         if not raw.is_absolute():
@@ -1276,6 +1330,9 @@ class QuarantineVault:
 
         if ".." in target.parts:
             raise ValueError(f"Unsafe restore target path: {target}")
+        unsafe_target_reason = _windows_unsafe_segment_reason(str(target), target)
+        if unsafe_target_reason is not None:
+            raise ValueError(f"Unsafe restore target path ({unsafe_target_reason}): {target}")
         if target.exists() or target.is_symlink():
             raise FileExistsError(f"Refusing to overwrite existing target file: {target}")
         if self._is_protected(target, protected_extra) or self._is_protected(target.resolve(strict=False), protected_extra):

@@ -285,7 +285,7 @@ def _summarize_single_device(device_id: str, ev_list: list[DeviceEvent]) -> Devi
         or bool(
             latest_decision
             and latest_decision.event_type == "device.blocked"
-            and (latest_decision.details or {}).get("blocked") is not False
+            and (latest_decision.details or {}).get("blocked") is True
         )
     )
     is_warning = (not is_allowed) and (not is_blocked) and (not storage_cleared) and (

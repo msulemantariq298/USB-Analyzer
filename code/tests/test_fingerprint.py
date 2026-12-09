@@ -477,3 +477,73 @@ def test_spoof_detection_rejects_fake_synthesized_prefixes_and_arbitrary_ampersa
     is_spoofed, _, details = detect_spoofed_identity(crafted_fp, [trusted])
     assert is_spoofed is True
     assert details["evidence"] == ["vid_pid_matches_serial_bound_entry", "serial_not_registered_for_vid_pid"]
+
+
+def test_crafted_iserial_and_linux_nosn_and_balanced_twin_safety(tmp_path: Path) -> None:
+    trusted = WhitelistEntry(
+        name="Trusted Kingston",
+        vendor_id="0951",
+        product_id="1666",
+        serial_number="SN_REAL_001",
+    )
+
+    # Crafted Linux iSerial matching Windows PnP pattern must NOT be marked synthesized or bypass spoof check.
+    crafted_linux_fp = extract_fingerprint(
+        device_id="USB/1-1/VID_0951&PID_1666/6&1234567&0",
+        pnp_class="Mass Storage",
+    )
+    assert crafted_linux_fp.serial_is_synthesized is False
+    assert crafted_linux_fp.provenance["serial_source"] == "linux_sysfs_serial"
+    assert detect_spoofed_identity(crafted_linux_fp, [trusted])[0] is True
+
+    crafted_explicit_fp = extract_fingerprint(
+        device_id=r"USB\VID_0951&PID_1666",
+        explicit_serial="6&1234567&0",
+    )
+    assert crafted_explicit_fp.serial_is_synthesized is False
+    assert detect_spoofed_identity(crafted_explicit_fp, [trusted])[0] is True
+
+    # Linux 3-part serial-less device must not trigger false spoof alerts.
+    linux_nosn_fp = extract_fingerprint(device_id="USB/1-1/VID_0951&PID_1666", pnp_class="Mass Storage")
+    assert linux_nosn_fp.serial_number is None
+    assert linux_nosn_fp.provenance["serial_source"] == "linux_no_serial"
+    assert detect_spoofed_identity(linux_nosn_fp, [trusted])[0] is False
+
+    # WhitelistEntry.matches handles space/underscore equivalence across OS sources without stripping USB serials.
+    spaced_entry = WhitelistEntry(name="Spaced", vendor_id="0951", product_id="1666", serial_number="ABC 123")
+    assert spaced_entry.matches(
+        vendor_id="0951",
+        product_id="1666",
+        serial_number="ABC_123",
+        device_id=r"USB\VID_0951&PID_1666\ABC_123",
+    )
+    amp_entry = WhitelistEntry(name="AmpSerial", vendor_id="0951", product_id="1666", serial_number="AB")
+    assert not amp_entry.matches(
+        vendor_id="0951",
+        product_id="1666",
+        serial_number="AB&1",
+        device_id=r"USB\VID_0951&PID_1666\AB&1",
+    )
+
+    # In BALANCED mode, an unwhitelisted twin peripheral must NOT trigger a CRITICAL spoof block.
+    store = WhitelistStore(tmp_path / "bal_twin.db")
+    store.add(trusted)
+    blocker = MockDeviceBlocker()
+    engine = PolicyEngine(store=store, blocker=blocker, mode=PolicyMode.BALANCED)
+    twin_dev = UsbDevice(
+        device_id=r"USB\VID_0951&PID_1666\SN_TWIN_002",
+        name="Kingston DataTraveler",
+        device_type="USB Storage Drive",
+    )
+    sink = FakeSink()
+    _run_one_cycle(
+        DeviceMonitor(
+            FakeProvider([{}, {twin_dev.device_id: twin_dev}]),
+            sink,
+            interval_seconds=0.01,
+            policy_engine=engine,
+        )
+    )
+    assert twin_dev.device_id not in blocker.blocked_devices
+    assert all(e.event_type != "device.spoofed_identity" for e in sink.events)
+    assert any(e.event_type == "policy.allowed" for e in sink.events)

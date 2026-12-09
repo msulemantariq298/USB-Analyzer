@@ -843,7 +843,7 @@ def is_high_risk_finding(
         return False
     if any(f in HIGH_RISK_HEURISTIC_FLAGS for f in flags):
         return True
-    if risk_score >= 70:
+    if risk_score >= 75:
         return True
     index = _match_index(yara_matches)
     for flag in flags:

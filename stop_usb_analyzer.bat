@@ -11,13 +11,23 @@ if /i "%USB_ANALYZER_LAYOUT_DATA%"=="localappdata" if not defined USB_ANALYZER_D
 if /i "%USB_ANALYZER_LAYOUT_DATA%"=="explicit" if not defined USB_ANALYZER_DATA_DIR set "USB_ANALYZER_DATA_DIR=%USB_ANALYZER_LAYOUT_DATA_DIR%"
 if defined USB_ANALYZER_LAYOUT_MODE set "PYTHONDONTWRITEBYTECODE=1"
 
-rem 1. Locate Python virtual environment (prefer code\.venv, fall back to root venv or .venv)
+if defined PYTHONPATH goto :pythonpath_append
+set "PYTHONPATH=%UA_ROOT%code"
+goto :pythonpath_done
+:pythonpath_append
+set "PYTHONPATH=%UA_ROOT%code;%PYTHONPATH%"
+:pythonpath_done
+
+rem 1. Locate a healthy 64-bit Python 3.11+ venv with dependencies installed (prefer code\.venv, then root venv or .venv)
 set "PYTHON_EXE="
-if exist "%UA_ROOT%code\.venv\Scripts\python.exe" set "PYTHON_EXE=%UA_ROOT%code\.venv\Scripts\python.exe"
-if not defined PYTHON_EXE if exist "%UA_ROOT%venv\Scripts\python.exe" set "PYTHON_EXE=%UA_ROOT%venv\Scripts\python.exe"
-if not defined PYTHON_EXE if exist "%UA_ROOT%.venv\Scripts\python.exe" set "PYTHON_EXE=%UA_ROOT%.venv\Scripts\python.exe"
+for %%D in ("%UA_ROOT%code\.venv\Scripts\python.exe" "%UA_ROOT%venv\Scripts\python.exe" "%UA_ROOT%.venv\Scripts\python.exe") do (
+    if not defined PYTHON_EXE if exist "%%~fD" (
+        "%%~fD" -c "import sys, struct, httpx, fastapi, yara_x, psutil, usb_analyzer.service; sys.exit(0 if sys.version_info >= (3, 11) and struct.calcsize('P') == 8 else 1)" >nul 2>&1
+        if not errorlevel 1 set "PYTHON_EXE=%%~fD"
+    )
+)
 if defined PYTHON_EXE goto :have_python
-echo [ERROR] Python virtual environment not found.
+echo [ERROR] Healthy Python virtual environment not found.
 echo         Checked:
 echo           - "%UA_ROOT%code\.venv\Scripts\python.exe"
 echo           - "%UA_ROOT%venv\Scripts\python.exe"
@@ -25,12 +35,6 @@ echo           - "%UA_ROOT%.venv\Scripts\python.exe"
 exit /b 1
 
 :have_python
-if defined PYTHONPATH goto :pythonpath_append
-set "PYTHONPATH=%UA_ROOT%code"
-goto :pythonpath_done
-:pythonpath_append
-set "PYTHONPATH=%UA_ROOT%code;%PYTHONPATH%"
-:pythonpath_done
 
 rem 2. Scheduled-task layout: end the tasks first so Task Scheduler does not restart them.
 if /i not "%USB_ANALYZER_LAYOUT_MODE%"=="scheduled-tasks" goto :stop_processes

@@ -99,6 +99,11 @@ if ($IncludeWheelhouse) {
     if (-not $pyExe) {
         throw "Cannot build offline wheelhouse: no virtual environment python.exe found."
     }
+    $buildDir = Join-Path $codeDir "build"
+    if (Test-Path -LiteralPath $buildDir) {
+        Remove-Item -LiteralPath $buildDir -Recurse -Force
+    }
+    Get-ChildItem -LiteralPath $codeDir -Directory -Filter "*.egg-info" | Remove-Item -Recurse -Force
     $uvCmd = Get-Command uv -ErrorAction SilentlyContinue
     if ($uvCmd) {
         Write-Host "[*] Building wheel with uv build..."

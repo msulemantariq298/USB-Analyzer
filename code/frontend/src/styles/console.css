@@ -3705,19 +3705,23 @@ dialog.modal-dialog[open]::backdrop {
   .bento-capability-strip,
   .console-band,
   .toast,
+  .toast-progress,
   .is-spinning svg,
   .is-tab-switching {
     animation: none;
+  }
+  dialog.modal-dialog,
+  dialog.modal-dialog::backdrop {
+    transition-property: none;
+    transition-duration: 0ms;
   }
   .seg-glider,
   .app-sidebar,
   .sidebar-inner,
   .sidebar-backdrop,
   .custom-menu-panel,
-  dialog.modal-dialog,
-  dialog.modal-dialog::backdrop,
   .toast {
-    transition-duration: 120ms;
+    transition-duration: 0ms;
   }
   .btn-primary:hover:not(:disabled),
   .btn-secondary:hover:not(:disabled),

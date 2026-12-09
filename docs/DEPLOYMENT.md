@@ -65,7 +65,7 @@ Settings are loaded by `usb_analyzer.core.config.Settings`. Sources, lowest to h
 | `USB_ANALYZER_MONITOR_HEARTBEAT_MAX_AGE_SECONDS` | `20.0` | Age threshold after which a stale monitor heartbeat reports `stalled` |
 | `USB_ANALYZER_SERVICE_LOCK_TIMEOUT_SECONDS` | `20.0` | Cross-process service startup lock timeout |
 
-All 49 `Settings` fields—including storage-scanner, YARA-X, archive, MS-OVBA, ADS, Authenticode, and concurrency limits (`USB_ANALYZER_SCAN_*`, `USB_ANALYZER_ARCHIVE_*`, `USB_ANALYZER_OFFICE_MAX_CONTAINER_BYTES`, `USB_ANALYZER_YARA_SCAN_TIMEOUT_SECONDS`, `USB_ANALYZER_HOST_AV_TIMEOUT_SECONDS`)—are documented with their defaults in [`code/.env.example`](../code/.env.example) and `code/usb_analyzer/core/config.py`.
+All 50 `Settings` fields—including storage-scanner, YARA-X, archive, MS-OVBA, ADS, Authenticode, and concurrency limits (`USB_ANALYZER_SCAN_*`, `USB_ANALYZER_ARCHIVE_*`, `USB_ANALYZER_OFFICE_MAX_CONTAINER_BYTES`, `USB_ANALYZER_YARA_SCAN_TIMEOUT_SECONDS`, `USB_ANALYZER_HOST_AV_TIMEOUT_SECONDS`)—are documented with their defaults in [`code/.env.example`](../code/.env.example) and `code/usb_analyzer/core/config.py`. Loading a working-directory `.env` file (`$PWD/.env`) is disabled by default and requires setting `USB_ANALYZER_LOAD_CWD_ENV=1`.
 
 ---
 
@@ -73,8 +73,8 @@ All 49 `Settings` fields—including storage-scanner, YARA-X, archive, MS-OVBA, 
 
 ### Option A: Windows batch launchers
 ```powershell
-.\start_usb_analyzer.bat          # start + verify API health and monitor heartbeat
-.\start_usb_analyzer.bat --open   # ... then open the dashboard via `usb_analyzer.service open`
+.\start_usb_analyzer.bat            # start, verify health/heartbeat, and open the dashboard in your browser
+.\start_usb_analyzer.bat --no-open  # start and verify in the background without opening a browser tab
 .\stop_usb_analyzer.bat
 ```
 Both resolve every path from the script directory (`%~dp0`) and quote it, so paths with spaces or parentheses work. They look for `code\.venv`, `venv`, or `.venv`, check that the interpreter is 64-bit Python 3.11+, and print the real log file paths when something fails. If `usb_analyzer_layout.cmd` exists (written by the installer or `install_service.ps1`), the launchers use the same data directory and port as the Scheduled Tasks. In Scheduled-Task mode they start or end the tasks instead of spawning duplicate processes.

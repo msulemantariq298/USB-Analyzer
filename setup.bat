@@ -56,9 +56,9 @@ if exist "%DIST_INDEX%" goto :smoke_check
 echo [*] Prebuilt frontend bundle not found; checking Node.js / npm...
 where npm >nul 2>&1
 if errorlevel 1 (
-    echo [WARN] Node.js / npm not found and "%DIST_INDEX%" is missing.
-    echo        Install Node.js 20+ and run: cd code\frontend ^&^& npm ci ^&^& npm run build
-    goto :smoke_check
+    echo [ERROR] Node.js / npm not found and "%DIST_INDEX%" is missing.
+    echo         Install Node.js 20+ and run: cd code\frontend ^&^& npm ci ^&^& npm run build
+    exit /b 1
 )
 pushd "%UA_ROOT%code\frontend"
 if not exist "node_modules" (

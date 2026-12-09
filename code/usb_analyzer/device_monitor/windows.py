@@ -30,6 +30,7 @@ from usb_analyzer.device_monitor.fingerprint import (
     extract_serial_number,
     infer_device_category,
     infer_friendly_name,
+    is_placeholder_serial,
     is_synthesized_serial,
 )
 from usb_analyzer.device_monitor.monitor import DeviceProvider, UsbDevice, run_monitor
@@ -1205,7 +1206,16 @@ def _consolidate_usb_entities(
         parent_id = canonical_usb_id if is_scsi else (direct_parent or canonical_usb_id)
 
         parent_serial_hint = extract_serial_number(canonical_usb_id) if canonical_usb_id else None
-        explicit_serial = parent_serial_hint if (is_scsi and parent_serial_hint) else None
+        explicit_serial = (
+            parent_serial_hint
+            if (
+                is_scsi
+                and parent_serial_hint
+                and not is_synthesized_serial(parent_serial_hint)
+                and not is_placeholder_serial(parent_serial_hint)
+            )
+            else None
+        )
 
         sorted_hw = tuple(sorted(hw_ids))
         raw_name = _string_value(entity, "Name")

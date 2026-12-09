@@ -136,9 +136,7 @@ export function OverviewSection({
       options: {
         responsive: true,
         maintainAspectRatio: false,
-        animation: prefersReducedMotion()
-          ? { duration: 420, easing: "easeOutCubic" }
-          : { duration: 750, easing: "easeOutQuart" },
+        animation: prefersReducedMotion() ? false : { duration: 750, easing: "easeOutQuart" },
         cutout: "76%",
         plugins: {
           legend: { display: false },
@@ -197,7 +195,7 @@ export function OverviewSection({
       dataset.data = [safeDevices, warningDevices, blockedDevices];
       dataset.backgroundColor = ["#8AD4AC", "#F59E0B", "#F0422A"];
     }
-    chart.update();
+    chart.update(prefersReducedMotion() ? "none" : undefined);
   }, [safeDevices, warningDevices, blockedDevices, totalPostureDevices]);
 
   const healthBadgeState = !apiOnline
@@ -308,13 +306,29 @@ export function OverviewSection({
               integrity ? (integrity.valid ? "btn-safe-outline" : "btn-danger-ghost") : ""
             }`.trim()}
             onClick={onVerifyIntegrity}
+            title={
+              integrity
+                ? [
+                    integrity.valid ? "Event hash chain valid" : "Event hash chain broken",
+                    integrity.anchored_gaps ? `${integrity.anchored_gaps} anchored gap(s)` : null,
+                    integrity.first_broken_id ? `First broken: ${integrity.first_broken_id}` : null,
+                    integrity.errors?.length ? `${integrity.errors.length} error(s)` : null,
+                  ]
+                    .filter(Boolean)
+                    .join(" · ")
+                : "Verify SQLite event hash chain"
+            }
           >
             <ShieldCheck size={14} aria-hidden="true" />
             <span>
               {integrity
                 ? integrity.valid
-                  ? `Chain Verified (${integrity.checked_count})`
-                  : `Chain Alert (${integrity.broken_ids.length})`
+                  ? `Chain Verified (${integrity.checked_count}${
+                      integrity.anchored_gaps ? `, ${integrity.anchored_gaps} gap(s)` : ""
+                    })`
+                  : `Chain Alert (${integrity.broken_ids.length}${
+                      integrity.errors?.length ? `, ${integrity.errors.length} err` : ""
+                    })`
                 : "Verify Chain"}
             </span>
           </button>
