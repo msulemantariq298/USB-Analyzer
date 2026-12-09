@@ -58,4 +58,9 @@ code/frontend/node_modules/
 .vscode/
 .agents/
 skills-lock.json
+~$*
+
+# Internal audit & remediation artifacts (kept locally for reference, excluded from GitHub)
+/productization/
+
 
