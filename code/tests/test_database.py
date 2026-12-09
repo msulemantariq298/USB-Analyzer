@@ -15,10 +15,10 @@ from usb_analyzer.core.config import (
     get_repo_root,
     get_settings,
 )
-from usb_analyzer.core.database import DatabaseBackupManager, EventStore
+from usb_analyzer.core.database import DatabaseBackupManager, EventStore, verify_chain_on_connection
 from usb_analyzer.core.events import DeviceEvent, EventSeverity
 from usb_analyzer.core.logging_config import close_managed_handlers, configure_logging
-from usb_analyzer.core.migrations import SCHEMA_VERSION
+from usb_analyzer.core.migrations import SCHEMA_VERSION, _backfill_event_hashes
 from usb_analyzer.policy.models import PolicyMode, WhitelistEntry
 from usb_analyzer.policy.store import WhitelistStore
 
@@ -294,7 +294,7 @@ def test_database_backup_and_integrity_checked_restore(tmp_path: Path) -> None:
 
     corrupt_path = tmp_path / "corrupt.db"
     corrupt_path.write_bytes(b"not a valid sqlite database")
-    with pytest.raises((ValueError, sqlite3.DatabaseError)):
+    with pytest.raises((ValueError, sqlite3.DatabaseError), match="not a SQLite database"):
         mgr.restore_backup(corrupt_path)
 
 
@@ -420,3 +420,86 @@ def test_schema_v3_downgrade_guard_clean_backup_and_batch_ingest(tmp_path: Path)
         conn.execute("PRAGMA user_version = 999")
     with pytest.raises(RuntimeError, match="newer than supported version"):
         EventStore(backup_file)
+
+
+def test_verify_chain_on_connection_and_backfill_non_laundering(tmp_path: Path) -> None:
+    db_path = tmp_path / "chain_direct.db"
+    store = EventStore(db_path)
+    e1 = DeviceEvent(device_id="usb:1", source="test", event_type="device.connected")
+    e2 = DeviceEvent(device_id="usb:2", source="test", event_type="device.connected")
+    store.add_many([e1, e2])
+
+    with closing(sqlite3.connect(db_path)) as conn:
+        conn.row_factory = sqlite3.Row
+        res = verify_chain_on_connection(conn)
+        assert res["valid"] is True
+        assert res["checked_count"] == 2
+
+        # Nulling a record_hash in v4 must NOT be laundered by _backfill_event_hashes
+        conn.execute("UPDATE events SET record_hash = NULL WHERE id = ?", (str(e2.id),))
+        conn.commit()
+        _backfill_event_hashes(conn)
+        broken = verify_chain_on_connection(conn)
+        assert broken["valid"] is False
+        assert broken["broken_ids"] == [str(e2.id)]
+
+        # Even if user_version is forged to 0 and all hashes are nulled, partially or
+        # previously-hashed v4 tables must not be silently re-hashed when user_version >= 2
+        # or when invoked with partially hashed rows.
+        conn.execute("PRAGMA user_version = 0")
+        _backfill_event_hashes(conn)
+        still_broken = verify_chain_on_connection(conn)
+        assert still_broken["valid"] is False
+        assert still_broken["broken_ids"] == [str(e2.id)]
+
+
+def test_backup_list_excludes_wal_shm_journal_sidecars(tmp_path: Path) -> None:
+    db_path = tmp_path / "live.db"
+    backups_dir = tmp_path / "backups"
+    store = EventStore(db_path)
+    store.add(DeviceEvent(device_id="usb:1", source="test", event_type="device.connected"))
+    mgr = DatabaseBackupManager(db_path)
+    snap = mgr.create_backup(backups_dir / "snap1.db")
+    (backups_dir / "other.db-wal").write_bytes(b"wal")
+    (backups_dir / "other.db-shm").write_bytes(b"shm")
+    (backups_dir / "other.db-journal").write_bytes(b"jrn")
+    (backups_dir / "snap1.db-shm").write_bytes(b"shm")
+
+    listed = mgr.list_backups(backups_dir)
+    assert [item["filename"] for item in listed] == [snap.name]
+    assert listed[0]["ok"] is True
+
+
+def test_list_backups_marks_non_empty_wal_sidecar_as_incomplete(tmp_path: Path) -> None:
+    db_path = tmp_path / "live.db"
+    backups_dir = tmp_path / "backups"
+    store = EventStore(db_path)
+    store.add(DeviceEvent(device_id="usb:1", source="test", event_type="device.connected"))
+    mgr = DatabaseBackupManager(db_path)
+    snap = mgr.create_backup(backups_dir / "snap_wal.db")
+    (backups_dir / f"{snap.name}-wal").write_bytes(b"uncheckpointed-wal-frames")
+
+    listed = mgr.list_backups(backups_dir)
+    assert len(listed) == 1
+    assert listed[0]["ok"] is False
+    assert listed[0]["integrity"] == "wal_incomplete"
+
+
+def test_purge_older_than_refuses_tampered_hash_chain(tmp_path: Path) -> None:
+    db_path = tmp_path / "tampered.db"
+    store = EventStore(db_path)
+    old_time = (datetime.now(UTC) - timedelta(days=120)).isoformat()
+    old_ev = DeviceEvent(device_id="usb:1", source="test", event_type="device.connected")
+    old_ev_time = old_ev.model_copy(update={"time": datetime.fromisoformat(old_time)})
+    store.add(old_ev_time)
+    keeper = store.add(DeviceEvent(device_id="usb:2", source="test", event_type="device.connected"))
+
+    with sqlite3.connect(db_path) as conn:
+        conn.execute("UPDATE events SET event_type = 'tampered.event' WHERE id = ?", (str(old_ev_time.id),))
+        conn.commit()
+
+    with pytest.raises(ValueError, match="broken event hash chain"):
+        store.purge_older_than(30)
+
+    # Zero rows removed and intact survivor kept
+    assert {e.id for e in store.list(limit=10)} == {old_ev_time.id, keeper.id}

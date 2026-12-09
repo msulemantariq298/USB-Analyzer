@@ -71,6 +71,18 @@ REQUIRED_SCHEMA_BY_VERSION: dict[int, dict[str, frozenset[str]]] = {
     },
 }
 
+# Canonical base tables created by migrations.py. Any table outside this allowlist
+# (and outside SQLite's internal ``sqlite_*`` namespace) is rejected on restore.
+# Referential links across v4 tables (such as ``file_scans.event_id``,
+# ``file_analyses.scan_id``, ``quarantine_records.scan_id``, and polymorphic
+# ``audit_log.target_id``) are enforced at the application/repository layer rather than
+# rigid DDL ``REFERENCES`` clauses so v2-v4 fixtures and standalone scan records remain
+# compatible; ``PRAGMA foreign_keys = ON`` and ``PRAGMA foreign_key_check`` are still
+# enabled and verified on connections.
+CANONICAL_TABLES: frozenset[str] = frozenset().union(
+    *(tables.keys() for tables in REQUIRED_SCHEMA_BY_VERSION.values())
+)
+
 
 def required_schema_for_version(version: int) -> dict[str, frozenset[str]]:
     """Return the cumulative ``{table: required_columns}`` a database at ``version`` must have."""
@@ -160,13 +172,24 @@ def missing_schema_objects(connection: sqlite3.Connection, version: int) -> list
 
 
 def unexpected_schema_objects(connection: sqlite3.Connection) -> list[str]:
-    """Return triggers and views present in the database.
+    """Return triggers, views, and unexpected tables outside the canonical schema allowlist.
 
-    The application creates neither, so any found in a restore candidate is foreign code that would run
-    inside the live database after restore (A10-03).
+    The application creates no triggers, views, or tables outside :data:`CANONICAL_TABLES`
+    (plus SQLite internal ``sqlite_*`` tables), so any found in a restore candidate is
+    foreign code or unexpected schema (including virtual/shadow tables) that must be
+    rejected before restore (A10-03 / AUD-DB-002).
     """
-    rows = connection.execute("SELECT type, name FROM sqlite_master WHERE type IN ('trigger', 'view')").fetchall()
-    return sorted(f"{row[0]} {row[1]}" for row in rows)
+    rows = connection.execute(
+        "SELECT type, name FROM sqlite_master WHERE type IN ('trigger', 'view', 'table')"
+    ).fetchall()
+    unexpected: list[str] = []
+    for row in rows:
+        obj_type = str(row[0])
+        obj_name = str(row[1])
+        if obj_type == "table" and (obj_name.startswith("sqlite_") or obj_name in CANONICAL_TABLES):
+            continue
+        unexpected.append(f"{obj_type} {obj_name}")
+    return sorted(unexpected)
 
 
 def read_user_version(connection: sqlite3.Connection) -> int:
@@ -181,8 +204,17 @@ def _add_missing_columns(connection: sqlite3.Connection, table: str, columns: tu
             connection.execute(f"ALTER TABLE {table} ADD COLUMN {col_name} {col_def}")
 
 
-def _backfill_event_hashes(connection: sqlite3.Connection) -> None:
-    """Populate tamper-evident hash chain for legacy pre-v2 events lacking hashes."""
+def _backfill_event_hashes(connection: sqlite3.Connection, *, before_version: int | None = None) -> None:
+    """Populate tamper-evident hash chain ONLY for authentic legacy pre-v2 events lacking hashes.
+
+    Never re-hashes or launders NULL ``record_hash`` / ``prev_hash`` values in a v2+
+    database or in a partially hashed table; broken or nulled rows must remain invalid so
+    chain verification detects them.
+    """
+    version = read_user_version(connection) if before_version is None else before_version
+    if version >= 2:
+        return
+
     rows = connection.execute(
         """
         SELECT rowid, id, time, device_id, source, severity, event_type,
@@ -194,17 +226,11 @@ def _backfill_event_hashes(connection: sqlite3.Connection) -> None:
     if not rows:
         return
 
-    any_unhashed = any(row["record_hash"] is None for row in rows)
-    if not any_unhashed:
+    if not all(row["record_hash"] is None and row["prev_hash"] is None for row in rows):
         return
 
     prev_hash = GENESIS_HASH
     for row in rows:
-        existing_record_hash = row["record_hash"]
-        if existing_record_hash is not None and row["prev_hash"] == prev_hash:
-            prev_hash = str(existing_record_hash)
-            continue
-
         record_hash = compute_record_hash(
             prev_hash=prev_hash,
             event_id=str(row["id"]),
@@ -226,6 +252,11 @@ def _backfill_event_hashes(connection: sqlite3.Connection) -> None:
 
 def _migrate_to_v3(connection: sqlite3.Connection) -> None:
     """Baseline schema used by v2/v3 builds (idempotent; also upgrades legacy v0 databases)."""
+    before_version = read_user_version(connection)
+    events_exists = "events" in _existing_tables(connection)
+    existing_event_cols = _existing_columns(connection, "events") if events_exists else set()
+    had_hash_columns = "record_hash" in existing_event_cols or "prev_hash" in existing_event_cols
+
     connection.execute(
         """
         CREATE TABLE IF NOT EXISTS events (
@@ -398,7 +429,8 @@ def _migrate_to_v3(connection: sqlite3.Connection) -> None:
     connection.execute("CREATE INDEX IF NOT EXISTS idx_audit_log_time ON audit_log(time DESC)")
     connection.execute("CREATE INDEX IF NOT EXISTS idx_audit_log_action ON audit_log(action)")
 
-    _backfill_event_hashes(connection)
+    if before_version < 2 and not had_hash_columns:
+        _backfill_event_hashes(connection, before_version=before_version)
 
 
 def _migrate_to_v4(connection: sqlite3.Connection) -> None:

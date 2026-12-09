@@ -128,8 +128,9 @@ def test_corrupted_pages_are_rejected(env: dict[str, object]) -> None:
     page = 4096 if len(data) > 8192 else 1024
     data[page + 8 : page + 600] = os.urandom(592)
     corrupt.write_bytes(bytes(data))
-    with pytest.raises(InvalidBackupError):
+    with pytest.raises(InvalidBackupError, match=r"integrity check|SQLite database") as info:
         mgr.restore_backup(corrupt)
+    assert info.value.public_message
     _assert_live_untouched(env, before)
 
 
@@ -240,8 +241,9 @@ def test_failure_during_os_replace_leaves_live_identical(
         real_replace(src, dst)  # type: ignore[arg-type]
 
     monkeypatch.setattr(database_mod.os, "replace", _sharing_violation)
-    with pytest.raises(DatabaseLockedError):
+    with pytest.raises(DatabaseLockedError, match="held open by another process") as info:
         mgr.restore_backup(env["backup"])  # type: ignore[arg-type]
+    assert info.value.http_status == 423
     _assert_live_untouched(env, before)
 
 
@@ -254,8 +256,9 @@ def test_post_replace_verification_failure_rolls_back(env: dict[str, object], mo
         raise RuntimeError("simulated verification failure")
 
     monkeypatch.setattr(mgr, "_verify_live_after_restore", _boom)
-    with pytest.raises(RestoreRolledBackError):
+    with pytest.raises(RestoreRolledBackError, match="previous database was restored") as info:
         mgr.restore_backup(env["backup"])  # type: ignore[arg-type]
+    assert info.value.http_status == 500
     assert _event_ids(live) == ids_before
     assert mgr.verify_database(live)["ok"] is True
 
@@ -287,7 +290,7 @@ def test_backup_candidate_with_wal_content_is_rejected(env: dict[str, object]) -
     assert isinstance(live, Path) and isinstance(mgr, DatabaseBackupManager) and isinstance(backup, Path)
     before = _sha(live)
     Path(f"{backup}-wal").write_bytes(b"\x00" * 64)
-    with pytest.raises(InvalidBackupError):
+    with pytest.raises(InvalidBackupError, match="uncheckpointed WAL sidecar"):
         mgr.restore_backup(backup)
     _assert_live_untouched(env, before)
 
@@ -300,3 +303,81 @@ def test_listing_verification_does_not_create_sidecars_or_raise(env: dict[str, o
     assert mgr.verify_database(junk, read_only=True)["ok"] is False
     assert mgr.verify_database(env["backup"], read_only=True)["ok"] is True  # type: ignore[arg-type]
     assert sorted(p.name for p in backups.iterdir() if p.name.endswith(("-wal", "-shm"))) == []
+
+
+def test_tampered_hash_chain_restore_is_rejected_without_touching_live(env: dict[str, object]) -> None:
+    live, mgr = env["live"], env["mgr"]
+    assert isinstance(live, Path) and isinstance(mgr, DatabaseBackupManager)
+    before = _sha(live)
+    tampered = _write_variant(
+        env,
+        "tampered_chain.db",
+        ["UPDATE events SET severity = 'critical'"],
+    )
+    with pytest.raises(InvalidBackupError) as info:
+        mgr.restore_backup_detailed(tampered)
+    assert info.value.code == "event_chain_invalid"
+    _assert_live_untouched(env, before)
+
+
+@pytest.mark.parametrize("downgrade_v0", [False, True])
+def test_nulled_record_hash_is_never_laundered_and_fails_restore(
+    env: dict[str, object], downgrade_v0: bool
+) -> None:
+    live, mgr = env["live"], env["mgr"]
+    assert isinstance(live, Path) and isinstance(mgr, DatabaseBackupManager)
+    before = _sha(live)
+    stmts = ["UPDATE events SET record_hash = NULL, prev_hash = NULL"]
+    if downgrade_v0:
+        stmts.append("PRAGMA user_version = 0")
+    nulled = _write_variant(env, f"nulled_{downgrade_v0}.db", stmts)
+    with pytest.raises(InvalidBackupError) as info:
+        mgr.restore_backup_detailed(nulled)
+    assert info.value.code == "event_chain_invalid"
+    _assert_live_untouched(env, before)
+
+
+def test_allow_broken_chain_restores_with_honest_report(env: dict[str, object]) -> None:
+    live, mgr, backup_event = env["live"], env["mgr"], env["backup_event"]
+    assert isinstance(live, Path) and isinstance(mgr, DatabaseBackupManager)
+    tampered = _write_variant(
+        env,
+        "tampered_allowed.db",
+        ["UPDATE events SET severity = 'critical'"],
+    )
+    report = mgr.restore_backup_detailed(tampered, allow_broken_chain=True)
+    assert report.chain_valid is False
+    assert report.integrity == "chain_invalid"
+    assert report.broken_event_ids == [str(backup_event.id)]  # type: ignore[attr-defined]
+
+
+def test_list_backups_excludes_sidecars_temps_and_reparse_points(env: dict[str, object], tmp_path: Path) -> None:
+    backups, mgr = env["backups"], env["mgr"]
+    assert isinstance(backups, Path) and isinstance(mgr, DatabaseBackupManager)
+
+    # Create WAL/SHM/journal sidecars and temp file alongside the valid backup
+    for suffix in ("-wal", "-shm", "-journal"):
+        (backups / f"good.db{suffix}").write_bytes(b"sidecar-bytes")
+        (backups / f"orphan.db{suffix}").write_bytes(b"orphan-sidecar")
+    (backups / ".hidden.db.tmp").write_bytes(b"tmp")
+
+    outside = tmp_path / "outside_backup.db"
+    shutil.copyfile(env["backup"], outside)  # type: ignore[arg-type]
+    symlink_db = backups / "symlink_evil.db"
+    try:
+        symlink_db.symlink_to(outside)
+    except OSError:
+        symlink_db = None  # type: ignore[assignment]
+
+    try:
+        listing = mgr.list_backups(backups)
+        names = [item["filename"] for item in listing]
+        assert "good.db" in names
+        assert not any(n.endswith(("-wal", "-shm", "-journal", ".tmp")) for n in names)
+        assert "symlink_evil.db" not in names
+        if symlink_db is not None:
+            assert mgr.verify_database(symlink_db, read_only=True)["ok"] is False
+        assert mgr.verify_database(backups / "good.db-wal", read_only=True)["ok"] is False
+    finally:
+        if symlink_db is not None and symlink_db.is_symlink():
+            symlink_db.unlink(missing_ok=True)
