@@ -1,13 +1,48 @@
+# Virtual environments
 .venv/
+venv/
+
+# Python, test, coverage, and static-analysis artifacts
 __pycache__/
 *.py[cod]
-.pytest_cache/
-.coverage
-htmlcov/
-dist/
-build/
 *.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+coverage.xml
+htmlcov/
+/build/
+/dist/
+
+# Keep prebuilt offline frontend bundle trackable under usb_analyzer/api/static/dist/
+!usb_analyzer/api/static/dist/
+!usb_analyzer/api/static/dist/**
+
+# Frontend dependencies
+frontend/node_modules/
+/frontend/dist/
+
+# Local configuration and runtime secrets
 .env
+.env.*
+!.env.example
+.api_token
+**/.api_token
+
+# Runtime SQLite files, WAL sidecars, logs, quarantine vault, offline spool, and backups
+*.db-wal
+*.db-shm
+*.sqlite-wal
+*.sqlite-shm
 data/*.db
 data/*.sqlite
+data/logs/
+data/quarantine/
+data/spool/
+data/backups/
+data/service_pids.json
+
+# Editor
 .vscode/
+

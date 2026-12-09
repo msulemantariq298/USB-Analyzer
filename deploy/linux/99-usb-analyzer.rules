@@ -1,0 +1,25 @@
+# USB Analyzer Linux udev rules (installed by deploy/linux/install.sh; validate on target hardware)
+#
+# Lifecycle: the installer runs `udevadm control --reload-rules`, then
+# `udevadm trigger --action=change --subsystem-match=usb --subsystem-match=input`, then
+# `udevadm settle`, so already-connected devices get the permissions without a reboot.
+#
+# 1. sysfs USB authorization for the dedicated 'usb_analyzer' group (0664 on 'authorized') so
+#    LinuxSysfsBlocker can de-/re-authorize a device without running as root.
+#    Root hubs (kernel names usb1, usb2, ...) are EXCLUDED: de-authorizing a root hub drops every
+#    device on that bus, including the operator's keyboard. The enforcement code only accepts
+#    bus-port ids such as 1-1 or 1-1.2, which is exactly what KERNEL=="[0-9]*-[0-9]*" matches.
+#    IMPORTANT: this is POST-ENUMERATION blocking. Writing 0 to <port>/authorized unbinds a device
+#    that the kernel has already enumerated and bound drivers to; a BadUSB keyboard can inject
+#    keystrokes in the window before the monitor reacts. True pre-driver blocking needs
+#    authorized_default=0 on the usbN root hubs, which makes EVERY newly attached device
+#    (including replacement keyboards/mice) stay dead until explicitly authorized. These rules
+#    deliberately do NOT set authorized_default; see docs/DEPLOYMENT.md before enabling it.
+ACTION=="add|change", SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", KERNEL=="[0-9]*-[0-9]*", TEST=="authorized", RUN+="/bin/sh -c 'chgrp usb_analyzer \"$$1\" && chmod 0664 \"$$1\"' _ /sys$devpath/authorized"
+
+# 2. Keyboard evdev nodes (/dev/input/event*) for timing-only BadUSB cadence checks.
+#    Ownership stays root:input 0660 (GROUP="input" semantics are preserved - the group is never
+#    changed). A read-only POSIX ACL is added for 'usb_analyzer' when setfacl is available and the
+#    file system supports ACLs; otherwise nothing is changed and the monitor relies on its
+#    SupplementaryGroups=input membership. The fallback is logged to the journal.
+ACTION=="add|change", SUBSYSTEM=="input", KERNEL=="event[0-9]*", ENV{ID_INPUT_KEYBOARD}=="1", GROUP="input", MODE="0660", RUN+="/bin/sh -c 'if command -v setfacl >/dev/null 2>&1 && setfacl -m g:usb_analyzer:r \"$$1\" 2>/dev/null; then :; else logger -t usb-analyzer-udev \"setfacl unavailable for $$1; relying on group input\"; fi' _ $devnode"

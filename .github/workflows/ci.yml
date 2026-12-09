@@ -1,0 +1,189 @@
+name: USB Analyzer CI
+
+on:
+  push:
+    branches: [main, master, improvements]
+  pull_request:
+    branches: [main, master, improvements]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  frontend:
+    name: Frontend (Node 24 · TypeScript · Biome · Vite)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: code/frontend
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: code/frontend/package-lock.json
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: TypeScript typecheck
+        run: npx tsc --noEmit
+
+      - name: Biome lint and formatting check
+        run: npx biome check src
+
+      - name: Vitest unit tests
+        run: npx vitest run
+
+      - name: Build production Vite bundle
+        run: npm run build
+
+      - name: Verify zero external CDN links in built dist
+        working-directory: .
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+
+          dist_dir = Path("code/usb_analyzer/api/static/dist")
+          assert (dist_dir / "index.html").is_file(), "dist/index.html missing"
+
+          forbidden = (
+              "fonts.googleapis.com",
+              "fonts.gstatic.com",
+              "cdn.jsdelivr.net",
+              "unpkg.com",
+              "cdnjs.cloudflare.com",
+          )
+          for file_path in dist_dir.rglob("*"):
+              if file_path.suffix.lower() in {".html", ".js", ".css"}:
+                  text = file_path.read_text(encoding="utf-8")
+                  for host in forbidden:
+                      assert host not in text, f"Forbidden CDN {host} found in {file_path}"
+          html = (dist_dir / "index.html").read_text(encoding="utf-8")
+          assert "http://" not in html and "https://" not in html, "External URL found in dist/index.html"
+          print("Frontend dist offline verification passed.")
+          PY
+
+      - name: Upload built frontend dist artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: frontend-dist
+          path: code/usb_analyzer/api/static/dist
+          if-no-files-found: error
+
+  backend:
+    name: Backend & E2E (${{ matrix.os }} · Python ${{ matrix.python-version }})
+    needs: frontend
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        python-version: ["3.13", "3.14"]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download built frontend dist artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: frontend-dist
+          path: code/usb_analyzer/api/static/dist
+
+      - name: Setup uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Install Python ${{ matrix.python-version }}
+        run: uv python install ${{ matrix.python-version }}
+
+      - name: Sync locked dev dependencies
+        working-directory: code
+        run: uv sync --locked --extra dev --python ${{ matrix.python-version }}
+
+      - name: Install Playwright Chromium (Ubuntu with system deps)
+        if: runner.os == 'Linux'
+        working-directory: code
+        run: uv run --frozen playwright install --with-deps chromium
+
+      - name: Install Playwright Chromium (Windows)
+        if: runner.os == 'Windows'
+        working-directory: code
+        run: uv run --frozen playwright install chromium
+
+      - name: Verify shell scripts and unit files use LF line endings
+        shell: bash
+        run: |
+          bad=0
+          while IFS= read -r -d '' f; do
+            if grep -q -P '\r' "$f"; then
+              echo "CRLF found in $f (must be LF)"; bad=1
+            fi
+          done < <(git ls-files -z -- 'deploy/linux/*' '*.sh' '*.rules' '*.service' '*.in')
+          exit $bad
+
+      - name: Ruff static lint check
+        working-directory: code
+        run: uv run --frozen ruff check --no-cache .
+
+      - name: Mypy type check
+        working-directory: code
+        run: uv run --frozen mypy --ignore-missing-imports usb_analyzer
+
+      - name: Bandit security scan (Medium/High)
+        working-directory: code
+        run: uv run --frozen bandit -r usb_analyzer -ll -q
+
+      - name: Dependency vulnerability audit (pip-audit)
+        working-directory: code
+        run: uv run --frozen pip-audit --desc on
+
+      - name: Deploy static checks (installer/launcher/rules contracts)
+        working-directory: code
+        run: uv run --frozen python -m pytest tests/test_deploy_static.py -q
+
+      - name: Run full pytest + Playwright E2E suite
+        working-directory: code
+        env:
+          # A missing Playwright browser must fail CI, never silently skip the E2E test.
+          USB_ANALYZER_E2E_REQUIRE_BROWSER: "1"
+        run: uv run --frozen python -W error::ResourceWarning -m pytest tests -q -rs
+
+      - name: Validate Linux shell scripts syntax
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          shopt -s nullglob
+          scripts=(deploy/linux/*.sh)
+          test "${#scripts[@]}" -gt 0
+          for f in "${scripts[@]}"; do
+            bash -n "$f" && echo "bash -n OK: $f"
+          done
+
+      - name: Validate Windows PowerShell deployment scripts
+        if: runner.os == 'Windows'
+        run: |
+          $errors = $null
+          $files = @(Get-ChildItem -Path deploy/windows -Include *.ps1,*.psm1 -Recurse)
+          if ($files.Count -eq 0) { throw "No PowerShell scripts found under deploy/windows" }
+          foreach ($file in $files) {
+            $errors = $null
+            [void][System.Management.Automation.Language.Parser]::ParseFile($file.FullName, [ref]$null, [ref]$errors)
+            if ($errors -and $errors.Count -gt 0) {
+              throw "PowerShell syntax error in $($file.Name): $($errors | Out-String)"
+            }
+          }
+          Write-Host "PowerShell AST validation passed for $($files.Count) file(s) (*.ps1, *.psm1)"
+
+      - name: Build Python wheel & verify bundled dist + YARA assets
+        working-directory: code
+        run: |
+          uv build --wheel --out-dir ../dist/ci-wheel
+          uv run --frozen python -c "import zipfile; from pathlib import Path; wheels = list(Path('../dist/ci-wheel').glob('usb_analyzer-*.whl')); assert len(wheels) == 1, f'Expected 1 wheel, got {wheels}'; zf = zipfile.ZipFile(wheels[0]); names = set(zf.namelist()); zf.close(); assert 'usb_analyzer/api/static/dist/index.html' in names; assert 'usb_analyzer/storage_scanner/rules/usb_malware.yar' in names; print(f'Verified wheel contents ({len(names)} files): {wheels[0].name}')"

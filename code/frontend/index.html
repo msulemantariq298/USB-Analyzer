@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="color-scheme" content="light dark" />
+    <script>
+      try {
+        var pref = window.localStorage.getItem("usb_analyzer_theme");
+        var meta = document.querySelector('meta[name="color-scheme"]');
+        if (pref === "light" || pref === "dark") {
+          if (meta) meta.setAttribute("content", pref);
+          document.documentElement.dataset.theme = pref;
+        } else {
+          if (meta) meta.setAttribute("content", "light dark");
+          document.documentElement.removeAttribute("data-theme");
+        }
+      } catch (_err) {}
+    </script>
+    <title>USB Analyzer Dashboard — Endpoint Hardware Defense Console</title>
+    <link rel="icon" type="image/svg+xml" href="/favicon.ico" />
+  </head>
+  <body>
+    <div id="root"></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>

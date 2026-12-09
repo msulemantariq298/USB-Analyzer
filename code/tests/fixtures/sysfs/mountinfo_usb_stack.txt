@@ -1,0 +1,10 @@
+22 1 259:2 / / rw,relatime shared:1 - ext4 /dev/nvme0n1p2 rw,errors=remount-ro
+23 22 0:21 / /proc rw,nosuid,nodev,noexec,relatime shared:12 - proc proc rw
+24 22 0:22 / /sys rw,nosuid,nodev,noexec,relatime shared:2 - sysfs sysfs rw
+31 22 253:10 / /home rw,relatime shared:30 - ext4 /dev/mapper/luks-home rw
+36 25 253:1 / /media/user/USB\040Vault rw,nosuid,nodev,relatime shared:36 - ext4 /dev/mapper/luks-usb rw
+37 25 8:17 / /media/user/tab\011here\134back rw,nosuid,nodev,relatime shared:37 - vfat /dev/sdb1 rw,fmask=0022
+38 22 253:1 /projects/a\040b /srv/bind\040sub rw,relatime shared:36 - ext4 /dev/mapper/luks-usb rw
+39 25 8:33 / /media/multi rw,relatime shared:7 master:3 propagate_from:2 - exfat /dev/sdc1 rw
+40 25 8:1 / garbage rw shared:1 ext4 /dev/sdz1 rw
+short line
