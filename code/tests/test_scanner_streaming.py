@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import gzip
 import io
 import os
 import struct
+import tarfile
+import time
 from pathlib import Path
 
 import pytest
@@ -179,10 +182,157 @@ def test_window_settings_validation() -> None:
 
     from usb_analyzer.core.config import Settings
 
-    with pytest.raises(ValidationError):
+    with pytest.raises(ValidationError, match="scan_window_bytes must be at least 65536"):
         Settings(scan_window_bytes=1024)
-    with pytest.raises(ValidationError):
+    with pytest.raises(ValidationError, match="scan_window_overlap_bytes must be >= 4096 and smaller than scan_window_bytes"):
         Settings(scan_window_bytes=MIB, scan_window_overlap_bytes=MIB)
     ok = Settings()
     assert ok.scan_window_overlap_bytes < ok.scan_window_bytes
     assert os.environ.get("USB_ANALYZER_SCAN_WINDOW_BYTES") is None or ok.scan_window_bytes >= 65536
+
+
+def _tar_header(name: str, size: int, *, typeflag: bytes = b"0") -> bytes:
+    """Build a valid 512-byte ustar TAR header."""
+    buf = bytearray(512)
+    name_b = name.encode("utf-8")[:100]
+    buf[0 : len(name_b)] = name_b
+    buf[100:108] = b"0000644\x00"
+    buf[108:116] = b"0000000\x00"
+    buf[116:124] = b"0000000\x00"
+    buf[124:136] = f"{size:011o}\x00".encode("ascii")
+    buf[136:148] = b"00000000000\x00"
+    buf[148:156] = b"        "
+    buf[156:157] = typeflag
+    buf[257:263] = b"ustar\x00"
+    buf[263:265] = b"00"
+    chksum = sum(buf)
+    buf[148:156] = f"{chksum:06o}\x00 ".encode("ascii")
+    return bytes(buf)
+
+
+def test_64mib_tar_gz_with_tight_deadline_aborts_within_budget(tmp_path: Path) -> None:
+    buf = io.BytesIO()
+    payload = b"\x00" * (64 * MIB)
+    with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+        info = tarfile.TarInfo("zeros.bin")
+        info.size = len(payload)
+        tf.addfile(info, io.BytesIO(payload))
+    (tmp_path / "big.tar.gz").write_bytes(buf.getvalue())
+
+    # Allow size/ratio limits so the 0.05s deadline itself triggers via _BoundedStreamReader.
+    limits = _limits(
+        file_time_budget_seconds=0.05,
+        archive_max_member_bytes=128 * MIB,
+        archive_max_total_bytes=128 * MIB,
+        archive_max_ratio=10_000.0,
+    )
+    t0 = time.perf_counter()
+    res = scan_path(tmp_path, signature_engine=SignatureEngine(), limits=limits)
+    elapsed = time.perf_counter() - t0
+
+    assert elapsed < 0.5, f"64 MiB .tar.gz took {elapsed:.3f}s (expected < 0.5s)"
+    finding = res.files[0]
+    assert finding.classification == "partially_scanned"
+    assert "archive_limit_exceeded" in finding.flags
+    assert finding.coverage["complete"] is False
+    assert res.scan_complete is False
+
+
+def test_1tib_declared_tar_member_aborts_immediately(tmp_path: Path) -> None:
+    one_tib = 1024 * 1024 * 1024 * 1024
+    raw_tar = _tar_header("sparse_bomb.bin", one_tib) + b"\x00" * 1024
+    gz_buf = io.BytesIO()
+    with gzip.GzipFile(fileobj=gz_buf, mode="wb") as gz:
+        gz.write(raw_tar)
+    (tmp_path / "tib.tar.gz").write_bytes(gz_buf.getvalue())
+
+    t0 = time.perf_counter()
+    res = scan_path(tmp_path, signature_engine=SignatureEngine(), limits=_limits(file_time_budget_seconds=0.05))
+    elapsed = time.perf_counter() - t0
+
+    assert elapsed < 0.5
+    finding = res.files[0]
+    assert "archive_limit_exceeded" in finding.flags
+    assert "zip_bomb_blocked" in finding.flags
+    assert finding.coverage["complete"] is False
+    assert finding.classification != "clean"
+
+
+def test_oversized_pax_metadata_header_is_bounded(tmp_path: Path) -> None:
+    pax_hdr = _tar_header("PaxHeader/x", 50 * MIB, typeflag=b"x")
+    (tmp_path / "pax_dos.tar").write_bytes(pax_hdr + b"\x00" * 1024)
+
+    t0 = time.perf_counter()
+    res = scan_path(tmp_path, signature_engine=SignatureEngine(), limits=_limits())
+    elapsed = time.perf_counter() - t0
+
+    assert elapsed < 0.5
+    finding = res.files[0]
+    assert "archive_limit_exceeded" in finding.flags
+    assert finding.coverage["complete"] is False
+    assert finding.classification != "clean"
+
+
+def test_trailing_corrupt_tar_header_after_valid_entry_is_never_clean(tmp_path: Path) -> None:
+    # Build a valid TAR member followed by a corrupt 512-byte TAR header (non-zero, bad checksum).
+    valid_hdr = _tar_header("readme.txt", 5)
+    valid_data = b"hello".ljust(512, b"\x00")
+    corrupt_hdr = b"corrupt-tar-header-invalid-checksum".ljust(512, b"\xaa")
+    raw_tar = valid_hdr + valid_data + corrupt_hdr + b"\x00" * 1024
+
+    (tmp_path / "probe3.tar").write_bytes(raw_tar)
+    gz_buf = io.BytesIO()
+    with gzip.GzipFile(fileobj=gz_buf, mode="wb") as gz:
+        gz.write(raw_tar)
+    (tmp_path / "probe3.tar.gz").write_bytes(gz_buf.getvalue())
+
+    res = scan_path(tmp_path, signature_engine=SignatureEngine(), limits=_limits())
+    by_path = {f.path: f for f in res.files}
+
+    for name in ("probe3.tar", "probe3.tar.gz"):
+        finding = by_path[name]
+        assert "corrupt_container_unscannable" in finding.flags
+        assert finding.classification == "unable_to_scan"
+        assert finding.coverage["complete"] is False
+        assert finding.classification != "clean"
+
+
+def test_corrupt_gzip_trailer_after_valid_tar_entry_is_flagged(tmp_path: Path) -> None:
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+        info = tarfile.TarInfo("ok.txt")
+        info.size = 5
+        tf.addfile(info, io.BytesIO(b"hello"))
+    corrupted = bytearray(buf.getvalue())
+    # Corrupt CRC32/ISIZE trailer in the last 8 bytes of the gzip stream.
+    corrupted[-4] ^= 0xFF
+    (tmp_path / "bad_trailer.tar.gz").write_bytes(bytes(corrupted))
+
+    res = scan_path(tmp_path, signature_engine=SignatureEngine(), limits=_limits())
+    finding = res.files[0]
+    assert "corrupt_container_unscannable" in finding.flags
+    assert finding.classification == "unable_to_scan"
+    assert finding.coverage["complete"] is False
+
+
+def test_single_gzip_stream_respects_deadline_within_budget(tmp_path: Path) -> None:
+    gz_buf = io.BytesIO()
+    with gzip.GzipFile(fileobj=gz_buf, mode="wb") as gz:
+        gz.write(b"\x00" * (64 * MIB))
+    (tmp_path / "huge.log.gz").write_bytes(gz_buf.getvalue())
+
+    limits = _limits(
+        file_time_budget_seconds=0.05,
+        archive_max_member_bytes=128 * MIB,
+        archive_max_total_bytes=128 * MIB,
+        archive_max_ratio=10_000.0,
+    )
+    t0 = time.perf_counter()
+    res = scan_path(tmp_path, signature_engine=SignatureEngine(), limits=limits)
+    elapsed = time.perf_counter() - t0
+
+    assert elapsed < 0.5
+    finding = res.files[0]
+    assert finding.classification == "partially_scanned"
+    assert "archive_limit_exceeded" in finding.flags
+    assert finding.coverage["complete"] is False
