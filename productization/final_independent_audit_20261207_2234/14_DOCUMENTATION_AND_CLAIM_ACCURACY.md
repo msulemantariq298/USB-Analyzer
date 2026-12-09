@@ -1,0 +1,36 @@
+# 14 — Documentation, Report Copy, UI Labels, and Prior Remediation Claim Accuracy
+
+## 1. Primary Documentation (`README.md`, `docs/*.md`, `code/.env.example`) vs Code Truth (`AUD-DOC-001`)
+
+| Document & Lines | Claimed in Docs | Verified Ground Truth at `HEAD c1f5693` | Status |
+| :--- | :--- | :--- | :---: |
+| `README.md:30` | `"HttpOnly; SameSite=Lax cookie"` | `security.py:529` sets **`SameSite=Strict`** (`samesite="strict"`) | `VERIFIED_FAIL` (`A11-03`) |
+| `README.md:30` | Interactive launch not noted on bare URL overview | Bare `http://127.0.0.1:8000/` shows `"Session required"`; requires launcher ticket (`POST /auth/launch-ticket`) | `VERIFIED_FAIL` (`A11-10`) |
+| `README.md:3,11,30,48,130`; `docs/ARCHITECTURE.md:3,64,66,79,94,96`; `docs/CAPABILITY_MATRIX.md:17`; `docs/SECURITY_THREAT_MODEL.md:14,37,40`; `docs/TROUBLESHOOTING.md:80` | `"SQLite schema v3"` / `"8 tables"` / `"SCHEMA_VERSION = 3"` / `"user_version > 3"` | `core/migrations.py:36` **`SCHEMA_VERSION = 4`** with **`9` tables** (added `event_chain_anchors`) | `VERIFIED_FAIL` (`A11-04`) |
+| `README.md:11,21-22`; `docs/ARCHITECTURE.md:37,86`; `docs/CAPABILITY_MATRIX.md:13`; `docs/SECURITY_THREAT_MODEL.md:60` | `"21 rules (18 .yar + 3 built-in)"`, stale `e600cd7e...`, `"36 KiB header read"`, `">5 MiB tail YARA check"`, `"32 MiB/64 MiB ZIP/TAR streaming"` | **`23` reported rules (`20 .yar + 3 built-in` + 1 internal = `24` compiled)**, hash **`987e38ed3fd1...`**, `_HEADER_BYTES = 40 KiB`, **`1 MiB` sliding windows up to `1 GiB`** (`config.py:137-146`), `_inspect_tar` uses `tarfile r|*` without Skip-budget guard | `VERIFIED_FAIL` (`A11-05`) |
+| `docs/TROUBLESHOOTING.md:42` | Cites `"informational (0/100 SAFE)"` | Legacy `informational` remapped to `ScanClassification` (`unable_to_scan`/`partially_scanned`/`clean`) | `VERIFIED_FAIL` |
+| `README.md:11,24`; `docs/ARCHITECTURE.md:57,136`; `docs/CAPABILITY_MATRIX.md:14`; `docs/SECURITY_THREAT_MODEL.md:61-64`; `docs/TROUBLESHOOTING.md:51` | `"cross-drive target_dir restore on mounted USB volumes"`, `"Host system drives (C:\\) rejected"`, `"unlinks removable source file before committing"` | Restore permits **any validated local directory** (`target_dir`, incl. e.g. `C:\Recovered` outside OS protected dirs; UNC rejected); **`quarantine.py:766-816` commits `QUARANTINED` FIRST, then unlinks source** (`NEW-02` fix!) | `VERIFIED_FAIL` (`A11-06`) |
+| `docs/ARCHITECTURE.md:142`; `docs/CAPABILITY_MATRIX.md:19`; `docs/SECURITY_THREAT_MODEL.md:77` | Frontend attempts session refresh on WebSocket close **`1008`** | Close **`4401`** refreshes once; **`1008`** is Origin/Host policy violation (`useTelemetryWebSocket.ts:161-186`) | `VERIFIED_FAIL` (`A11-09`) |
+| `docs/CAPABILITY_MATRIX.md:31` | **`"Linux Pre-Driver Port Authorization"`** | Post-enumeration `authorized=0` de-authorization (`capabilities.py:871,924-930`) — overclaim | `VERIFIED_FAIL` (`A11-07`) |
+| `docs/CAPABILITY_MATRIX.md:33` | Cites deleted static `deploy/linux/{usb-analyzer-api.service, usb-analyzer-monitor.service}` & `ReadWritePaths=/sys` | Replaced by `*.service.in` + `usb-analyzer.env.in`; `ReadWritePaths=/sys` removed | `VERIFIED_FAIL` (`A11-08`) |
+| `README.md:30`, `ARCHITECTURE.md:56`, `CAPABILITY_MATRIX.md:19`, `SECURITY_THREAT_MODEL.md:76` | Lists `"16 GET + 12 POST + 3 DELETE + WS"` | Actual routes = **`24 GET` (16 Auth + 8 open/docs) + `14 POST` + `3 DELETE` + `1 WS` = `42`** | `VERIFIED_FAIL` |
+| `README.md:64-113` | Setup creates `code\.venv`, CLI commands run `.\venv` | Both venvs exist; inconsistent dev instructions | `VERIFIED_FAIL` |
+| `README.md:11`, `CAPABILITY_MATRIX.md:11-22`, `ARCHITECTURE.md:113` | Point-in-time historical benchmark metrics (`30.86ms`/`142.3x`, `131`/`119` files, etc.) | Historical numbers un-refreshed on `c1f5693` | `PARTIAL` (`A11-10`) |
+| `code/.env.example` | Path anchoring & `Settings` parity (`NEW-09`) | Path anchoring fixed & verified (`test_deploy_static.py:119-148`), 17 active + 11 commented keys accurate, omits 21 newer `Settings` fields (19 scanner/worker limits, `app_version`, `host_av_timeout_seconds`) | `PARTIAL` (`NEW-09`) |
+
+---
+
+## 2. User-Facing Outputs, PDF/Reports, & Remediation Claims Accuracy
+
+### Report & UI Strings That Still Mislead Operators (`A11-11`, `A11-12`)
+1. `code/usb_analyzer/reports/common.py:188-197` (`classify_event_verdict`): returns `"Blocked (Elevate for PnP Disable)"` when `blocked is False` and `"Isolated & Blocked"` when `blocked` is omitted (instead of deriving from `_BLOCK_ACTION_BY_STATUS` & `enforcement_status`); line `192` returns `"Contained / Review"`; line `315` still falls back to `"Standard peripheral verified"`.
+2. `code/usb_analyzer/reports/incident_pdf.py:809`: KPI box `"BLOCKED"` hardcodes `"Ports isolated"` unconditionally, AND lines `728, 805-811, 1119-1128` (`api/main.py:1955-1962`) mix DB-wide `store.count()` into Cell 4 next to `500`-event-window KPIs without clarifying the window limit.
+3. `code/frontend/src/components/InspectionSection.tsx:152`: Verdict menu `safe` subtitle says `"Verified and authorized peripherals"`.
+4. `code/frontend/src/App.tsx:1379` & `ThreatAlertDecisionDialog.tsx:109`: Dialog defaults to **`"Real-Time Threat Decision"`** (implies real-time/pre-execution interception).
+5. `code/frontend/src/App.tsx:260-266` (`pushToast`): Default toast titles label `danger` errors (including failed scans, failed quarantine, API failures) **`"Threat Intercepted"`**, `safe` actions (Clear Log, Whitelist add, Policy switch) **`"Verified Safe"`**, and `warning` actions (Whitelist revoke, Delete) **`"Containment Alert"`**.
+6. `code/frontend/src/components/dialogs/MitreMatrixDialog.tsx:17-24, 90`: Treats paired technique as `"Partial"` even when containment/primary control is `INACTIVE`/`UNAVAILABLE`, and labels `T1027` rules as `"active YARA-X rules"` without checking `yara_x_active`.
+
+### Verification of Prior Remediation Documents (`productization/`)
+- **`productization/REMEDIATION_TRACEABILITY.md`:** Over-optimistic (`40 / 49` claimed `"Fixed & Verified"` vs `11 / 49` `VERIFIED_PASS` verified independently here).
+- **`productization/comprehensive_remediation/HANDOFF_PROMPT.md`:** Accurately disclosed incomplete `A10-06`, `A10-07`, `A10-03` follow-up, `A10-04`, `A10-08..12`, `A11` items, and 5 vacuous tests, **but** omitted the `A10-02` regression breaking Monitor scan persistence (`AUD-SEC-001`) + failing Playwright E2E, the `//127.0.0.1/c$` bypass (`A10-01`), the trailing corrupt TAR `clean` verdict (`AUD-SCAN-001`), the `System Volume Information` `SAFE` verdict (`AUD-SCAN-002`), the UASP `StorageScanService`/`reconcile_whitelist_entry` bugs (`AUD-WIN-001`), missing `node_modules` `vitest` (`AUD-TEST-001`), and the informal `"50-55%"` estimate.
+- **`02_FEATURE_PRESERVATION_REGISTER.md` & `03_ARCHITECTURE_AND_CONTRACT_CHANGES.md` & `05_DATABASE_AND_DATA_INTEGRITY_REPORT.md` & `08_DEPLOYMENT_AND_PACKAGING_REPORT.md`:** Generally accurate architectural summaries at commit `1961635`, except omitting later regressions (`A10-02` / Monitor disconnect, `/summary` omitting `enforcement_status`), noting `Bandit` B613/B608 reported in `review_A11_acceptance.md` WAS subsequently fixed in `0e4c7cb`, and confirming `VolumePresence` remains unused (`03`, `HANDOFF_PROMPT`).
