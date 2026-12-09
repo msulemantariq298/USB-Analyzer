@@ -4,7 +4,7 @@ import os
 import re
 import shutil
 import subprocess
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from ctypes import wintypes
 from pathlib import Path
 from typing import Any, Protocol
@@ -18,8 +18,10 @@ _WINDOWS_ID_ALLOWED_RE = re.compile(r"[A-Za-z0-9_&.\\#{}\-+@~()\[\]=!]+")
 _USB_VIDPID_SEGMENT_RE = re.compile(r"VID_[0-9A-F]{4}&PID_[0-9A-F]{4}", re.IGNORECASE)
 _MAX_WINDOWS_DEVICE_ID_LEN = 200  # cfgmgr32 MAX_DEVICE_ID_LEN
 _MAX_LINUX_DEVICE_ID_LEN = 512
+_ERROR_FILE_NOT_FOUND = 2
 _ERROR_ACCESS_DENIED = 5
 _ERROR_NO_MORE_ITEMS = 259
+_ERROR_NOT_FOUND = 1168
 _ERROR_SUCCESS_REBOOT_REQUIRED = 3010
 _ERROR_SUCCESS_REBOOT_INITIATED = 1641
 _LINUX_USB_PORT_RE = re.compile(r"^[0-9]+-[0-9]+(?:\.[0-9]+)*$")
@@ -27,21 +29,53 @@ _PNPUTIL_STATUS_RE = re.compile(r"^\s*Status:\s*(.+)$", re.MULTILINE | re.IGNORE
 _ACCESS_DENIED_TOKENS = (
     "access is denied",
     "access denied",
+    "0x80070005",
+    "-2147024891",
     "zugriff verweigert",
     "acces refuse",
     "accès refusé",
     "acceso denegado",
+    "accesso negato",
+    "acesso negado",
+    "odmowa dostępu",
+    "отказано в доступе",
+    "アクセスが拒否",
+    "拒绝访问",
+    "액세스가 거부",
     "requires administrator",
     "elevat",
 )
-_FAILURE_TOKENS = ("failed to ", "no matching devices", "unable to ", "error:")
+_REBOOT_TOKENS = (
+    "reboot",
+    "restart the system",
+    "system restart",
+    "neustart",
+    "redémarrer",
+    "reiniciar",
+    "riavvia",
+)
+_FAILURE_TOKENS = (
+    "failed to ",
+    "no matching devices",
+    "unable to ",
+    "error:",
+    "fehler:",
+    "échec",
+    "erreur :",
+    "fallo",
+    "errore:",
+    "keine übereinstimmenden",
+    "aucun périphérique",
+)
 
 _CR_SUCCESS = 0x00000000
 _CR_NO_SUCH_DEVNODE = 0x0000000D
 _CM_LOCATE_DEVNODE_NORMAL = 0x00000000
 _CM_LOCATE_DEVNODE_PHANTOM = 0x00000001
 _DN_STARTED = 0x00000008
+_DN_NEED_RESTART = 0x00000080
 _DN_HAS_PROBLEM = 0x00000400
+_CM_PROB_NEED_RESTART = 0x0000000E
 _CM_PROB_DISABLED = 0x00000016
 _CFGMGR32_LOCK_CACHE: Any | None = None
 
@@ -75,12 +109,8 @@ def _get_cfgmgr32() -> Any | None:
 
 
 def _probe_cfgmgr32_status(device_id: str) -> str | None:
-    """Probe locale-independent Win32 PnP node status via cfgmgr32.
-
-    Skipped automatically when ``subprocess.run`` is monkeypatched in unit tests so
-    mocked ``pnputil`` tests remain deterministic.
-    """
-    if os.name != "nt" or getattr(subprocess.run, "__module__", "") != "subprocess":
+    """Probe locale-independent Win32 PnP node status via cfgmgr32."""
+    if os.name != "nt":
         return None
     cfgmgr32 = _get_cfgmgr32()
     if cfgmgr32 is None:
@@ -101,6 +131,10 @@ def _probe_cfgmgr32_status(device_id: str) -> str | None:
         return None
     if (status.value & _DN_HAS_PROBLEM) and problem.value == _CM_PROB_DISABLED:
         return "disabled"
+    if (status.value & _DN_NEED_RESTART) or (
+        (status.value & _DN_HAS_PROBLEM) and problem.value == _CM_PROB_NEED_RESTART
+    ):
+        return "reboot_required"
     if status.value & _DN_STARTED:
         return "started"
     return "present"
@@ -270,16 +304,28 @@ class WindowsPnpUtilBlocker:
     pnputil is always invoked with a list argv (no shell) after strict ID validation.
     """
 
-    def __init__(self, dry_run: bool = False) -> None:
+    def __init__(
+        self,
+        dry_run: bool = False,
+        status_probe: Callable[[str], str | None] | None = None,
+    ) -> None:
         self.dry_run = dry_run
+        self._status_probe = status_probe
+
+    def _probe_status(self, device_id: str) -> str | None:
+        if self._status_probe is not None:
+            return self._status_probe(device_id)
+        return _probe_cfgmgr32_status(device_id)
 
     def _pnputil_executable(self) -> str:
         return shutil.which("pnputil") or "pnputil"
 
     def _verify_device_state(self, device_id: str, *, expect_disabled: bool) -> tuple[bool | None, str | None]:
         """Verify post-command state. Returns (True=confirmed, False=contradicted, None=unknown, detail)."""
-        probe = _probe_cfgmgr32_status(device_id)
+        probe = self._probe_status(device_id)
         if probe is not None:
+            if probe == "reboot_required":
+                return None, "reboot_required"
             if expect_disabled:
                 if probe == "started":
                     return False, "Post-check verification failed: device still reports Status: Started"
@@ -307,6 +353,14 @@ class WindowsPnpUtilBlocker:
         except (OSError, subprocess.SubprocessError) as exc:
             logger.debug("Post-enforcement status verification skipped for %s: %s", device_id, exc)
             return None, f"post-state query failed: {exc}"
+
+        check_code = int(check.returncode)
+        if check_code in (_ERROR_NO_MORE_ITEMS, _ERROR_NOT_FOUND, _ERROR_FILE_NOT_FOUND):
+            msg = f"pnputil /enum-devices exited {check_code} (device not present)"
+            return (None, msg) if expect_disabled else (False, f"Post-check verification failed: {msg}")
+        if check_code != 0:
+            msg = f"pnputil /enum-devices exited with code {check_code}"
+            return (None, msg) if expect_disabled else (False, f"Post-check verification failed: {msg}")
 
         output = ((check.stdout or "") + "\n" + (check.stderr or "")).strip()
         match = _PNPUTIL_STATUS_RE.search(output)
@@ -377,7 +431,7 @@ class WindowsPnpUtilBlocker:
             return EnforcementResult(status, msg, device_id)
 
         reboot = code in (_ERROR_SUCCESS_REBOOT_REQUIRED, _ERROR_SUCCESS_REBOOT_INITIATED) or any(
-            tok in output_lower for tok in ("reboot", "restart the system", "system restart")
+            tok in output_lower for tok in _REBOOT_TOKENS
         )
         if reboot:
             msg = f"pnputil {verb} accepted ({code}) but a system restart is required to complete: {output}"
@@ -390,6 +444,10 @@ class WindowsPnpUtilBlocker:
             return EnforcementResult(fail_status, f"pnputil error ({code}): {output}", device_id)
 
         verified, detail = self._verify_device_state(device_id, expect_disabled=expect_disabled)
+        if detail == "reboot_required":
+            msg = f"pnputil {verb} requires a system restart to complete (cfgmgr32 DN_NEED_RESTART)"
+            status = EnforcementStatus.BLOCK_REQUIRES_REBOOT if expect_disabled else EnforcementStatus.UNVERIFIED
+            return EnforcementResult(status, msg, device_id)
         if verified is False:
             # Mirrors LinuxSysfsBlocker: command accepted but post-state disagrees -> unverified.
             logger.warning("pnputil %s verification failed for %s: %s", verb, device_id, detail)
@@ -413,7 +471,7 @@ class WindowsPnpUtilBlocker:
             return EnforcementResult(EnforcementStatus.UNAVAILABLE, msg, str(device_id))
         cleaned = device_id.strip()
         if not self.dry_run:
-            probe = _probe_cfgmgr32_status(cleaned)
+            probe = self._probe_status(cleaned)
             if probe == "started":
                 logger.info("Device %s already reports Started; skipping pnputil /enable-device.", cleaned)
                 return EnforcementResult(

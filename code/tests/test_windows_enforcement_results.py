@@ -309,3 +309,40 @@ def test_canonicalize_rejects_bad_input_without_lookup(bad: object, no_live_look
 def test_canonicalize_linux_ids_pass_through(no_live_lookup: list[str]) -> None:
     assert canonicalize_usb_parent_id(" USB/1-1.2/VID_0951&PID_1666/SN ") == "USB/1-1.2/VID_0951&PID_1666/SN"
     assert canonicalize_usb_parent_id("2-4") == "2-4"
+
+
+def test_windows_blocker_explicit_status_probe_and_no_subprocess_module_magic(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Explicit status_probe injects post-state verification without __module__ inspection."""
+    seen: list[str] = []
+    run = FakeRun()
+    monkeypatch.setattr(subprocess, "run", run)
+    monkeypatch.setattr(
+        enf,
+        "_probe_cfgmgr32_status",
+        lambda _d: (_ for _ in ()).throw(AssertionError("default probe should not be called")),
+    )
+
+    blocker = WindowsPnpUtilBlocker(status_probe=lambda d: (seen.append(d) or "disabled"))
+    result = blocker.disable_device_result(DEV)
+    assert result.status == EnforcementStatus.BLOCKED_ACTIVE_PORT
+    assert seen == [DEV]
+
+    # Verify _probe_cfgmgr32_status itself no longer inspects subprocess.run.__module__
+    monkeypatch.undo()
+    monkeypatch.setattr(subprocess, "run", FakeRun())
+    monkeypatch.setattr(enf.os, "name", "nt")
+
+    class _FakeCfgMgr32:
+        def CM_Locate_DevNodeW(self, devinst_ref: object, _dev_id: str, _flags: int) -> int:
+            devinst_ref._obj.value = 42  # type: ignore[attr-defined]
+            return 0
+
+        def CM_Get_DevNode_Status(self, status_ref: object, problem_ref: object, _devinst: int, _flags: int) -> int:
+            status_ref._obj.value = enf._DN_HAS_PROBLEM  # type: ignore[attr-defined]
+            problem_ref._obj.value = enf._CM_PROB_DISABLED  # type: ignore[attr-defined]
+            return 0
+
+    monkeypatch.setattr(enf, "_get_cfgmgr32", lambda: _FakeCfgMgr32())
+    assert enf._probe_cfgmgr32_status(DEV) == "disabled"

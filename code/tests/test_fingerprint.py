@@ -435,3 +435,45 @@ def test_placeholder_serial_quality_lowers_confidence() -> None:
     real = extract_fingerprint(device_id=r"USB\VID_0951&PID_1666\0014D12345678", pnp_class="DiskDrive")
     assert real.provenance["serial_quality"] == "factory"
     assert real.confidence == 1.0
+
+
+def test_spoof_detection_rejects_fake_synthesized_prefixes_and_arbitrary_ampersands() -> None:
+    trusted = WhitelistEntry(
+        name="Company YubiKey",
+        vendor_id="1050",
+        product_id="0407",
+        serial_number="LEGIT_SERIAL_1234",
+    )
+    for forged_serial in ("port:1-2", "bus:usb1", "synthesized:9999", "FAKE&1&2", "SPOOF&A&B&C"):
+        assert is_synthesized_serial(forged_serial) is False
+        fp = extract_fingerprint(device_id=f"USB\\VID_1050&PID_0407\\{forged_serial}", pnp_class="HIDClass")
+        assert fp.serial_is_synthesized is False
+        is_spoofed, _, _ = detect_spoofed_identity(fp, [trusted])
+        assert is_spoofed is True, f"Expected spoof detection for {forged_serial!r}"
+
+        # Even if serial_is_synthesized=True was set alongside a non-PnP fallback string, do not bypass
+        forged_fp = DeviceFingerprint(
+            vendor_id="1050",
+            product_id="0407",
+            serial_number=forged_serial,
+            serial_is_synthesized=True,
+        )
+        assert detect_spoofed_identity(forged_fp, [trusted])[0] is True
+
+    # Real Windows PnP location-synthesized fallback IDs still pass cleanly (twin support)
+    for real_synth in ("6&1234567&0", "6&1234567&0&1", "5&E5AA38C&0&2"):
+        assert is_synthesized_serial(real_synth) is True
+        fp_synth = extract_fingerprint(device_id=f"USB\\VID_1050&PID_0407\\{real_synth}", pnp_class="HIDClass")
+        assert fp_synth.serial_is_synthesized is True
+        assert detect_spoofed_identity(fp_synth, [trusted])[0] is False
+
+    # Crafted <digits>&<hex>&<hex> serial when OS flag serial_is_synthesized=False must NOT bypass spoof detection
+    crafted_fp = DeviceFingerprint(
+        vendor_id="1050",
+        product_id="0407",
+        serial_number="1&deadbeef&0",
+        serial_is_synthesized=False,
+    )
+    is_spoofed, _, details = detect_spoofed_identity(crafted_fp, [trusted])
+    assert is_spoofed is True
+    assert details["evidence"] == ["vid_pid_matches_serial_bound_entry", "serial_not_registered_for_vid_pid"]

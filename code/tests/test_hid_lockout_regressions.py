@@ -533,3 +533,21 @@ def test_api_block_then_allow_recovers_and_whitelist_reenables(monkeypatch: pyte
     assert dev2 not in api_main.policy_engine.blocked_device_ids
     status = client.get("/api/v1/policy/status", headers=headers).json()
     assert dev2 not in status["blocked_devices"]
+
+
+def test_session_allowed_blocked_device_reenables_on_reconnect(tmp_path: Path) -> None:
+    blocker = ResultBlocker()
+    engine = _engine(tmp_path, PolicyMode.ENFORCE, blocker)
+    dev = r"USB\VID_046D&PID_C077\6&5346CD6&0&1"
+
+    engine.block_threat(dev, "Blocked before unplug", threat_type="policy_violation")
+    assert dev in engine.blocked_device_ids
+
+    engine.store.allow_device_session(dev)
+    decision, events = engine.evaluate_device(dev, vendor_id="046D", product_id="C077", serial_number="6&5346CD6&0&1")
+    assert decision.allowed is True
+    assert decision.action == "allow_session"
+    assert decision.enforcement_status == "unblocked_active_port"
+    assert blocker.enable_calls == [dev]
+    assert dev not in engine.blocked_device_ids
+    assert events and events[0].details.get("reenabled_after_session_allow") is True

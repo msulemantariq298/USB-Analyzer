@@ -1,4 +1,5 @@
 import ctypes
+import errno
 import hashlib
 import importlib
 import logging
@@ -170,12 +171,20 @@ class WindowsRawInputBackend:
     name = "windows_raw_input"
     per_device_attribution = True
 
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        *,
+        cache_ttl_seconds: float = 3600.0,
+        max_cache_entries: int = 256,
+    ) -> None:
         self._salt = secrets.token_bytes(16)
         self._thread: threading.Thread | None = None
         self._hwnd: Any = None
         self._wndproc_ref: Any = None
         self._device_cache: dict[int, dict[str, str | None]] = {}
+        self._device_cache_ts: dict[int, float] = {}
+        self._cache_ttl_seconds = max(1.0, float(cache_ttl_seconds))
+        self._max_cache_entries = max(16, int(max_cache_entries))
         self._on_event: Callable[[HidKeystrokeEvent], None] | None = None
         self._ready = threading.Event()
         self._status = "INACTIVE"
@@ -196,7 +205,7 @@ class WindowsRawInputBackend:
 
         with self._lock:
             if self._thread is not None and self._thread.is_alive():
-                return self._status == "ACTIVE"
+                return self._status in ("ACTIVE", "DEGRADED")
 
             self._on_event = on_event
             self._ready.clear()
@@ -214,7 +223,7 @@ class WindowsRawInputBackend:
             self._thread.start()
 
         self._ready.wait(timeout=3.0)
-        return self._status == "ACTIVE"
+        return self._status in ("ACTIVE", "DEGRADED")
 
     def stop(self) -> None:
         with self._lock:
@@ -234,6 +243,8 @@ class WindowsRawInputBackend:
             self._hwnd = None
             self._wndproc_ref = None
             self._on_event = None
+            self._device_cache.clear()
+            self._device_cache_ts.clear()
             if self._status in ("ACTIVE", "DEGRADED"):
                 self._status = "INACTIVE"
                 self._detail = "Windows Raw Input listener stopped"
@@ -405,13 +416,28 @@ class WindowsRawInputBackend:
         rim_typekeyboard = 1
         ri_key_break = 0x0001
 
+        def _evict_device_cache(now: float) -> None:
+            expired = [h for h, ts in self._device_cache_ts.items() if (now - ts) > self._cache_ttl_seconds]
+            for h in expired:
+                self._device_cache.pop(h, None)
+                self._device_cache_ts.pop(h, None)
+            while len(self._device_cache) >= self._max_cache_entries and self._device_cache_ts:
+                oldest = min(self._device_cache_ts, key=self._device_cache_ts.__getitem__)
+                self._device_cache.pop(oldest, None)
+                self._device_cache_ts.pop(oldest, None)
+
         def resolve_device(hdevice: Any) -> dict[str, str | None]:
             handle_int = int(hdevice or 0)
             if handle_int == 0:
                 return {"pnp_id": None, "vendor_id": None, "product_id": None, "instance_id": None}
+            now = time.monotonic()
             cached = self._device_cache.get(handle_int)
-            if cached is not None:
+            cached_at = self._device_cache_ts.get(handle_int, 0.0)
+            if cached is not None and (now - cached_at) <= self._cache_ttl_seconds:
+                self._device_cache_ts[handle_int] = now
                 return cached
+            self._device_cache.pop(handle_int, None)
+            self._device_cache_ts.pop(handle_int, None)
 
             cch = wintypes.UINT(0)
             user32.GetRawInputDeviceInfoW(hdevice, ridi_devicename, None, ctypes.byref(cch))
@@ -422,9 +448,9 @@ class WindowsRawInputBackend:
             if written == 0xFFFFFFFF:
                 return {"pnp_id": None, "vendor_id": None, "product_id": None, "instance_id": None}
             parsed = parse_raw_input_device_path(buf.value)
-            if len(self._device_cache) >= 256:
-                self._device_cache.clear()
+            _evict_device_cache(now)
             self._device_cache[handle_int] = parsed
+            self._device_cache_ts[handle_int] = now
             return parsed
 
         def wndproc(hwnd: Any, msg: int, wparam: Any, lparam: Any) -> int:
@@ -536,8 +562,8 @@ class WindowsRawInputBackend:
         if session_id == 0:
             self._status = "DEGRADED"
             self._detail = (
-                "Running in Windows Session 0 service context: Raw Input cannot observe desktop "
-                "session keystrokes; launch interactive desktop HID helper for full visibility"
+                "DEGRADED in Windows Session 0 service context: Raw Input cannot observe interactive "
+                "desktop keystrokes; run the monitor in interactive user scheduled-task mode for full HID visibility"
             )
         else:
             self._status = "ACTIVE"
@@ -563,6 +589,8 @@ class WindowsRawInputBackend:
                 self._detail = "Windows Raw Input message pump exited unexpectedly"
                 self._last_error = self._detail
         finally:
+            self._device_cache.clear()
+            self._device_cache_ts.clear()
             rid_remove = RAWINPUTDEVICE(
                 usUsagePage=0x01,
                 usUsage=0x06,
@@ -584,6 +612,7 @@ class LinuxEvdevBackend:
         *,
         evdev_module: Any | None = None,
         select_module: Any | None = None,
+        pyudev_module: Any | None = None,
         hotplug_rescan_seconds: float = 0.5,
         device_id_resolver: Callable[[str], str | None] | None = None,
     ) -> None:
@@ -592,12 +621,17 @@ class LinuxEvdevBackend:
         self._device_id_cache: dict[str, str | None] = {}
         self._evdev_module = evdev_module
         self._select_module = select_module
+        self._pyudev_module = pyudev_module
         self._hotplug_rescan_seconds = max(0.05, float(hotplug_rescan_seconds))
         self._salt = secrets.token_bytes(16)
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
         self._devices: list[Any] = []
         self._devices_lock = threading.Lock()
+        self._wake_r: int | None = None
+        self._wake_w: int | None = None
+        self._wake_written = False
+        self._wake_lock = threading.Lock()
         self._on_event: Callable[[HidKeystrokeEvent], None] | None = None
         self._status = "INACTIVE"
         self._detail = "Linux evdev listener not started"
@@ -721,15 +755,8 @@ class LinuxEvdevBackend:
             self._devices = keyboards
         self._on_event = on_event
         self._stop_event.clear()
-        self._status = "DEGRADED" if permission_denied else "ACTIVE"
-        if keyboards:
-            self._detail = f"Linux evdev active on {len(keyboards)} keyboard device(s) (hot-plug timing-only)"
-        else:
-            self._detail = "Linux evdev active (watching for hot-plugged USB keyboards)"
-        if permission_denied:
-            self._detail += (
-                f"; {permission_denied} input node(s) not readable (add the service user to the 'input' group)"
-            )
+        self._open_wake_pipe()
+        self._update_runtime_status(len(keyboards), permission_denied)
         self._thread = threading.Thread(
             target=self._read_loop,
             args=(evdev_mod,),
@@ -739,87 +766,247 @@ class LinuxEvdevBackend:
         self._thread.start()
         return True
 
-    def _read_loop(self, evdev_mod: Any) -> None:
-        select_mod = self._load_select()
-        ecodes = evdev_mod.ecodes
-        with self._devices_lock:
-            fd_map: dict[int, Any] = {dev.fd: dev for dev in self._devices}
-        known_paths: set[str] = {
-            str(getattr(dev, "path", "")) for dev in fd_map.values() if getattr(dev, "path", None)
-        }
-        next_hotplug_scan = time.monotonic() + self._hotplug_rescan_seconds
-
-        while not self._stop_event.is_set():
-            now = time.monotonic()
-            if now >= next_hotplug_scan:
-                next_hotplug_scan = now + self._hotplug_rescan_seconds
-                try:
-                    new_devs, _ = self._scan_new_keyboards(evdev_mod, known_paths)
-                    if new_devs:
-                        with self._devices_lock:
-                            for dev in new_devs:
-                                self._devices.append(dev)
-                                fd_map[dev.fd] = dev
-                                if getattr(dev, "path", None):
-                                    known_paths.add(str(dev.path))
-                        self._detail = (
-                            f"Linux evdev active on {len(fd_map)} keyboard device(s) (hot-plug timing-only)"
-                        )
-                except OSError as exc:
-                    logger.debug("evdev hot-plug rescan skipped: %s", exc)
-
-            if not fd_map:
-                self._stop_event.wait(min(0.2, self._hotplug_rescan_seconds))
-                continue
-
+    def _open_wake_pipe(self) -> None:
+        with self._wake_lock:
+            if self._wake_r is not None or self._wake_w is not None:
+                return
             try:
-                readable, _, _ = select_mod.select(
-                    list(fd_map.keys()),
-                    [],
-                    [],
-                    min(0.25, self._hotplug_rescan_seconds),
-                )
-            except (OSError, ValueError) as exc:
-                logger.debug("evdev select interrupted: %s", exc)
-                # Drop any closed descriptors before exiting loop
-                dead_fds = [fd for fd, dev in fd_map.items() if getattr(dev, "fd", -1) < 0]
-                for fd in dead_fds:
-                    removed = fd_map.pop(fd, None)
-                    if removed is not None and getattr(removed, "path", None):
-                        known_paths.discard(str(removed.path))
-                if not dead_fds:
-                    self._status = "ERROR"
-                    self._detail = f"evdev read loop stopped: {exc}"
-                    self._last_error = self._detail
-                    break
-                continue
+                r_fd, w_fd = os.pipe()
+            except OSError:
+                return
+            set_blocking = getattr(os, "set_blocking", None)
+            if callable(set_blocking):
+                for fd in (r_fd, w_fd):
+                    with suppress(OSError):
+                        set_blocking(fd, False)
+            self._wake_r = r_fd
+            self._wake_w = w_fd
+            self._wake_written = False
 
-            for fd in readable:
-                dev = fd_map.get(fd)
-                if dev is None:
+    def _signal_wake_pipe(self) -> None:
+        with self._wake_lock:
+            w_fd = self._wake_w
+            if w_fd is None:
+                return
+            with suppress(OSError):
+                os.write(w_fd, b"\x01")
+                self._wake_written = True
+
+    def _close_wake_pipe(self) -> None:
+        with self._wake_lock:
+            r_fd, w_fd = self._wake_r, self._wake_w
+            self._wake_r = None
+            self._wake_w = None
+            self._wake_written = False
+        for fd in (r_fd, w_fd):
+            if fd is not None:
+                with suppress(OSError):
+                    os.close(fd)
+
+    def _open_udev_monitor(self) -> tuple[Any | None, int | None]:
+        if self._evdev_module is not None and self._pyudev_module is None:
+            return None, None
+        try:
+            pyudev = self._pyudev_module if self._pyudev_module is not None else importlib.import_module("pyudev")
+            ctx = pyudev.Context()
+            mon = pyudev.Monitor.from_netlink(ctx)
+            mon.filter_by(subsystem="input")
+            mon.start()
+            fd = int(mon.fileno())
+            return mon, fd
+        except (ImportError, OSError, RuntimeError, ValueError, AttributeError, TypeError) as exc:
+            logger.debug("pyudev input monitor unavailable (%s); falling back to bounded rescan", exc)
+            return None, None
+
+    def _update_runtime_status(self, active_count: int, permission_denied: int) -> None:
+        if self._stop_event.is_set() or self._status == "ERROR":
+            return
+        self._permission_denied = permission_denied
+        if permission_denied > 0:
+            self._status = "DEGRADED"
+            if active_count:
+                self._detail = (
+                    f"Linux evdev degraded on {active_count} keyboard device(s); "
+                    f"{permission_denied} input node(s) not readable (add the service user to the 'input' group)"
+                )
+            else:
+                self._detail = (
+                    f"Linux evdev degraded (watching for keyboards); "
+                    f"{permission_denied} input node(s) not readable (add the service user to the 'input' group)"
+                )
+            self._last_error = f"Permission denied accessing {permission_denied} /dev/input/event* node(s)"
+        else:
+            self._status = "ACTIVE"
+            if active_count:
+                self._detail = f"Linux evdev active on {active_count} keyboard device(s) (hot-plug timing-only)"
+            else:
+                self._detail = "Linux evdev active (watching for hot-plugged USB keyboards)"
+            self._last_error = None
+
+    @staticmethod
+    def _fd_is_dead(select_mod: Any, fd: int) -> bool:
+        if fd < 0:
+            return True
+        try:
+            select_mod.select([fd], [], [], 0)
+            return False
+        except (OSError, ValueError):
+            return True
+
+    def _drop_dead_device(
+        self,
+        fd: int,
+        dev: Any,
+        fd_map: dict[int, Any],
+        known_paths: set[str],
+    ) -> None:
+        fd_map.pop(fd, None)
+        dev_path = getattr(dev, "path", None)
+        if dev_path:
+            known_paths.discard(str(dev_path))
+            self._device_id_cache.pop(str(dev_path), None)
+        with self._devices_lock:
+            if dev in self._devices:
+                self._devices.remove(dev)
+        close_fn = getattr(dev, "close", None)
+        if callable(close_fn):
+            with suppress(OSError, ValueError):
+                close_fn()
+
+    def _read_loop(self, evdev_mod: Any) -> None:
+        udev_mon: Any = None
+        try:
+            select_mod = self._load_select()
+            ecodes = evdev_mod.ecodes
+            with self._devices_lock:
+                fd_map: dict[int, Any] = {dev.fd: dev for dev in self._devices}
+            known_paths: set[str] = {
+                str(getattr(dev, "path", "")) for dev in fd_map.values() if getattr(dev, "path", None)
+            }
+            udev_mon, udev_fd = self._open_udev_monitor()
+            trigger_hotplug_scan = False
+            next_hotplug_scan = time.monotonic() + self._hotplug_rescan_seconds
+            while not self._stop_event.is_set():
+                now = time.monotonic()
+                do_scan = trigger_hotplug_scan or (udev_fd is None and now >= next_hotplug_scan)
+                if do_scan:
+                    trigger_hotplug_scan = False
+                    if udev_fd is None:
+                        next_hotplug_scan = now + self._hotplug_rescan_seconds
+                    try:
+                        new_devs, perm_denied = self._scan_new_keyboards(evdev_mod, known_paths)
+                        if new_devs:
+                            with self._devices_lock:
+                                for dev in new_devs:
+                                    self._devices.append(dev)
+                                    fd_map[dev.fd] = dev
+                                    if getattr(dev, "path", None):
+                                        known_paths.add(str(dev.path))
+                        self._update_runtime_status(len(fd_map), perm_denied)
+                    except OSError as exc:
+                        logger.debug("evdev hot-plug rescan skipped: %s", exc)
+
+                wake_r = self._wake_r
+                can_select_wake = wake_r is not None and (self._select_module is not None or os.name != "nt")
+                select_fds = list(fd_map.keys())
+                if udev_fd is not None:
+                    select_fds.append(udev_fd)
+                if can_select_wake and wake_r is not None:
+                    select_fds.append(wake_r)
+
+                if not fd_map and udev_fd is None and not (can_select_wake and self._select_module is None):
+                    self._stop_event.wait(min(0.2, self._hotplug_rescan_seconds))
                     continue
+
+                if not select_fds:
+                    self._stop_event.wait(min(0.2, self._hotplug_rescan_seconds))
+                    continue
+
+                if udev_fd is not None and can_select_wake:
+                    select_timeout: float | None = None
+                elif udev_fd is not None:
+                    select_timeout = min(0.5, self._hotplug_rescan_seconds)
+                else:
+                    select_timeout = max(0.01, min(0.25, next_hotplug_scan - time.monotonic()))
+
                 try:
-                    for ev in dev.read():
-                        self._emit_evdev_event(ev, dev, ecodes)
-                except BlockingIOError:
+                    readable, _, _ = select_mod.select(select_fds, [], [], select_timeout)
+                except (OSError, ValueError) as exc:
+                    if isinstance(exc, OSError) and getattr(exc, "errno", None) == errno.EINTR:
+                        continue
+                    logger.debug("evdev select interrupted (%s); probing FDs individually", exc)
+                    for fd, dev in list(fd_map.items()):
+                        dev_fd = getattr(dev, "fd", -1)
+                        if dev_fd < 0 or dev_fd != fd or self._fd_is_dead(select_mod, fd):
+                            self._drop_dead_device(fd, dev, fd_map, known_paths)
+                    if udev_fd is not None and self._fd_is_dead(select_mod, udev_fd):
+                        with suppress(OSError, AttributeError):
+                            close_udev = getattr(udev_mon, "close", None)
+                            if callable(close_udev):
+                                close_udev()
+                        udev_mon = None
+                        udev_fd = None
+                        next_hotplug_scan = time.monotonic() + self._hotplug_rescan_seconds
+                    if can_select_wake and wake_r is not None and self._fd_is_dead(select_mod, wake_r):
+                        self._close_wake_pipe()
+                    self._update_runtime_status(len(fd_map), self._permission_denied)
                     continue
-                except OSError:
-                    fd_map.pop(fd, None)
-                    if getattr(dev, "path", None):
-                        known_paths.discard(str(dev.path))
-                        self._device_id_cache.pop(str(dev.path), None)
-                    with self._devices_lock:
-                        if dev in self._devices:
-                            self._devices.remove(dev)
-                    close_fn = getattr(dev, "close", None)
-                    if callable(close_fn):
+
+                if wake_r is not None and wake_r in readable:
+                    if self._wake_written:
                         with suppress(OSError):
-                            close_fn()
+                            os.read(wake_r, 64)
+                        with self._wake_lock:
+                            self._wake_written = False
+                        if self._stop_event.is_set():
+                            break
+                    elif not fd_map and udev_fd is None:
+                        self._stop_event.wait(min(0.2, self._hotplug_rescan_seconds))
+
+                if udev_fd is not None and udev_fd in readable and udev_mon is not None:
+                    drained = 0
+                    while drained < 256:
+                        try:
+                            if udev_mon.poll(timeout=0) is None:
+                                break
+                        except (OSError, ValueError):
+                            break
+                        drained += 1
+                    trigger_hotplug_scan = True
+
+                for fd in readable:
+                    if fd in (wake_r, udev_fd):
+                        continue
+                    dev = fd_map.get(fd)
+                    if dev is None:
+                        continue
+                    try:
+                        for ev in dev.read():
+                            self._emit_evdev_event(ev, dev, ecodes)
+                    except BlockingIOError:
+                        continue
+                    except OSError:
+                        self._drop_dead_device(fd, dev, fd_map, known_paths)
+                        self._update_runtime_status(len(fd_map), self._permission_denied)
+        except Exception as exc:
+            self._status = "ERROR"
+            self._last_error = f"{type(exc).__name__}: {exc}"
+            self._detail = f"Linux evdev listener crashed: {self._last_error}"
+            logger.exception("Linux evdev listener loop failed unexpectedly")
+        finally:
+            if udev_mon is not None:
+                with suppress(OSError, AttributeError):
+                    close_udev = getattr(udev_mon, "close", None)
+                    if callable(close_udev):
+                        close_udev()
+            self._close_wake_pipe()
 
     def stop(self) -> None:
         self._stop_event.set()
+        self._signal_wake_pipe()
         if self._thread is not None and self._thread.is_alive():
             self._thread.join(timeout=2.0)
+        self._close_wake_pipe()
         with self._devices_lock:
             devices = list(self._devices)
             self._devices = []
@@ -837,11 +1024,21 @@ class LinuxEvdevBackend:
             self._detail = "Linux evdev listener stopped"
 
     def get_status(self) -> dict[str, Any]:
+        status = self._status
+        detail = self._detail
+        if (
+            status in ("ACTIVE", "DEGRADED")
+            and self._thread is not None
+            and not self._thread.is_alive()
+            and not self._stop_event.is_set()
+        ):
+            status = "ERROR"
+            detail = self._last_error or "Linux evdev listener thread exited unexpectedly"
         return {
-            "status": self._status,
-            "per_device_attribution": self._status == "ACTIVE",
+            "status": status,
+            "per_device_attribution": status == "ACTIVE",
             "backend": self.name,
-            "detail": self._detail,
+            "detail": detail,
             "last_error": self._last_error,
         }
 
@@ -897,6 +1094,8 @@ class BadUsbDetector:
         *,
         new_device_window_seconds: float = 120.0,
         pending_attribution_seconds: float = 10.0,
+        tracker_ttl_seconds: float = 1800.0,
+        max_device_trackers: int = 256,
     ) -> None:
         self.event_sink = event_sink
         self.policy_engine = policy_engine
@@ -907,14 +1106,35 @@ class BadUsbDetector:
         # devices that have been in use for a long time.
         self.new_device_window_seconds = new_device_window_seconds
         self.pending_attribution_seconds = pending_attribution_seconds
+        self.tracker_ttl_seconds = max(1.0, float(tracker_ttl_seconds))
+        self.max_device_trackers = max(16, int(max_device_trackers))
         self._recent_hid_devices: deque[dict[str, Any]] = deque(maxlen=32)
         self._trackers_by_device: dict[str, KeystrokeDynamicsTracker] = {}
+        self._tracker_last_seen: dict[str, float] = {}
         self._pending_alerts: dict[tuple[str, str], tuple[float, InjectionAlert]] = {}
         self._lock = threading.Lock()
         self._running = False
         self._last_error: str | None = None
         self._unattributed_events = 0
         self._attributed_events = 0
+
+    def _evict_stale_state_locked(self, now: float) -> None:
+        expired_pending = [
+            alert_key
+            for alert_key, (held_at, _) in self._pending_alerts.items()
+            if (now - held_at) > self.pending_attribution_seconds
+        ]
+        for alert_key in expired_pending:
+            self._pending_alerts.pop(alert_key, None)
+
+        expired_trackers = [
+            tracker_key
+            for tracker_key, last_seen in self._tracker_last_seen.items()
+            if (now - last_seen) > self.tracker_ttl_seconds
+        ]
+        for tracker_key in expired_trackers:
+            self._trackers_by_device.pop(tracker_key, None)
+            self._tracker_last_seen.pop(tracker_key, None)
 
     def _new_device_tracker(self, attribution_method: str) -> KeystrokeDynamicsTracker:
         return KeystrokeDynamicsTracker(**self.tracker.tuning(), attribution_method=attribution_method)
@@ -983,12 +1203,51 @@ class BadUsbDetector:
                 self._handle_alert(alert, attribution=attribution)
 
     def unregister_hid_device(self, device_id: str) -> None:
+        target_cf = device_id.casefold()
         with self._lock:
-            self._recent_hid_devices = deque(
-                [d for d in self._recent_hid_devices if d["device_id"].casefold() != device_id.casefold()],
-                maxlen=32,
-            )
-            self._trackers_by_device.pop(device_id.casefold(), None)
+            removed: list[dict[str, Any]] = []
+            kept: list[dict[str, Any]] = []
+            for item in self._recent_hid_devices:
+                if (
+                    item["device_id"].casefold() == target_cf
+                    or str(item.get("policy_device_id") or "").casefold() == target_cf
+                ):
+                    removed.append(item)
+                else:
+                    kept.append(item)
+            self._recent_hid_devices = deque(kept, maxlen=32)
+            self._trackers_by_device.pop(target_cf, None)
+            self._tracker_last_seen.pop(target_cf, None)
+            for item in removed:
+                for key_val in (item.get("device_id"), item.get("policy_device_id")):
+                    if key_val:
+                        cf = str(key_val).casefold()
+                        self._trackers_by_device.pop(cf, None)
+                        self._tracker_last_seen.pop(cf, None)
+                vid = (item.get("vendor_id") or "").upper()
+                pid = (item.get("product_id") or "").upper()
+                if not (vid and pid):
+                    continue
+                same_vp_remaining = any(
+                    (other.get("vendor_id") or "").upper() == vid
+                    and (other.get("product_id") or "").upper() == pid
+                    for other in kept
+                )
+                if not same_vp_remaining:
+                    vp_key = f"vidpid:{vid}:{pid}".casefold()
+                    self._trackers_by_device.pop(vp_key, None)
+                    self._tracker_last_seen.pop(vp_key, None)
+                    self._pending_alerts.pop((vid, pid), None)
+                    marker = f"vid_{vid}&pid_{pid}".casefold()
+                    for t_key in [k for k in self._trackers_by_device if marker in k]:
+                        self._trackers_by_device.pop(t_key, None)
+                        self._tracker_last_seen.pop(t_key, None)
+                else:
+                    serial_cf = str(item.get("serial_number") or "").strip().casefold()
+                    if serial_cf:
+                        for t_key in [k for k in self._trackers_by_device if serial_cf in k]:
+                            self._trackers_by_device.pop(t_key, None)
+                            self._tracker_last_seen.pop(t_key, None)
 
     def _registration_for(self, device_id: str) -> dict[str, Any] | None:
         with self._lock:
@@ -1163,16 +1422,21 @@ class BadUsbDetector:
     ) -> InjectionAlert | None:
         """Handle a single non-logged keystroke timing observation."""
         source_key = self._source_key(device_id, device_path, vendor_id, product_id, attribution_method)
+        now_mono = time.monotonic()
         if source_key == "unattributed":
             dev_tracker = self.tracker
         else:
             with self._lock:
+                self._evict_stale_state_locked(now_mono)
                 existing = self._trackers_by_device.get(source_key)
                 if existing is None:
                     existing = self._new_device_tracker(attribution_method or "hardware")
-                    if len(self._trackers_by_device) >= 256:
-                        self._trackers_by_device.clear()
+                    while len(self._trackers_by_device) >= self.max_device_trackers and self._tracker_last_seen:
+                        oldest_key = min(self._tracker_last_seen, key=self._tracker_last_seen.__getitem__)
+                        self._trackers_by_device.pop(oldest_key, None)
+                        self._tracker_last_seen.pop(oldest_key, None)
                     self._trackers_by_device[source_key] = existing
+                self._tracker_last_seen[source_key] = now_mono
                 dev_tracker = existing
 
         alert = dev_tracker.record_keystroke(
@@ -1210,7 +1474,11 @@ class BadUsbDetector:
         if reg is not None:
             elapsed = time.monotonic() - float(reg.get("registered_monotonic") or 0.0)
             registered_for = round(elapsed, 1)
-            newly_attached = (not reg.get("is_initial_inventory")) and elapsed <= self.new_device_window_seconds
+            newly_attached = (
+                (not reg.get("is_initial_inventory"))
+                and self.new_device_window_seconds > 0
+                and elapsed <= self.new_device_window_seconds
+            )
         policy_id = (reg or {}).get("policy_device_id") or device_id
         protected = False
         whitelisted = False
@@ -1384,6 +1652,10 @@ class BadUsbDetector:
         except (OSError, RuntimeError) as exc:
             logger.debug("Error stopping HID backend: %s", exc)
             self._last_error = f"{type(exc).__name__}: {exc}"
+        with self._lock:
+            self._trackers_by_device.clear()
+            self._tracker_last_seen.clear()
+            self._pending_alerts.clear()
         self._running = False
 
     @property

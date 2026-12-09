@@ -221,8 +221,9 @@ def test_all_backends_failing_raises_instead_of_empty_dict(monkeypatch: pytest.M
     assert any("enum failed" in e for e in info.value.result.errors)
 
     no_wmi = _bare_service(None)
-    with pytest.raises(InventoryEnumerationError):
+    with pytest.raises(InventoryEnumerationError, match=r"USB inventory enumeration failed.*enum failed") as no_wmi_info:
         no_wmi.list_devices()
+    assert no_wmi_info.value.result.status == InventoryStatus.FAILED
 
 
 def test_partial_setupapi_kept_when_fallback_also_fails(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -463,7 +464,7 @@ def test_native_no_more_items_is_clean_and_exception_still_destroys_list() -> No
         return 1 if idx == 0 else 0
 
     backend2, destroyed2 = _fake_api(class_devs=lambda *a: 0x77, enum_info=enum_one, instance_id=explode, last_error=lambda: 259)
-    with pytest.raises(RuntimeError):
+    with pytest.raises(RuntimeError, match="driver fault"):
         backend2.enumerate_class("USB")
     assert destroyed2 == [0x77]
 
