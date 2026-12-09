@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import csv
 import importlib.util
+import inspect
 import io
 import json
 import logging
@@ -50,9 +51,12 @@ from usb_analyzer.api.schemas import (
 from usb_analyzer.api.security import (
     DEFAULT_CONTENT_SECURITY_POLICY,
     SESSION_COOKIE_NAME,
+    WS_CLOSE_AUTH_FAILED,
     WS_CLOSE_POLICY_VIOLATION,
     HostValidationMiddleware,
     LaunchTicketStore,
+    SessionClaims,
+    SessionRevocationStore,
     SlidingWindowRateLimiter,
     api_token_fingerprint,
     attach_security_headers,
@@ -73,9 +77,11 @@ from usb_analyzer.api.security import (
 )
 from usb_analyzer.core.capabilities import SystemCapabilities, collect_system_capabilities
 from usb_analyzer.core.config import Settings, clear_settings_cache, get_settings
+from usb_analyzer.core.contracts import EnforcementResult, EnforcementStatus
 from usb_analyzer.core.database import DatabaseBackupManager, EventStore
 from usb_analyzer.core.events import DeviceEvent, EventSeverity
 from usb_analyzer.core.logging_config import close_managed_handlers, configure_logging
+from usb_analyzer.core.migrations import sqlite_connection
 from usb_analyzer.core.process_lifecycle import assess_monitor
 from usb_analyzer.core.windows_notifier import (
     clear_notification_handlers,
@@ -102,8 +108,13 @@ from usb_analyzer.reports.common import (
     summarize_telemetry,
 )
 from usb_analyzer.reports.incident_pdf import generate_incident_pdf
-from usb_analyzer.storage_scanner.quarantine import QuarantineIntegrityError, QuarantineVault
-from usb_analyzer.storage_scanner.scanner import _is_reparse_point
+from usb_analyzer.storage_scanner.quarantine import (
+    QuarantineIntegrityError,
+    QuarantineVault,
+    _has_reparse_point_component,
+    _is_disallowed_reparse_point,
+    _resolve_mount_safe,
+)
 from usb_analyzer.storage_scanner.service import StorageScanService
 from usb_analyzer.storage_scanner.signatures import DEFAULT_RULES_DIR, SignatureEngine
 
@@ -122,25 +133,47 @@ class ConnectionManager:
 
     def __init__(self, *, send_timeout_seconds: float | None = None) -> None:
         self.active_connections: list[WebSocket] = []
+        self._connection_sessions: dict[WebSocket, str] = {}
         self.send_timeout_seconds = (
             float(send_timeout_seconds) if send_timeout_seconds is not None else self.SEND_TIMEOUT_SECONDS
         )
         self._background_closers: set[asyncio.Task[None]] = set()
 
-    def register(self, websocket: WebSocket) -> None:
+    def register(self, websocket: WebSocket, *, session_id: str | None = None) -> None:
         if websocket not in self.active_connections:
             self.active_connections.append(websocket)
+        if session_id:
+            self._connection_sessions[websocket] = session_id
 
-    async def connect(self, websocket: WebSocket) -> None:
+    async def connect(self, websocket: WebSocket, *, session_id: str | None = None) -> None:
         await websocket.accept()
-        self.register(websocket)
+        self.register(websocket, session_id=session_id)
 
     def disconnect(self, websocket: WebSocket) -> None:
         if websocket in self.active_connections:
             self.active_connections.remove(websocket)
+        self._connection_sessions.pop(websocket, None)
 
     def clear(self) -> None:
         self.active_connections.clear()
+        self._connection_sessions.clear()
+
+    async def close_session(
+        self,
+        session_id: str,
+        *,
+        code: int = WS_CLOSE_AUTH_FAILED,
+        reason: str = "Session logged out",
+    ) -> int:
+        """Disconnect and close all active WebSockets bound to ``session_id``."""
+        if not session_id:
+            return 0
+        targets = [ws for ws, sid in self._connection_sessions.items() if sid == session_id]
+        for ws in targets:
+            self.disconnect(ws)
+            with suppress(Exception):
+                await asyncio.wait_for(ws.close(code=code, reason=reason), timeout=1.0)
+        return len(targets)
 
     async def _send_one(self, connection: WebSocket, message: dict[str, Any]) -> None:
         await asyncio.wait_for(connection.send_json(message), timeout=self.send_timeout_seconds)
@@ -223,11 +256,13 @@ class ApiRuntime:
         # Separate budget for /auth/* so auth traffic cannot starve (or be starved by) other buckets.
         self.auth_rate_limiter = SlidingWindowRateLimiter(max_requests=30, window_seconds=60.0)
         self.launch_tickets = LaunchTicketStore()
+        self.session_revocations = SessionRevocationStore()
         self.inventory_service: Any = None
         # Last failed Windows inventory enumeration (InventoryResult.to_dict()), kept so
         # /capabilities can report it instead of the failure reading as "no devices".
         self.last_inventory_error: dict[str, Any] | None = None
         self.main_event_loop: asyncio.AbstractEventLoop | None = None
+        self._av_probe_lock = threading.Lock()
         self._cached_av_probe: tuple[float, dict[str, Any]] | None = None
         if os.name == "nt" and importlib.util.find_spec("wmi") is not None:
             import wmi  # noqa: F401 - bind wmi module-level COM wrappers on creator/main thread
@@ -237,10 +272,12 @@ class ApiRuntime:
         from usb_analyzer.storage_scanner.analyzer import probe_antivirus_capabilities
 
         now = time.monotonic()
-        if self._cached_av_probe is not None and (now - self._cached_av_probe[0]) < ttl_seconds:
-            return dict(self._cached_av_probe[1])
+        with self._av_probe_lock:
+            if self._cached_av_probe is not None and (now - self._cached_av_probe[0]) < ttl_seconds:
+                return dict(self._cached_av_probe[1])
         probe = probe_antivirus_capabilities()
-        self._cached_av_probe = (now, dict(probe))
+        with self._av_probe_lock:
+            self._cached_av_probe = (time.monotonic(), dict(probe))
         return probe
 
     async def broadcast_telemetry(self, msg_type: str = "telemetry_update", payload: Any = None) -> None:
@@ -272,6 +309,7 @@ class ApiRuntime:
                 self.inventory_service.close()
             self.inventory_service = None
         self.ws_manager.clear()
+        self.session_revocations.clear()
 
 
 def _persist_scan_if_completed(store: EventStore, event: DeviceEvent) -> None:
@@ -384,19 +422,20 @@ def get_mounted_usb_volumes(runtime: ApiRuntime | None = None) -> list[tuple[str
     system_drive = os.environ.get("SYSTEMDRIVE", "C:").rstrip("\\/").casefold()
 
     for dev in devs.values():
+        canonical_id = canonicalize_usb_parent_id(dev.device_id, inventory=devs) or dev.device_id
         for raw_vol in dev.volume_paths:
             vol_path = Path(raw_vol)
             if os.name == "nt" and vol_path.drive.casefold() == system_drive:
                 continue
             try:
-                if not vol_path.exists() or _is_reparse_point(vol_path) or not vol_path.is_dir():
+                if not vol_path.exists() or _is_disallowed_reparse_point(vol_path, allow_removable_mount_points=True) or not vol_path.is_dir():
                     continue
-                resolved = vol_path.resolve(strict=True)
+                resolved = _resolve_mount_safe(vol_path)
             except OSError:
                 continue
             if resolved not in seen_paths:
                 seen_paths.add(resolved)
-                mounted.append((dev.device_id, resolved))
+                mounted.append((canonical_id, resolved))
 
     return mounted
 
@@ -423,12 +462,21 @@ async def _ensure_enforceable_device_id(req: Any, rt: ApiRuntime) -> bool:
     return False
 
 
+_WINDOWS_RESERVED_BACKUP_NAMES = frozenset(
+    {"CON", "PRN", "AUX", "NUL", *(f"COM{i}" for i in range(1, 10)), *(f"LPT{i}" for i in range(1, 10))}
+)
+
+
 def _resolve_mounted_volumes(rt: ApiRuntime) -> list[tuple[str, Path]]:
-    """Resolve mounted removable volumes for the active runtime while honoring monkeypatches."""
+    """Resolve mounted removable volumes for the active runtime."""
     fn = get_mounted_usb_volumes
-    if getattr(fn, "__module__", "") != __name__:
-        return _normalize_mounted_volumes(fn())
-    return _normalize_mounted_volumes(fn(rt))
+    params = inspect.signature(fn).parameters
+    if any(
+        p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.VAR_POSITIONAL)
+        for p in params.values()
+    ):
+        return _normalize_mounted_volumes(fn(rt))
+    return _normalize_mounted_volumes(fn())
 
 
 def _resolve_safe_backup_path(
@@ -439,18 +487,29 @@ def _resolve_safe_backup_path(
 ) -> Path:
     """Validate and resolve a backup ``.db`` path strictly inside ``backups_dir``."""
     resolved_dir = backups_dir.resolve()
-    if raw_filename:
-        candidate_name = raw_filename.strip()
+    if raw_filename is not None:
         if (
-            not candidate_name
+            not raw_filename
+            or raw_filename != raw_filename.strip()
+            or raw_filename.endswith((" ", "."))
+            or any(ord(ch) < 32 for ch in raw_filename)
+        ):
+            raise HTTPException(status_code=400, detail="Invalid backup filename")
+        candidate_name = raw_filename
+        if (
+            ":" in candidate_name
             or "/" in candidate_name
             or "\\" in candidate_name
             or ".." in candidate_name
+            or candidate_name.startswith(".")
             or Path(candidate_name).name != candidate_name
         ):
             raise HTTPException(status_code=400, detail="Invalid backup filename")
-        if not candidate_name.endswith(".db"):
-            candidate_name = f"{candidate_name}.db"
+        if not candidate_name.lower().endswith(".db"):
+            raise HTTPException(status_code=400, detail="Backup filename must end with .db")
+        base_part = candidate_name.split(".", 1)[0].strip().upper()
+        if not base_part or base_part in _WINDOWS_RESERVED_BACKUP_NAMES:
+            raise HTTPException(status_code=400, detail="Invalid backup filename")
     elif require_explicit:
         raise HTTPException(status_code=400, detail="Backup filename is required")
     else:
@@ -468,15 +527,19 @@ def _normalize_mounted_volumes(raw_items: list[tuple[str, Any]]) -> list[tuple[s
     for dev_id, raw_root in raw_items:
         root_path = Path(raw_root)
         try:
-            if not root_path.exists() or _is_reparse_point(root_path) or not root_path.is_dir():
+            if not root_path.exists() or _is_disallowed_reparse_point(root_path, allow_removable_mount_points=True) or not root_path.is_dir():
                 continue
-            normalized.append((str(dev_id), root_path.resolve(strict=True)))
+            normalized.append((str(dev_id), _resolve_mount_safe(root_path)))
         except OSError:
             continue
     return normalized
 
 
-def _emit_post_scan_notifications(pending_events: list[DeviceEvent]) -> None:
+def _emit_post_scan_notifications(
+    pending_events: list[DeviceEvent],
+    *,
+    settings: Settings | None = None,
+) -> None:
     for ev in pending_events:
         ev_details = ev.details or {}
         if ev_details.get("suppress_toast"):
@@ -488,7 +551,7 @@ def _emit_post_scan_notifications(pending_events: list[DeviceEvent]) -> None:
                 if ev_details.get("blocked") is False
                 else "USB Analyzer — Threat Neutralized"
             )
-            send_desktop_notification(title, summary, severity="critical", device_id=ev.device_id)
+            send_desktop_notification(title, summary, severity="critical", device_id=ev.device_id, settings=settings)
         elif ev.event_type == "scan.completed":
             if ev.severity == EventSeverity.CRITICAL:
                 send_desktop_notification(
@@ -496,6 +559,7 @@ def _emit_post_scan_notifications(pending_events: list[DeviceEvent]) -> None:
                     str(ev_details.get("summary") or "Malware signature detected on USB storage"),
                     severity="critical",
                     device_id=ev.device_id,
+                    settings=settings,
                 )
             elif ev.severity == EventSeverity.WARNING:
                 send_desktop_notification(
@@ -503,7 +567,24 @@ def _emit_post_scan_notifications(pending_events: list[DeviceEvent]) -> None:
                     str(ev_details.get("summary") or "Suspicious files detected on USB storage"),
                     severity="warning",
                     device_id=ev.device_id,
+                    settings=settings,
                 )
+
+
+def _count_quarantined_records(vault: Any) -> int:
+    """Return count of active quarantined records using SQL COUNT(*) when available."""
+    count_fn = getattr(vault, "count_records", None)
+    if callable(count_fn):
+        return int(count_fn(status="quarantined"))
+    db_path = getattr(vault, "database_path", None)
+    if db_path is not None:
+        with sqlite_connection(db_path) as conn:
+            row = conn.execute(
+                "SELECT COUNT(*) FROM quarantine_records WHERE status = ?",
+                ("quarantined",),
+            ).fetchone()
+            return int(row[0]) if row is not None else 0
+    return len(vault.list_records(status="quarantined", limit=10000))
 
 
 def _client_key(request: Request) -> str:
@@ -518,7 +599,11 @@ RuntimeDep = Annotated[ApiRuntime, Depends(_get_runtime_from_request)]
 
 
 def _require_auth(request: Request, runtime: RuntimeDep) -> str:
-    return authenticate_http_request(request, runtime.settings)
+    return authenticate_http_request(
+        request,
+        runtime.settings,
+        revocation_store=runtime.session_revocations,
+    )
 
 
 AuthDep = Annotated[str, Depends(_require_auth)]
@@ -591,8 +676,16 @@ def create_app(
                 logger.warning("Could not initialize persistent Windows WMI STA service: %s", exc)
 
         if rt.settings.max_event_retention_days > 0:
-            with suppress(OSError, ValueError):
-                pruned = _active_event_store(rt).purge_older_than(rt.settings.max_event_retention_days)
+            try:
+                pruned = await asyncio.to_thread(
+                    _active_event_store(rt).purge_older_than,
+                    rt.settings.max_event_retention_days,
+                )
+            except ValueError as exc:
+                logger.error("Startup retention purge aborted: %s", exc)
+            except OSError as exc:
+                logger.warning("Startup retention purge skipped: %s", exc)
+            else:
                 if pruned:
                     logger.info(
                         "Startup retention cleanup purged %d event(s) older than %d day(s).",
@@ -610,7 +703,10 @@ def create_app(
                     rt.inventory_service.close()
                 rt.inventory_service = None
             rt.ws_manager.clear()
-            clear_notification_handlers()
+            rt.session_revocations.clear()
+            unregister_notification_handler(rt.dispatch_in_app_notification)
+            if rt.is_default_runtime:
+                clear_notification_handlers()
             close_managed_handlers()
 
     fastapi_app = FastAPI(
@@ -624,6 +720,7 @@ def create_app(
     dist_directory = Path(__file__).parent / "static" / "dist"
     assets_directory = dist_directory / "assets"
     dist_index_path = dist_directory / "index.html"
+    csp_lock = threading.Lock()
     csp_cache: dict[str, Any] = {"key": None, "value": DEFAULT_CONTENT_SECURITY_POLICY}
 
     def _current_settings() -> Settings:
@@ -637,18 +734,22 @@ def create_app(
         except OSError:
             return DEFAULT_CONTENT_SECURITY_POLICY
         key = (st.st_mtime_ns, st.st_size)
-        if csp_cache["key"] != key:
-            try:
-                html = dist_index_path.read_text(encoding="utf-8")
-            except OSError:
-                return DEFAULT_CONTENT_SECURITY_POLICY
-            csp_cache["value"] = build_content_security_policy(compute_inline_script_hashes(html))
+        with csp_lock:
+            if csp_cache["key"] == key:
+                return str(csp_cache["value"])
+        try:
+            html = dist_index_path.read_text(encoding="utf-8")
+        except OSError:
+            return DEFAULT_CONTENT_SECURITY_POLICY
+        computed = build_content_security_policy(compute_inline_script_hashes(html))
+        with csp_lock:
+            csp_cache["value"] = computed
             csp_cache["key"] = key
-        return str(csp_cache["value"])
+        return computed
 
     @fastapi_app.middleware("http")
     async def security_headers_and_origin_guard(request: Request, call_next: Any) -> Response:
-        csp = _content_security_policy()
+        csp = await asyncio.to_thread(_content_security_policy)
         origin_error = validate_request_origin_and_fetch_metadata(request, settings=_current_settings())
         if origin_error is not None:
             denied = JSONResponse({"detail": origin_error}, status_code=403)
@@ -755,6 +856,7 @@ def create_app(
         cfg = rt.settings
 
         issued = None
+        old_claims: SessionClaims | None = None
         if not cfg.auth_enabled:
             issued = issue_session(cfg)
         elif payload is not None and payload.launch_ticket is not None:
@@ -768,14 +870,23 @@ def create_app(
         elif request_has_valid_api_token(request, cfg):
             issued = issue_session(cfg)
         else:
-            claims = decode_session_cookie(request.cookies.get(SESSION_COOKIE_NAME), cfg)
+            claims = decode_session_cookie(
+                request.cookies.get(SESSION_COOKIE_NAME),
+                cfg,
+                revocation_store=rt.session_revocations,
+            )
             origin = request.headers.get("origin")
             if claims is not None and origin is not None and is_allowed_origin(origin, settings=cfg):
                 issued = renew_session(claims, cfg)
+                if issued is not None:
+                    old_claims = claims
 
         if issued is None:
             rt.auth_rate_limiter.check("auth.session", _client_key(request))
             raise HTTPException(status_code=401, detail=session_required_detail)
+
+        if old_claims is not None:
+            rt.session_revocations.revoke(old_claims.session_id, old_claims.expires_at)
 
         set_session_cookie(response, issued)
         return SessionBootstrapResponse(
@@ -792,7 +903,11 @@ def create_app(
         cfg = rt.settings
         if not cfg.auth_enabled:
             return SessionStatusResponse(authenticated=True, auth_enabled=False)
-        claims = decode_session_cookie(request.cookies.get(SESSION_COOKIE_NAME), cfg)
+        claims = decode_session_cookie(
+            request.cookies.get(SESSION_COOKIE_NAME),
+            cfg,
+            revocation_store=rt.session_revocations,
+        )
         if claims is None:
             return SessionStatusResponse(authenticated=False, auth_enabled=True)
         return SessionStatusResponse(
@@ -801,6 +916,36 @@ def create_app(
             expires_at=claims.expires_at,
             absolute_expires_at=claims.absolute_expires_at,
         )
+
+    @fastapi_app.post(f"{prefix}/auth/logout")
+    async def logout_auth_session(
+        request: Request,
+        response: Response,
+        _actor: AuthDep,
+        rt: RuntimeDep,
+    ) -> dict[str, str]:
+        """Revoke the current cookie session (if present), clear cookie, and close its WebSockets."""
+        _reject_cross_site(request)
+        cookie_val = request.cookies.get(SESSION_COOKIE_NAME)
+        claims = (
+            await asyncio.to_thread(
+                decode_session_cookie,
+                cookie_val,
+                rt.settings,
+                revocation_store=rt.session_revocations,
+            )
+            if cookie_val
+            else None
+        )
+        if claims is not None:
+            rt.session_revocations.revoke(claims.session_id, claims.expires_at)
+            await rt.ws_manager.close_session(
+                claims.session_id,
+                code=WS_CLOSE_AUTH_FAILED,
+                reason="Session logged out",
+            )
+        response.delete_cookie(SESSION_COOKIE_NAME, path="/", httponly=True, samesite="strict")
+        return {"status": "logged_out"}
 
     @fastapi_app.get(f"{prefix}/capabilities", response_model=SystemCapabilities)
     async def get_capabilities(_actor: AuthDep, rt: RuntimeDep) -> SystemCapabilities:
@@ -837,7 +982,14 @@ def create_app(
             total_count = int(counts["total_events"])
             events = store.list(limit=10000)
             summary = summarize_telemetry(events)
-            quarantined_count = len(vault.list_records(status="quarantined", limit=10000))
+            quarantined_count = _count_quarantined_records(vault)
+            enforcement_status_by_device: dict[str, str] = {}
+            for ev in events:
+                if ev.device_id in enforcement_status_by_device:
+                    continue
+                enf_val = (ev.details or {}).get("enforcement_status")
+                if isinstance(enf_val, str) and enf_val.strip():
+                    enforcement_status_by_device[ev.device_id] = enf_val.strip()
             by_sev = counts["by_severity"]
             by_type = counts["by_event_type"]
             finished_scans = int(by_type.get("scan.completed", 0)) + int(by_type.get("scan.failed", 0))
@@ -874,6 +1026,10 @@ def create_app(
                         action=d.action,
                         is_disconnected=d.is_disconnected,
                         latest_time=d.latest_time,
+                        enforcement_status=(
+                            getattr(d, "enforcement_status", None)
+                            or enforcement_status_by_device.get(d.device_id)
+                        ),
                     )
                     for d in summary.devices
                 ],
@@ -896,7 +1052,11 @@ def create_app(
 
         await websocket.accept()
         # Authentication failure => 4401 (closed inside authenticate_websocket_connection).
-        principal = await authenticate_websocket_connection(websocket, rt.settings)
+        principal = await authenticate_websocket_connection(
+            websocket,
+            rt.settings,
+            revocation_store=rt.session_revocations,
+        )
         if principal is None:
             return
 
@@ -908,7 +1068,7 @@ def create_app(
             )
 
         rt.main_event_loop = asyncio.get_running_loop()
-        rt.ws_manager.register(websocket)
+        rt.ws_manager.register(websocket, session_id=principal.session_id)
         try:
             await websocket.send_json(
                 {
@@ -1006,6 +1166,7 @@ def create_app(
                     str(msg_body),
                     severity="critical",
                     device_id=event.device_id,
+                    settings=rt.settings,
                 )
             else:
                 send_desktop_notification(
@@ -1013,6 +1174,7 @@ def create_app(
                     f"Action taken: Port disabled. {summary}",
                     severity="critical",
                     device_id=event.device_id,
+                    settings=rt.settings,
                 )
         elif event.severity == EventSeverity.WARNING:
             summary = details.get("summary") or details.get("reason") or "Unregistered device connected"
@@ -1021,6 +1183,7 @@ def create_app(
                 f"Problem: {summary}",
                 severity="warning",
                 device_id=event.device_id,
+                settings=rt.settings,
             )
         return added
 
@@ -1060,6 +1223,7 @@ def create_app(
     ) -> dict[str, Any]:
         store = _active_event_store(rt)
         eng = _active_policy_engine(rt)
+        original_device_id = req.device_id
         if not await _ensure_enforceable_device_id(req, rt):
             await asyncio.to_thread(
                 store.log_audit_action,
@@ -1077,14 +1241,37 @@ def create_app(
 
         def _block_sync() -> tuple[PolicyMode, Any]:
             synced_mode = _sync_policy_mode(rt)
-            # Explicit operator action: may block a protected console HID device (with a
-            # warning in the event), but audit-only mode still records detection only.
+            extra_alts = (
+                [original_device_id]
+                if original_device_id.strip().casefold() != req.device_id.strip().casefold()
+                else []
+            )
+            target_id, alternates = eng._resolve_target_and_alternates(
+                req.device_id,
+                alternate_device_ids=extra_alts,
+            )
+            if (
+                eng.is_protected_console_hid(target_id, alternate_device_ids=[original_device_id, *alternates])
+                and not req.confirm_console_hid
+            ):
+                raise HTTPException(
+                    status_code=409,
+                    detail={
+                        "error_code": "console_hid_confirmation_required",
+                        "message": "Device is an enrolled console input device; pass confirm_console_hid=true to confirm blocking.",
+                        "console_hid_protected": True,
+                        "device_id": target_id,
+                    },
+                )
+            # Explicit operator action: may block a protected console HID device once confirmed
+            # (with a warning in the event), while audit-only mode still records detection only.
             blk_decision, block_event = eng.block_threat(
                 device_id=req.device_id,
                 reason=req.reason,
                 threat_type="user_containment_action",
                 details={"action": "blocked_by_user"},
                 operator_action=True,
+                alternate_device_ids=extra_alts,
             )
             # action_taken / blocked / enforcement_status come from the engine's
             # EnforcementResult (contract C1): never claims isolation the OS did not confirm.
@@ -1126,6 +1313,7 @@ def create_app(
                 f"Action taken: Port disabled for {req.device_id}.",
                 severity="critical",
                 device_id=req.device_id,
+                settings=rt.settings,
             )
             summary = f"Device {req.device_id} has been disabled and isolated at the hardware port."
         elif enf_status == "block_requires_elevation":
@@ -1134,6 +1322,7 @@ def create_app(
                 f"Could not disable {req.device_id}: Administrator privileges required.",
                 severity="warning",
                 device_id=req.device_id,
+                settings=rt.settings,
             )
             summary = f"Device {req.device_id} could not be isolated at the port: Administrator privileges required."
         elif enf_status == "block_requires_reboot":
@@ -1151,12 +1340,13 @@ def create_app(
                 f"Could not disable {req.device_id}: {decision.enforcement_message}",
                 severity="warning",
                 device_id=req.device_id,
+                settings=rt.settings,
             )
             summary = f"Device {req.device_id} could not be isolated at the port: {decision.enforcement_message}"
         if console_warning:
             summary += f" WARNING: this is a protected console input device. {console_warning}"
 
-        return {
+        result_payload: dict[str, Any] = {
             "status": "audit_only" if mode == PolicyMode.AUDIT_ONLY else "blocked",
             "device_id": req.device_id,
             "blocked": decision.blocked_successfully,
@@ -1165,6 +1355,9 @@ def create_app(
             "console_hid_protected": bool(decision.details.get("console_hid_protected")),
             "summary": summary,
         }
+        if console_warning:
+            result_payload["warning"] = console_warning
+        return result_payload
 
     @fastapi_app.post(f"{prefix}/devices/allow", dependencies=[_RL_DEVICES_ALLOW])
     async def allow_device_manually(
@@ -1191,15 +1384,29 @@ def create_app(
             )
 
         def _allow_sync() -> Any:
+            was_blocked = eng.is_device_blocked(req.device_id)
             wl_store.allow_device_session(req.device_id)
             # Recovery path: always attempt OS re-enable (works for previously blocked and
             # protected console devices) and record the truthful EnforcementStatus.
             result = eng.unblock_device_result(req.device_id, reason=req.reason)
+            if (
+                not was_blocked
+                and result.status == EnforcementStatus.UNBLOCK_FAILED
+                and ("disconnected" in result.message.lower() or "missing" in result.message.lower())
+            ):
+                result = EnforcementResult(
+                    status=EnforcementStatus.DETECTION_ONLY,
+                    message=(
+                        f"Device {req.device_id} is currently disconnected and had no active block in USB Analyzer."
+                    ),
+                    device_id=req.device_id,
+                )
             enabled = result.status.value == "unblocked_active_port"
+            policy_allowed = enabled or result.status == EnforcementStatus.DETECTION_ONLY
             allow_event = DeviceEvent(
                 device_id=req.device_id,
                 source="user-decision",
-                severity=EventSeverity.INFO if enabled else EventSeverity.WARNING,
+                severity=EventSeverity.INFO if policy_allowed else EventSeverity.WARNING,
                 event_type="device.allowed",
                 details={
                     "action": "allowed_by_user",
@@ -1207,9 +1414,17 @@ def create_app(
                     "reason": req.reason,
                     "verdict": "SAFE",
                     "risk": "None (Authorized by User)",
-                    "action_taken": "Allowed & Active" if enabled else "Allowed in Policy (Port Re-enable Not Confirmed)",
+                    "action_taken": (
+                        "Allowed & Active"
+                        if enabled
+                        else (
+                            "Allowed in Policy"
+                            if result.status == EnforcementStatus.DETECTION_ONLY
+                            else "Allowed in Policy (Port Re-enable Not Confirmed)"
+                        )
+                    ),
                     "port_enabled": enabled,
-                    "blocked": False if enabled else eng.is_device_blocked(req.device_id),
+                    "blocked": False if policy_allowed else eng.is_device_blocked(req.device_id),
                     "enforcement_status": result.status.value,
                     "enforcement_message": result.message,
                     "console_hid_protected": eng.is_protected_console_hid(req.device_id),
@@ -1235,7 +1450,10 @@ def create_app(
         )
         summary = f"Device {req.device_id} was permitted to run by user."
         if not port_enabled:
-            summary += f" Port re-enable not confirmed ({result.status.value}): {result.message}"
+            if result.status == EnforcementStatus.DETECTION_ONLY:
+                summary += f" {result.message}"
+            else:
+                summary += f" Port re-enable not confirmed ({result.status.value}): {result.message}"
         return {
             "status": "allowed",
             "device_id": req.device_id,
@@ -1328,6 +1546,16 @@ def create_app(
         svc = _active_storage_scan_service(rt)
         def _resolve_and_scan() -> tuple[list[dict[str, Any]], list[DeviceEvent], str | None]:
             resolved_mounted = _resolve_mounted_volumes(rt)
+            inventory_cache: dict[str, Any] | None = None
+
+            def _canon(raw_id: str) -> str:
+                nonlocal inventory_cache
+                if is_enforceable_usb_device_id(raw_id):
+                    return raw_id
+                if inventory_cache is None:
+                    inventory_cache = get_connected_usb_devices(rt)
+                return canonicalize_usb_parent_id(raw_id, inventory=inventory_cache) or raw_id
+
             targets: list[tuple[str, str]] = []
             if req and req.volume_path:
                 raw_req_path = Path(req.volume_path)
@@ -1335,10 +1563,12 @@ def create_app(
                     raise HTTPException(status_code=400, detail="Path traversal sequence '..' is forbidden")
                 if not raw_req_path.exists() or not raw_req_path.is_dir():
                     raise HTTPException(status_code=400, detail=f"Storage volume path not accessible: {req.volume_path}")
-                if _is_reparse_point(raw_req_path):
+                if _is_disallowed_reparse_point(raw_req_path, allow_removable_mount_points=True) or _has_reparse_point_component(
+                    raw_req_path, allow_removable_mount_points=True
+                ):
                     raise HTTPException(status_code=403, detail="Symlink or reparse point scan target refused")
 
-                resolved_target = raw_req_path.resolve(strict=True)
+                resolved_target = _resolve_mount_safe(raw_req_path)
                 matching = [
                     (dev_id, root_path)
                     for dev_id, root_path in resolved_mounted
@@ -1358,13 +1588,20 @@ def create_app(
                         detail=f"Forbidden: '{req.volume_path}' is not inside a verified mounted removable USB volume.",
                     )
                 matched_dev_id, _ = max(matching, key=lambda item: len(item[1].parts))
-                dev_id = req.device_id or matched_dev_id
+                dev_id = _canon(req.device_id or matched_dev_id)
                 targets.append((dev_id, str(resolved_target)))
             else:
+                req_canon = _canon(req.device_id) if (req and req.device_id) else None
                 for dev_id, vol_root in resolved_mounted:
-                    if req and req.device_id and dev_id.casefold() != req.device_id.casefold():
+                    canon_dev_id = _canon(dev_id)
+                    if (
+                        req
+                        and req.device_id
+                        and dev_id.casefold() != req.device_id.casefold()
+                        and (req_canon is None or canon_dev_id.casefold() != req_canon.casefold())
+                    ):
                         continue
-                    targets.append((dev_id, str(vol_root)))
+                    targets.append((canon_dev_id, str(vol_root)))
 
             # One traversal per physical volume even if several device IDs map to the same root.
             seen_roots: set[str] = set()
@@ -1401,7 +1638,7 @@ def create_app(
 
         for ev in pending_events:
             await rt.broadcast_telemetry("event_added", ev.model_dump(mode="json"))
-        _emit_post_scan_notifications(pending_events)
+        _emit_post_scan_notifications(pending_events, settings=rt.settings)
 
         from usb_analyzer.core.contracts import worst_scan_classification
 
@@ -1486,7 +1723,7 @@ def create_app(
         actor: AuthDep,
         rt: RuntimeDep,
     ) -> dict[str, Any]:
-        mode = _sync_policy_mode(rt)
+        mode = await asyncio.to_thread(_sync_policy_mode, rt)
         if mode == PolicyMode.AUDIT_ONLY:
             raise HTTPException(status_code=403, detail="Quarantine operations are prohibited in audit_only policy mode")
         if not await _ensure_enforceable_device_id(req, rt):
@@ -1655,23 +1892,17 @@ def create_app(
                 return []
             store = _active_event_store(rt)
             mgr = DatabaseBackupManager(store.database_path)
-            items: list[DatabaseBackupItem] = []
-            for path in sorted(backups_dir.glob("*.db"), key=lambda p: p.stat().st_mtime, reverse=True):
-                if path.is_symlink() or not path.is_file():
-                    continue
-                verify = mgr.verify_database(path, read_only=True)
-                stat_res = path.stat()
-                items.append(
-                    DatabaseBackupItem(
-                        filename=path.name,
-                        path=str(path),
-                        size_bytes=stat_res.st_size,
-                        modified_at=datetime.fromtimestamp(stat_res.st_mtime, tz=UTC),
-                        schema_version=int(verify["schema_version"]),
-                        integrity=str(verify["integrity"]),
-                    )
+            return [
+                DatabaseBackupItem(
+                    filename=str(item["filename"]),
+                    path=str(item["path"]),
+                    size_bytes=int(item["size_bytes"]),
+                    modified_at=item["modified_at"],
+                    schema_version=int(item["schema_version"]),
+                    integrity=str(item["integrity"]),
                 )
-            return items
+                for item in mgr.list_backups(backups_dir, verify=True)
+            ]
 
         return await asyncio.to_thread(_collect)
 
@@ -1687,19 +1918,20 @@ def create_app(
     ) -> DatabaseBackupResponse:
         store = _active_event_store(rt)
         backups_dir = (rt.settings.data_dir / "backups").resolve()
-        backups_dir.mkdir(parents=True, exist_ok=True)
         dest = _resolve_safe_backup_path(backups_dir, req.filename if req else None)
 
-        def _backup() -> tuple[Path, dict[str, Any]]:
+        def _backup() -> tuple[Path, dict[str, Any], int]:
+            backups_dir.mkdir(parents=True, exist_ok=True)
             mgr = DatabaseBackupManager(store.database_path)
             backup_path = mgr.create_backup(dest)
             verify = mgr.verify_database(backup_path, read_only=True)
-            return backup_path, verify
+            size_bytes = int(backup_path.stat().st_size)
+            return backup_path, verify, size_bytes
 
         import sqlite3
 
         try:
-            backup_path, verify = await asyncio.to_thread(_backup)
+            backup_path, verify, size_bytes = await asyncio.to_thread(_backup)
         except (OSError, sqlite3.Error, ValueError) as exc:
             from usb_analyzer.core.database import _is_disk_full
 
@@ -1732,7 +1964,7 @@ def create_app(
             backup_path=str(backup_path),
             schema_version=int(verify["schema_version"]),
             integrity=str(verify["integrity"]),
-            size_bytes=backup_path.stat().st_size,
+            size_bytes=size_bytes,
         )
 
     @fastapi_app.post(
@@ -1748,18 +1980,22 @@ def create_app(
         store = _active_event_store(rt)
         backups_dir = (rt.settings.data_dir / "backups").resolve()
         source_path = _resolve_safe_backup_path(backups_dir, req.filename, require_explicit=True)
-        if not source_path.is_file():
-            raise HTTPException(status_code=404, detail=f"Backup file not found: {source_path.name}")
 
         import sqlite3
 
         from usb_analyzer.core.database import DatabaseRestoreError, RestoreReport
 
         def _restore() -> tuple[RestoreReport, dict[str, Any] | None]:
+            if not source_path.is_file():
+                raise HTTPException(status_code=404, detail=f"Backup file not found: {source_path.name}")
             # Contract C6: validate read-only, stage + migrate a copy, safety backup, atomic replace.
             mgr = DatabaseBackupManager(store.database_path)
             with store.write_lock():
-                report = mgr.restore_backup_detailed(source_path, safety_backup_dir=backups_dir)
+                report = mgr.restore_backup_detailed(
+                    source_path,
+                    safety_backup_dir=backups_dir,
+                    allow_broken_chain=bool(req.allow_broken_chain),
+                )
             _sync_policy_mode(rt)
             reconciliation: dict[str, Any] | None = None
             try:
@@ -1777,6 +2013,9 @@ def create_app(
                     "source_schema_version": report.source_schema_version,
                     "migrated": report.migrated,
                     "integrity": report.integrity,
+                    "chain_valid": report.chain_valid,
+                    "broken_event_ids": report.broken_event_ids,
+                    "anchored_gaps": report.anchored_gaps,
                     "safety_backup": report.safety_backup.name if report.safety_backup else None,
                     "quarantine_reconciliation": reconciliation,
                 },
@@ -1785,6 +2024,8 @@ def create_app(
 
         try:
             report, reconciliation = await asyncio.to_thread(_restore)
+        except HTTPException:
+            raise
         except DatabaseRestoreError as exc:
             logger.warning("Database restore from %s refused/failed: %s", source_path.name, exc.code, exc_info=True)
             with suppress(OSError, sqlite3.Error):
@@ -1813,6 +2054,9 @@ def create_app(
             migrated=report.migrated,
             safety_backup=report.safety_backup.name if report.safety_backup else None,
             quarantine_reconciliation=reconciliation,
+            chain_valid=report.chain_valid,
+            broken_event_ids=report.broken_event_ids,
+            anchored_gaps=report.anchored_gaps,
         )
 
     @fastapi_app.post(
@@ -1838,7 +2082,13 @@ def create_app(
             )
             return deleted_rows
 
-        deleted = await asyncio.to_thread(_purge_sync)
+        try:
+            deleted = await asyncio.to_thread(_purge_sync)
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=422,
+                detail={"code": "event_chain_invalid", "message": str(exc)},
+            ) from exc
         await rt.broadcast_telemetry("telemetry_update", {"retention_purged": deleted, "days": req.days})
         return RetentionPurgeResponse(status="ok", deleted_events=deleted, retention_days=req.days)
 

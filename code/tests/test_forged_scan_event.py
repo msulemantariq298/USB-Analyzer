@@ -44,5 +44,5 @@ def test_forged_scan_event_cannot_authorise_quarantine(tmp_path: Path) -> None:
         json={"device_id": DEVICE, "source_path": str(victim), "reason": "forged"},
         headers=_headers(),
     )
-    assert resp.status_code in (403, 404, 422) and "recorded scan" in resp.text or resp.status_code == 403, resp.text
+    assert resp.status_code == 403 and "recorded scan" in resp.text, resp.text
     assert victim.exists(), "forged scan event must not let an API caller move an arbitrary file"

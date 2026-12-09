@@ -148,6 +148,7 @@ class Settings(BaseSettings):
     # Per-scan file cap (traversal stops; scan reported incomplete) and how many per-file
     # analyses are embedded in the scan event (was a silent hard-coded 100).
     scan_max_files: int = 100_000
+    scan_max_dir_depth: int = 64
     scan_analysis_limit: int = 1000
     # Archive inspection budgets (applied before decompression where headers allow).
     archive_max_members: int = 512
@@ -174,6 +175,7 @@ class Settings(BaseSettings):
         "scan_max_file_bytes",
         "yara_scan_timeout_seconds",
         "scan_max_files",
+        "scan_max_dir_depth",
         "scan_analysis_limit",
         "archive_max_members",
         "archive_max_total_bytes",
@@ -303,7 +305,8 @@ class Settings(BaseSettings):
         if "api_base_url" not in self.model_fields_set and (
             "api_host" in self.model_fields_set or "api_port" in self.model_fields_set
         ):
-            self.api_base_url = f"http://{self.api_host}:{self.api_port}"
+            host = f"[{self.api_host}]" if ":" in self.api_host and not self.api_host.startswith("[") else self.api_host
+            self.api_base_url = f"http://{host}:{self.api_port}"
 
         return self
 
@@ -387,7 +390,9 @@ def restrict_path_permissions(path: Path, *, is_dir: bool = False) -> None:
         Path(os.environ.get("SYSTEMROOT", r"C:\Windows")) / "System32" / "icacls.exe"
     )
     if not Path(icacls_exe).is_file():
-        return
+        raise PermissionError(
+            f"Failed applying restrictive DACLs to {path}: neither win32security nor icacls.exe is available."
+        )
     suffix = "(OI)(CI)(F)" if is_dir else "(R,W,D)"
     cmd = [
         icacls_exe,

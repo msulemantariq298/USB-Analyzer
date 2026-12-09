@@ -14,6 +14,7 @@ from __future__ import annotations
 import json
 import os
 import sqlite3
+import threading
 import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager, suppress
@@ -279,3 +280,64 @@ def service_lock(
             _unlock(handle)
     finally:
         handle.close()
+
+
+# --------------------------------------------------------------------------- cooperative stop
+
+
+STOP_SIGNAL_FILENAME = "service.stop"
+
+
+def stop_signal_path(settings: Settings) -> Path:
+    """Return the path to the cooperative shutdown signal file."""
+    return Path(settings.data_dir) / STOP_SIGNAL_FILENAME
+
+
+def write_stop_signal(settings: Settings) -> Path:
+    """Create the cooperative shutdown signal file for running USB Analyzer processes."""
+    path = stop_signal_path(settings)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    tmp.write_text(datetime.now(UTC).isoformat(), encoding="utf-8")
+    os.replace(tmp, path)
+    return path
+
+
+def clear_stop_signal(settings: Settings) -> None:
+    """Remove any cooperative shutdown signal file if present."""
+    with suppress(OSError):
+        stop_signal_path(settings).unlink(missing_ok=True)
+
+
+def is_stop_requested(settings: Settings) -> bool:
+    """Return True if a cooperative stop signal file is present."""
+    with suppress(OSError):
+        return stop_signal_path(settings).is_file()
+    return False
+
+
+@contextmanager
+def watch_stop_signal(
+    settings: Settings,
+    stop_event: threading.Event,
+    *,
+    poll_seconds: float = 0.1,
+) -> Iterator[None]:
+    """Watch ``service.stop`` and set ``stop_event`` when cooperative shutdown is requested."""
+    done = threading.Event()
+    interval = max(0.02, float(poll_seconds))
+
+    def _poll() -> None:
+        while not done.is_set() and not stop_event.is_set():
+            if is_stop_requested(settings):
+                stop_event.set()
+                return
+            done.wait(interval)
+
+    thread = threading.Thread(target=_poll, name="usb-stop-signal-watcher", daemon=True)
+    thread.start()
+    try:
+        yield
+    finally:
+        done.set()
+        thread.join(timeout=1.0)

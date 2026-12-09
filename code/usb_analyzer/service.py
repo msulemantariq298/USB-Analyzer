@@ -30,9 +30,11 @@ from usb_analyzer.core.logging_config import rotate_log_if_needed
 from usb_analyzer.core.process_lifecycle import (
     MonitorLiveness,
     assess_monitor,
+    clear_stop_signal,
     create_time_matches,
     process_create_time,
     service_lock,
+    write_stop_signal,
 )
 
 PYTHON_EXE = sys.executable
@@ -208,14 +210,21 @@ def request_launch_ticket(settings: Settings | None = None) -> str | None:
     url = f"{cfg.api_base_url.rstrip('/')}{cfg.api_prefix.rstrip('/')}/auth/launch-ticket"
     if not _is_loopback_http_url(url):
         return None
-    try:
-        token = ensure_api_token(cfg.auth_token_path)
-        resp = httpx.post(url, headers={"X-API-Token": token}, timeout=3.0)
-        if resp.status_code != 200:
+    ticket: Any = None
+    for attempt in range(3):
+        try:
+            token = ensure_api_token(cfg.auth_token_path)
+            resp = httpx.post(url, headers={"X-API-Token": token}, timeout=3.0)
+            if resp.status_code != 200:
+                return None
+            ticket = resp.json().get("ticket")
+            break
+        except (httpx.ConnectError, httpx.TimeoutException):
+            if attempt == 2:
+                return None
+            time.sleep(0.25)
+        except (httpx.HTTPError, ValueError, OSError, AttributeError):
             return None
-        ticket = resp.json().get("ticket")
-    except (httpx.HTTPError, ValueError, OSError, AttributeError):
-        return None
     if not isinstance(ticket, str) or not ticket or any(ch in ticket for ch in "#&?/ \r\n"):
         return None
     return ticket
@@ -494,6 +503,7 @@ def _start_service_locked(
         return pids
 
     ensure_api_token(cfg.auth_token_path)
+    clear_stop_signal(cfg)
     cfg.log_dir.mkdir(parents=True, exist_ok=True)
     env = _build_child_env(cfg)
     work_dir = get_app_root() or cfg.data_dir
@@ -559,7 +569,7 @@ def _start_service_locked(
 
     print("\n" + "=" * 72)
     print("  [SUCCESS] USB Analyzer is running in the background.")
-    print(f"  - Dashboard URL:     {dashboard_url}")
+    print(f"  - Dashboard URL:     {dashboard_url}  (open via start_usb_analyzer.bat or `usb-analyzer open`)")
     print("  - To stop service:   Run `stop_usb_analyzer.bat` or `usb-analyzer stop`")
     print("=" * 72)
     return result
@@ -623,8 +633,52 @@ def _is_usb_analyzer_service_process(cmdline: list[str] | None) -> bool:
     return False
 
 
-def stop_service(*, settings: Settings | None = None) -> int:
-    """Stop all tracked and lingering USB Analyzer API/monitor processes cleanly."""
+def _send_cooperative_sigterm(target_pid: int) -> None:
+    """On POSIX, send SIGTERM (without SIGKILL) as part of cooperative shutdown."""
+    if os.name == "nt" or target_pid <= 0 or target_pid == os.getpid():
+        return
+    try:
+        proc = psutil.Process(target_pid)
+    except (psutil.NoSuchProcess, psutil.AccessDenied):
+        return
+    targets: list[psutil.Process] = []
+    with suppress(psutil.NoSuchProcess, psutil.AccessDenied):
+        targets.extend(proc.children(recursive=True))
+    targets.append(proc)
+    for item in targets:
+        with suppress(psutil.NoSuchProcess, psutil.AccessDenied):
+            item.terminate()
+
+
+def _wait_for_cooperative_exit(
+    target_pids: list[int],
+    *,
+    timeout_seconds: float = 1.5,
+    poll_seconds: float = 0.05,
+) -> set[int]:
+    """Wait up to ``timeout_seconds`` for cooperatively signaled processes to exit."""
+    watched = [pid for pid in dict.fromkeys(target_pids) if pid > 0 and pid != os.getpid()]
+    if not watched:
+        return set()
+    exited: set[int] = set()
+    deadline = time.monotonic() + max(0.0, float(timeout_seconds))
+    while True:
+        for pid in watched:
+            if pid not in exited and not is_pid_running(pid):
+                exited.add(pid)
+        if len(exited) == len(watched) or time.monotonic() >= deadline:
+            break
+        time.sleep(min(poll_seconds, max(0.0, deadline - time.monotonic())))
+    return exited
+
+
+def stop_service(*, settings: Settings | None = None, grace_seconds: float = 1.5) -> int:
+    """Stop all tracked and lingering USB Analyzer API/monitor processes cleanly.
+
+    Signals cooperative shutdown first (``service.stop`` + bounded wait, plus SIGTERM on
+    POSIX) before falling back to ``_terminate_pid_tree`` (``TerminateProcess`` / ``kill``)
+    only for verified processes that did not exit cleanly.
+    """
     cfg = settings or get_settings()
     pid_file = get_pid_file(cfg)
 
@@ -636,17 +690,20 @@ def stop_service(*, settings: Settings | None = None) -> int:
     times = get_stored_create_times(pid_file)
     killed = 0
     seen_pids: set[int] = set()
+    rejected_pids: set[int] = set()
+    targets: list[tuple[str, int]] = []
 
-    # 1. Terminate verified stored PIDs (never kill recycled PIDs belonging to unrelated apps:
+    # 1. Collect verified stored PIDs (never kill recycled PIDs belonging to unrelated apps:
     #    command line AND the create-time recorded at spawn must match)
     for proc_name, proc_pid in stored.items():
-        if is_pid_running(proc_pid) and _is_verified_usb_analyzer_pid(proc_pid, times.get(proc_name)):
-            print(f"[*] Terminating {proc_name} (PID {proc_pid})...")
-            if _terminate_pid_tree(proc_pid):
-                killed += 1
-            seen_pids.add(proc_pid)
+        if is_pid_running(proc_pid):
+            if _is_verified_usb_analyzer_pid(proc_pid, times.get(proc_name)):
+                targets.append((proc_name, proc_pid))
+                seen_pids.add(proc_pid)
+            else:
+                rejected_pids.add(proc_pid)
 
-    # 2. Terminate only verified USB Analyzer listeners on configured API port
+    # 2. Collect verified USB Analyzer listeners on configured API port
     try:
         for conn in psutil.net_connections(kind="inet"):
             if (
@@ -655,31 +712,54 @@ def stop_service(*, settings: Settings | None = None) -> int:
                 and conn.laddr.port == cfg.api_port
                 and conn.pid
                 and conn.pid not in seen_pids
+                and conn.pid not in rejected_pids
                 and conn.pid != os.getpid()
                 and _is_verified_usb_analyzer_pid(conn.pid)
             ):
-                print(f"[*] Terminating lingering USB Analyzer listener on port {cfg.api_port} (PID {conn.pid})...")
-                if _terminate_pid_tree(conn.pid):
-                    killed += 1
+                targets.append((f"lingering USB Analyzer listener on port {cfg.api_port}", conn.pid))
                 seen_pids.add(conn.pid)
     except (psutil.AccessDenied, psutil.Error):
         pass
 
-    # 3. Terminate any lingering usb_analyzer service processes via psutil (no deprecated wmic)
+    # 3. Collect lingering usb_analyzer service processes via psutil (no deprecated wmic)
     current_pid = os.getpid()
     try:
         for proc in psutil.process_iter(["pid", "name", "cmdline"]):
             proc_pid_val = proc.info.get("pid")
-            if not isinstance(proc_pid_val, int) or proc_pid_val in seen_pids or proc_pid_val == current_pid:
+            if (
+                not isinstance(proc_pid_val, int)
+                or proc_pid_val in seen_pids
+                or proc_pid_val in rejected_pids
+                or proc_pid_val == current_pid
+            ):
                 continue
             cmdline = proc.info.get("cmdline")
             if _is_usb_analyzer_service_process(cmdline):
-                print(f"[*] Terminating lingering USB Analyzer process (PID {proc_pid_val})...")
-                if _terminate_pid_tree(proc_pid_val):
-                    killed += 1
+                targets.append(("lingering USB Analyzer process", proc_pid_val))
                 seen_pids.add(proc_pid_val)
     except psutil.Error:
         pass
+
+    pre_monitor = assess_monitor(cfg, pid_alive=is_pid_running)
+    if targets or pre_monitor.running:
+        try:
+            write_stop_signal(cfg)
+            for _, proc_pid in targets:
+                _send_cooperative_sigterm(proc_pid)
+            exited = _wait_for_cooperative_exit(
+                [proc_pid for _, proc_pid in targets],
+                timeout_seconds=grace_seconds,
+            )
+            killed += len(exited)
+            for label, proc_pid in targets:
+                if proc_pid in exited:
+                    print(f"[*] {label} (PID {proc_pid}) stopped gracefully.")
+                    continue
+                print(f"[*] Terminating {label} (PID {proc_pid})...")
+                if _terminate_pid_tree(proc_pid):
+                    killed += 1
+        finally:
+            clear_stop_signal(cfg)
 
     if pid_file.exists():
         with suppress(OSError):
