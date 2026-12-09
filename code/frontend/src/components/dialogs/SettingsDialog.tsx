@@ -4,6 +4,7 @@ import {
   Eye,
   FileJson,
   FileText,
+  LogOut,
   Monitor,
   Moon,
   RotateCcw,
@@ -24,7 +25,12 @@ import type {
   SystemCapabilities,
   ThemePreference,
 } from "../../types/api";
-import { formatBytes, formatDateTime, getCapabilityPresentation } from "../../utils/format";
+import {
+  formatBytes,
+  formatDateTime,
+  getCapabilityPresentation,
+  validateBackupFilename,
+} from "../../utils/format";
 import { describeConsoleProtection } from "../../utils/status";
 import { CustomMenu, type MenuOptionItem } from "../CustomMenu";
 import { ModalDialog } from "../ModalDialog";
@@ -44,10 +50,11 @@ interface SettingsDialogProps {
   onSaveSettings: (mode: PolicyMode, soundEnabled: boolean) => Promise<void>;
   onThemeChange: (nextTheme: ThemePreference) => void;
   onVerifyIntegrity: () => Promise<void>;
-  onCreateBackup: () => Promise<void>;
+  onCreateBackup: (filename?: string) => Promise<void>;
   onRestoreBackup: (filename: string) => Promise<void>;
   onPurgeRetention: (days: number) => Promise<void>;
   onDownloadReport: (url: string, label: string) => void;
+  onLogout?: () => Promise<void>;
 }
 
 const SETTINGS_POLICY_ITEMS: MenuOptionItem[] = [
@@ -87,13 +94,16 @@ export function SettingsDialog({
   onRestoreBackup,
   onPurgeRetention,
   onDownloadReport,
+  onLogout,
 }: SettingsDialogProps) {
   const [draftMode, setDraftMode] = useState<PolicyMode>(policyMode);
   const [draftSound, setDraftSound] = useState(soundEnabled);
   const [saving, setSaving] = useState(false);
+  const [loggingOut, setLoggingOut] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [backups, setBackups] = useState<DatabaseBackupItem[]>([]);
   const [loadingBackups, setLoadingBackups] = useState(false);
+  const [backupFilename, setBackupFilename] = useState("");
   const [restoringName, setRestoringName] = useState<string | null>(null);
   const [retentionDays, setRetentionDays] = useState("90");
   const [purging, setPurging] = useState(false);
@@ -130,6 +140,7 @@ export function SettingsDialog({
     wasOpenRef.current = true;
     setDraftMode(latestPropsRef.current.policyMode);
     setDraftSound(latestPropsRef.current.soundEnabled);
+    setBackupFilename("");
     setErrorMsg(null);
     setPendingConfirm(null);
     void loadBackups();
@@ -155,6 +166,9 @@ export function SettingsDialog({
       setRestoringName(null);
     }
   };
+
+  const backupFilenameError =
+    backupFilename.length > 0 ? validateBackupFilename(backupFilename) : null;
 
   const selectedOption =
     SETTINGS_POLICY_ITEMS.find((i) => i.value === draftMode) ?? SETTINGS_POLICY_ITEMS[0];
@@ -353,10 +367,13 @@ export function SettingsDialog({
           <button
             type="button"
             className="btn-secondary btn-sm"
+            disabled={backupFilenameError !== null}
             onClick={async () => {
+              if (backupFilenameError) return;
               setErrorMsg(null);
               try {
-                await onCreateBackup();
+                await onCreateBackup(backupFilename.trim() || undefined);
+                setBackupFilename("");
                 await loadBackups();
               } catch (err) {
                 setErrorMsg(err instanceof Error ? err.message : "Database backup failed");
@@ -367,6 +384,26 @@ export function SettingsDialog({
             <span>Create SQLite Backup</span>
           </button>
         </div>
+
+        <div className="settings-retention-row">
+          <label htmlFor="settings-backup-filename" className="form-label">
+            Custom Backup Filename (Optional .db):
+          </label>
+          <input
+            id="settings-backup-filename"
+            type="text"
+            className="form-input form-input-compact mono-cell"
+            placeholder="Auto-generated timestamp (.db)"
+            value={backupFilename}
+            aria-invalid={backupFilenameError !== null}
+            onChange={(e) => setBackupFilename(e.target.value)}
+          />
+        </div>
+        {backupFilenameError ? (
+          <span className="field-hint mismatch-text" role="alert">
+            {backupFilenameError}
+          </span>
+        ) : null}
 
         <div className="settings-retention-row">
           <label htmlFor="settings-retention-days" className="form-label">
@@ -504,6 +541,37 @@ export function SettingsDialog({
           </button>
         </div>
       </div>
+
+      {onLogout ? (
+        <div className="form-field settings-export-divider">
+          <span className="form-label">Dashboard Session</span>
+          <p className="field-hint">
+            Revoke this browser session cookie and close the live telemetry WebSocket stream.
+          </p>
+          <div className="modal-footer-actions">
+            <button
+              type="button"
+              className="btn-secondary btn-danger-ghost btn-sm"
+              id="settings-logout-btn"
+              disabled={loggingOut}
+              onClick={async () => {
+                setLoggingOut(true);
+                setErrorMsg(null);
+                try {
+                  await onLogout();
+                } catch (err) {
+                  setErrorMsg(err instanceof Error ? err.message : "Logout failed");
+                } finally {
+                  setLoggingOut(false);
+                }
+              }}
+            >
+              <LogOut size={14} aria-hidden="true" />
+              <span>{loggingOut ? "Signing Out..." : "Log Out"}</span>
+            </button>
+          </div>
+        </div>
+      ) : null}
 
       <ConfirmActionDialog
         open={pendingConfirm !== null}

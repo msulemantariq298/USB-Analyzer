@@ -1,5 +1,5 @@
 import { AlertTriangle, Archive, ShieldAlert } from "lucide-react";
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type {
   FileAnalysisRecord,
   FileScanSummary,
@@ -75,6 +75,19 @@ export function FileForensicDialog({
 }: FileForensicDialogProps) {
   const [isolating, setIsolating] = useState(false);
   const [isolateError, setIsolateError] = useState<string | null>(null);
+  const prevFileRef = useRef(fileProp);
+
+  useEffect(() => {
+    if (!open || prevFileRef.current !== fileProp) {
+      prevFileRef.current = fileProp;
+      setIsolateError(null);
+    }
+  }, [open, fileProp]);
+
+  const handleClose = () => {
+    setIsolateError(null);
+    onClose();
+  };
 
   const file = useRetainedValue(fileProp);
   if (!file) return null;
@@ -108,15 +121,19 @@ export function FileForensicDialog({
   const verdictBadgeClass = classificationPres.badgeClass;
   const verdictLabel = classificationPres.badge;
 
-  const canIsolate =
-    Boolean(fullSourcePath) &&
-    Boolean(file.device_id) &&
-    policyMode !== "audit_only" &&
-    !alreadyQuarantined;
+  const isUnreadableOrMissing =
+    !fullSourcePath ||
+    !file.device_id ||
+    classificationPres.classification === "unable_to_scan" ||
+    classificationPres.classification === "error" ||
+    classificationPres.classification === "excluded" ||
+    (typeof file.sha256 === "string" && /^\((unreadable|locked|error)/i.test(file.sha256.trim()));
+
+  const canIsolate = !isUnreadableOrMissing && policyMode !== "audit_only" && !alreadyQuarantined;
 
   const footer = (
     <>
-      <button type="button" className="btn-secondary btn-sm" onClick={onClose}>
+      <button type="button" className="btn-secondary btn-sm" onClick={handleClose}>
         Close
       </button>
       <div className="modal-footer-actions">
@@ -126,7 +143,7 @@ export function FileForensicDialog({
             className="btn-secondary btn-sm"
             onClick={() => {
               if (file.device_id) {
-                onClose();
+                handleClose();
                 onInspectParentDevice(file.device_id);
               }
             }}
@@ -134,7 +151,7 @@ export function FileForensicDialog({
             View Host USB Device
           </button>
         ) : null}
-        {fullSourcePath && file.device_id ? (
+        {file.device_id ? (
           <button
             type="button"
             className="btn-danger btn-sm"
@@ -142,16 +159,18 @@ export function FileForensicDialog({
             title={
               alreadyQuarantined
                 ? "Artifact is already isolated in Quarantine Vault"
-                : policyMode === "audit_only"
-                  ? "Quarantine mutations are disabled in Audit Only mode"
-                  : "Move file reversibly to SHA-256 verified Quarantine Vault"
+                : isUnreadableOrMissing
+                  ? "Cannot isolate: file is unreadable, unscannable, or missing source path"
+                  : policyMode === "audit_only"
+                    ? "Quarantine mutations are disabled in Audit Only mode"
+                    : "Move file reversibly to SHA-256 verified Quarantine Vault"
             }
             onClick={async () => {
               setIsolating(true);
               setIsolateError(null);
               try {
                 await onIsolateFile(file);
-                onClose();
+                handleClose();
               } catch (err) {
                 setIsolateError(err instanceof Error ? err.message : "Failed to isolate artifact");
               } finally {
@@ -178,10 +197,7 @@ export function FileForensicDialog({
   return (
     <ModalDialog
       open={open}
-      onClose={() => {
-        setIsolateError(null);
-        onClose();
-      }}
+      onClose={handleClose}
       title="File Forensic Inspection"
       size="wide"
       icon={<ShieldAlert size={18} className="modal-icon-loden" aria-hidden="true" />}

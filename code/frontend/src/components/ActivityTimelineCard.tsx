@@ -11,6 +11,7 @@ import {
 } from "chart.js";
 import { useEffect, useLayoutEffect, useRef } from "react";
 import type { ActivityAnalyticsResponse, ActivityTimeRange } from "../types/api";
+import { prefersReducedMotion } from "../utils/format";
 
 Chart.register(
   LineController,
@@ -86,6 +87,7 @@ export function ActivityTimelineCard({
       options: {
         responsive: true,
         maintainAspectRatio: false,
+        animation: prefersReducedMotion() ? false : { duration: 400 },
         scales: {
           x: {
             ticks: {
@@ -157,14 +159,14 @@ export function ActivityTimelineCard({
     if (!chart || !dataset || !analytics) return;
     chart.data.labels = analytics.labels;
     dataset.data = analytics.data;
-    chart.update();
+    chart.update(prefersReducedMotion() ? "none" : undefined);
   }, [analytics]);
 
   useLayoutEffect(() => {
+    const container = switcherRef.current;
+    const glider = gliderRef.current;
+    if (!container || !glider) return;
     const syncGlider = () => {
-      const container = switcherRef.current;
-      const glider = gliderRef.current;
-      if (!container || !glider) return;
       const activeBtn = container.querySelector<HTMLButtonElement>(`[data-range="${activeRange}"]`);
       if (!activeBtn || activeBtn.offsetWidth === 0) {
         glider.style.opacity = "0";
@@ -175,8 +177,18 @@ export function ActivityTimelineCard({
       glider.style.transform = `translateX(${activeBtn.offsetLeft}px)`;
     };
     syncGlider();
+    const frame = window.requestAnimationFrame(syncGlider);
     window.addEventListener("resize", syncGlider);
-    return () => window.removeEventListener("resize", syncGlider);
+    let observer: ResizeObserver | null = null;
+    if (typeof ResizeObserver !== "undefined") {
+      observer = new ResizeObserver(syncGlider);
+      observer.observe(container);
+    }
+    return () => {
+      window.cancelAnimationFrame(frame);
+      window.removeEventListener("resize", syncGlider);
+      observer?.disconnect();
+    };
   }, [activeRange]);
 
   return (

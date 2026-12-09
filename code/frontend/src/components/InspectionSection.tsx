@@ -47,6 +47,8 @@ import {
   getFileSizeBytes,
   getFileVolumePath,
   getVerdictCategory,
+  isFileAlreadyQuarantined,
+  isValidSha256Hex,
   resolveDeviceCategory,
   resolveFullSourcePath,
 } from "../utils/format";
@@ -149,7 +151,7 @@ const VERDICT_FILTER_ITEMS: MenuOptionItem[] = [
   {
     value: "safe",
     title: "Safe Only",
-    subtitle: "Verified and authorized peripherals",
+    subtitle: "No active threat indicators",
     icon: <ShieldCheck size={14} aria-hidden="true" />,
   },
   {
@@ -273,10 +275,10 @@ export function InspectionSection({
   const baseId = useId();
 
   useLayoutEffect(() => {
+    const container = tabListRef.current;
+    const glider = gliderRef.current;
+    if (!container || !glider) return;
     const syncGlider = () => {
-      const container = tabListRef.current;
-      const glider = gliderRef.current;
-      if (!container || !glider) return;
       const activeBtn = container.querySelector<HTMLButtonElement>(`#${baseId}-tab-${activeTab}`);
       if (!activeBtn || activeBtn.offsetWidth === 0) {
         glider.style.opacity = "0";
@@ -287,8 +289,18 @@ export function InspectionSection({
       glider.style.transform = `translateX(${activeBtn.offsetLeft}px)`;
     };
     syncGlider();
+    const frame = window.requestAnimationFrame(syncGlider);
     window.addEventListener("resize", syncGlider);
-    return () => window.removeEventListener("resize", syncGlider);
+    let observer: ResizeObserver | null = null;
+    if (typeof ResizeObserver !== "undefined") {
+      observer = new ResizeObserver(syncGlider);
+      observer.observe(container);
+    }
+    return () => {
+      window.cancelAnimationFrame(frame);
+      window.removeEventListener("resize", syncGlider);
+      observer?.disconnect();
+    };
   }, [activeTab, baseId]);
 
   const filterLabelMap: Record<VerdictFilterValue, string> = {
@@ -455,7 +467,6 @@ export function InspectionSection({
 
           <CustomMenu
             id="audit-filter-menu-wrap"
-            ariaLabel="Filter by security verdict"
             selectedValue={verdictFilter}
             items={VERDICT_FILTER_ITEMS}
             onSelect={(val) => onVerdictFilterChange(val as VerdictFilterValue)}
@@ -933,16 +944,30 @@ export function InspectionSection({
                       const volPath = getFileVolumePath(f, fileScans);
                       const fileSize = getFileSizeBytes(f);
                       const fullPath = resolveFullSourcePath(f, fileScans);
-                      const isAlreadyIsolated = quarantineRecords.some(
-                        (rec) =>
-                          rec.status === "quarantined" &&
-                          ((fullPath !== null &&
-                            rec.original_path.toLowerCase() === fullPath.toLowerCase()) ||
-                            (Boolean(f.sha256) && rec.sha256 === f.sha256)),
+                      const isAlreadyIsolated = isFileAlreadyQuarantined(
+                        f,
+                        fileScans,
+                        quarantineRecords,
                       );
 
+                      const filePres = scanClassificationPresentation(resolveFileClassification(f));
+                      const isUnreadableOrMissing =
+                        !fullPath ||
+                        !f.device_id ||
+                        filePres.classification === "unable_to_scan" ||
+                        filePres.classification === "error" ||
+                        filePres.classification === "excluded" ||
+                        (typeof f.sha256 === "string" &&
+                          /^\((unreadable|locked|error)/i.test(f.sha256.trim()));
+
                       const riskFillClass =
-                        score >= 50 ? "fill-danger" : score >= 20 ? "fill-warning" : "fill-safe";
+                        filePres.classification === "confirmed_malicious" || score >= 50
+                          ? "fill-danger"
+                          : filePres.classification === "untrusted" ||
+                              filePres.classification === "suspicious" ||
+                              score >= 20
+                            ? "fill-warning"
+                            : "fill-safe";
                       const entropyFillClass =
                         entropy >= 7.2 && !meta.expected_compressed
                           ? "fill-danger"
@@ -957,19 +982,18 @@ export function InspectionSection({
                             : entropy >= 6.8
                               ? "Elevated"
                               : "Normal";
-                      const filePres = scanClassificationPresentation(resolveFileClassification(f));
                       // Incomplete coverage is never labelled CLEAN, whatever the score.
                       const riskLabel = filePres.incomplete
                         ? filePres.badge
-                        : score >= 80
-                          ? "CRITICAL"
-                          : score >= 50
-                            ? "HIGH"
-                            : score >= 20 || filePres.tone !== "safe"
-                              ? filePres.tone === "danger"
-                                ? "MALICIOUS"
-                                : "SUSPICIOUS"
-                              : "CLEAN";
+                        : filePres.classification === "untrusted"
+                          ? "UNTRUSTED"
+                          : score >= 80
+                            ? "CRITICAL"
+                            : score >= 50 || filePres.classification === "confirmed_malicious"
+                              ? "HIGH"
+                              : score >= 20 || filePres.classification === "suspicious"
+                                ? "SUSPICIOUS"
+                                : "CLEAN";
 
                       return (
                         <tr key={f.id ?? `${f.scan_id ?? "scan"}-${f.path}-${idx}`}>
@@ -1039,8 +1063,10 @@ export function InspectionSection({
                           <td>
                             <div className="file-cell-wrap">
                               <span className="file-sub-meta tabular-num" title={f.sha256 ?? ""}>
-                                SHA256: {(f.sha256 ?? "").slice(0, 16) || "Pending"}
-                                {f.sha256 ? "..." : ""}
+                                SHA256:{" "}
+                                {isValidSha256Hex(f.sha256)
+                                  ? `${f.sha256.trim().slice(0, 16)}...`
+                                  : f.sha256 || "Not computed"}
                               </span>
                               {f.md5 ? (
                                 <span className="file-sub-meta tabular-num">
@@ -1072,18 +1098,20 @@ export function InspectionSection({
                           </td>
                           <td>
                             <div className="table-actions-cell">
-                              {score >= 20 &&
-                              fullPath &&
-                              f.device_id &&
+                              {(score >= 20 ||
+                                filePres.tone === "danger" ||
+                                filePres.tone === "warning") &&
                               policyMode !== "audit_only" ? (
                                 <button
                                   type="button"
                                   className="btn-secondary btn-danger-ghost btn-sm"
-                                  disabled={isAlreadyIsolated}
+                                  disabled={isAlreadyIsolated || isUnreadableOrMissing}
                                   title={
                                     isAlreadyIsolated
                                       ? "Artifact is already in Quarantine Vault"
-                                      : "Move artifact reversibly to Quarantine Vault"
+                                      : isUnreadableOrMissing
+                                        ? "Cannot isolate: file is unreadable, unscannable, or missing source path"
+                                        : "Move artifact reversibly to Quarantine Vault"
                                   }
                                   onClick={() => onIsolateFile(f)}
                                 >
@@ -1122,7 +1150,17 @@ export function InspectionSection({
               <div className="table-subbar-left">
                 <fieldset className="quarantine-filter-group" aria-label="Quarantine status filter">
                   <legend className="visually-hidden">Quarantine status filter</legend>
-                  {(["all", "quarantined", "restored", "deleted"] as const).map((status) => (
+                  {(
+                    [
+                      "all",
+                      "quarantined",
+                      "pending",
+                      "restoring",
+                      "restored",
+                      "deleted",
+                      "failed",
+                    ] as const
+                  ).map((status) => (
                     <button
                       key={status}
                       type="button"

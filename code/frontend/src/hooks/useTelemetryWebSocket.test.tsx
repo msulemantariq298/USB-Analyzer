@@ -58,8 +58,9 @@ describe("useTelemetryWebSocket", () => {
     vi.unstubAllGlobals();
   });
 
-  function setup(renewResult = true) {
+  function setup(renewResult = true, csrfToken: string | null = "csrf-1") {
     const renewSession = vi.fn(async () => renewResult);
+    const getCsrfToken = vi.fn(() => csrfToken);
     const onStopped = vi.fn();
     const onReconnected = vi.fn();
     const onFrame = vi.fn();
@@ -68,33 +69,60 @@ describe("useTelemetryWebSocket", () => {
         enabled: true,
         onFrame,
         renewSession,
+        getCsrfToken,
         onStopped,
         onReconnected,
         createSocket,
         random: () => 0.5,
       }),
     );
-    return { hook, renewSession, onStopped, onReconnected, onFrame };
+    return { hook, renewSession, getCsrfToken, onStopped, onReconnected, onFrame };
   }
 
-  it("is connected only after the authenticated first frame, and never when closed", () => {
-    const { hook } = setup();
+  it("sends { type: 'auth', csrf_token } on open and becomes connected only after { type: 'connected' }", () => {
+    const { hook, onFrame } = setup(true, "csrf-secret");
     expect(hook.result.current.wsConnected).toBe(false);
     act(() => last().open());
+    expect(last().sent).toEqual([JSON.stringify({ type: "auth", csrf_token: "csrf-secret" })]);
     expect(hook.result.current.wsConnected).toBe(false);
+
+    // Non-connected frames or pongs before { type: "connected" } do not mark readiness.
+    act(() => last().onmessage?.({ data: "pong" }));
+    act(() => last().onmessage?.({ data: JSON.stringify({ type: "telemetry_update" }) }));
+    expect(hook.result.current.wsConnected).toBe(false);
+    expect(onFrame).not.toHaveBeenCalled();
+
     act(() => last().authenticate());
     expect(hook.result.current.wsConnected).toBe(true);
+    expect(onFrame).toHaveBeenCalledWith({ type: "connected" });
     act(() => last().serverClose(1006));
     expect(hook.result.current.wsConnected).toBe(false);
   });
 
-  it("4401 renews the session once, then reconnects", async () => {
-    const { hook, renewSession, onStopped } = setup(true);
+  it("4401 renews the session once, then reconnects with fresh CSRF token", async () => {
+    let token = "csrf-old";
+    const renewSession = vi.fn(async () => {
+      token = "csrf-new";
+      return true;
+    });
+    const hook = renderHook(() =>
+      useTelemetryWebSocket({
+        enabled: true,
+        onFrame: vi.fn(),
+        renewSession,
+        getCsrfToken: () => token,
+        onStopped: vi.fn(),
+        createSocket,
+        random: () => 0.5,
+      }),
+    );
     act(() => last().open());
+    expect(last().sent[0]).toBe(JSON.stringify({ type: "auth", csrf_token: "csrf-old" }));
     await act(async () => last().serverClose(4401));
     expect(renewSession).toHaveBeenCalledTimes(1);
     expect(sockets).toHaveLength(2); // reconnected immediately after renewal
-    expect(onStopped).not.toHaveBeenCalled();
+    act(() => last().open());
+    expect(last().sent[0]).toBe(JSON.stringify({ type: "auth", csrf_token: "csrf-new" }));
     expect(hook.result.current.wsState).not.toBe("stopped");
   });
 

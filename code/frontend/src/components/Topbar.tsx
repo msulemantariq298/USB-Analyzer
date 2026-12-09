@@ -1,4 +1,12 @@
-import { AlertTriangle, PanelLeft, Search, ShieldCheck, Volume2, VolumeX } from "lucide-react";
+import {
+  AlertTriangle,
+  LogOut,
+  PanelLeft,
+  Search,
+  ShieldCheck,
+  Volume2,
+  VolumeX,
+} from "lucide-react";
 import { useEffect, useRef } from "react";
 import type { PolicyMode, SystemCapabilities } from "../types/api";
 import { formatPolicyModeLabel } from "../utils/format";
@@ -9,10 +17,12 @@ interface TopbarProps {
   soundEnabled: boolean;
   policyMode: PolicyMode;
   capabilities: SystemCapabilities | null;
+  canLogout?: boolean;
   onToggleSidebar: () => void;
   onSearchChange: (val: string) => void;
   onToggleSound: () => void;
   onOpenSettings: () => void;
+  onLogout?: () => void;
 }
 
 export function Topbar({
@@ -21,10 +31,12 @@ export function Topbar({
   soundEnabled,
   policyMode,
   capabilities,
+  canLogout = false,
   onToggleSidebar,
   onSearchChange,
   onToggleSound,
   onOpenSettings,
+  onLogout,
 }: TopbarProps) {
   const inputRef = useRef<HTMLInputElement>(null);
 
@@ -120,6 +132,13 @@ export function Topbar({
             <VolumeX size={15} aria-hidden="true" />
           )}
         </button>
+
+        {canLogout && onLogout ? (
+          <button type="button" className="btn-secondary btn-sm" id="logout-btn" onClick={onLogout}>
+            <LogOut size={14} aria-hidden="true" />
+            <span>Log Out</span>
+          </button>
+        ) : null}
       </div>
     </header>
   );

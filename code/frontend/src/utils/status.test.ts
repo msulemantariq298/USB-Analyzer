@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { ENFORCEMENT_STATUSES, SCAN_CLASSIFICATIONS } from "../types/api";
+import { EMPTY_FILE_SHA256, isFileAlreadyQuarantined, isValidSha256Hex } from "./format";
 import {
   CONSOLE_HID_BLOCK_WARNING,
   consolePolicyActionLabel,
@@ -124,7 +125,133 @@ describe("enforcement status presentation (C1)", () => {
         action: "Threat Detected — Quarantine Recommended (Risk 90/100)",
       }),
     ).toBe("detection_only");
+    expect(
+      resolveDeviceEnforcement({
+        verdict: "BLOCKED",
+        action: "Block accepted",
+        enforcement_status: "block_requires_reboot",
+      }),
+    ).toBe("block_requires_reboot");
+    expect(
+      resolveDeviceEnforcement({
+        verdict: "CONTAINED",
+        action: "Unavailable",
+        enforcement_status: "unavailable",
+      }),
+    ).toBe("unavailable");
+    expect(
+      resolveDeviceEnforcement({
+        verdict: "BLOCKED",
+        action: "Pending restart required",
+      }),
+    ).toBe("block_requires_reboot");
+    expect(
+      resolveDeviceEnforcement({
+        verdict: "BLOCKED",
+        action: "Port control unavailable",
+      }),
+    ).toBe("unavailable");
     expect(resolveDeviceEnforcement({ verdict: "SAFE", action: "Allowed & Active" })).toBeNull();
+  });
+});
+
+describe("alreadyQuarantined safe SHA-256 matching", () => {
+  const validSha = "a".repeat(64);
+  const baseQuarantine = [
+    {
+      id: "q1",
+      original_path: "E:\\bad.exe",
+      original_filename: "bad.exe",
+      volume_path: "E:\\",
+      device_id: "USB\\1",
+      quarantine_path: "vault/q1.quar",
+      sha256: validSha,
+      size_bytes: 1024,
+      quarantined_at: "2026-01-01T00:00:00Z",
+      threat_classification: "confirmed_malicious",
+      confidence: "high",
+      evidence: [],
+      reason: "test",
+      status: "quarantined" as const,
+      restored_at: null,
+      deleted_at: null,
+    },
+    {
+      id: "q2",
+      original_path: "E:\\empty.txt",
+      original_filename: "empty.txt",
+      volume_path: "E:\\",
+      device_id: "USB\\1",
+      quarantine_path: "vault/q2.quar",
+      sha256: EMPTY_FILE_SHA256,
+      size_bytes: 0,
+      quarantined_at: "2026-01-01T00:00:00Z",
+      threat_classification: "suspicious",
+      confidence: "low",
+      evidence: [],
+      reason: "test",
+      status: "quarantined" as const,
+      restored_at: null,
+      deleted_at: null,
+    },
+    {
+      id: "q3",
+      original_path: "E:\\unreadable.bin",
+      original_filename: "unreadable.bin",
+      volume_path: "E:\\",
+      device_id: "USB\\1",
+      quarantine_path: "vault/q3.quar",
+      sha256: "(unreadable)",
+      size_bytes: 10,
+      quarantined_at: "2026-01-01T00:00:00Z",
+      threat_classification: "unable_to_scan",
+      confidence: "low",
+      evidence: [],
+      reason: "test",
+      status: "quarantined" as const,
+      restored_at: null,
+      deleted_at: null,
+    },
+  ];
+
+  it("validates strict 64-hex SHA-256 strings", () => {
+    expect(isValidSha256Hex(validSha)).toBe(true);
+    expect(isValidSha256Hex("(unreadable)")).toBe(false);
+    expect(isValidSha256Hex("(locked by OS)")).toBe(false);
+    expect(isValidSha256Hex("abc")).toBe(false);
+  });
+
+  it("never triggers false alreadyQuarantined for placeholder strings or empty-file hashes", () => {
+    expect(
+      isFileAlreadyQuarantined(
+        { path: "E:\\other-unreadable.bin", sha256: "(unreadable)", risk_score: 0 },
+        [],
+        baseQuarantine,
+      ),
+    ).toBe(false);
+    expect(
+      isFileAlreadyQuarantined(
+        { path: "E:\\other-empty.txt", sha256: EMPTY_FILE_SHA256, risk_score: 0 },
+        [],
+        baseQuarantine,
+      ),
+    ).toBe(false);
+    // Exact path match for empty file still counts as quarantined.
+    expect(
+      isFileAlreadyQuarantined(
+        { path: "E:\\empty.txt", sha256: EMPTY_FILE_SHA256, risk_score: 0 },
+        [],
+        baseQuarantine,
+      ),
+    ).toBe(true);
+    // Valid non-empty 64-hex SHA-256 matches case-insensitively.
+    expect(
+      isFileAlreadyQuarantined(
+        { path: "E:\\copy.exe", sha256: validSha.toUpperCase(), risk_score: 90 },
+        [],
+        baseQuarantine,
+      ),
+    ).toBe(true);
   });
 });
 
@@ -246,6 +373,15 @@ describe("operator block/allow outcomes (A5 final contract)", () => {
     ].map((s) => deviceActionOutcome("allow", res(s)).title);
     expect(new Set(titles).size).toBe(titles.length);
     expect(deviceActionOutcome("allow", res("unblock_failed")).severity).toBe("danger");
+
+    const disconnected = deviceActionOutcome(
+      "allow",
+      res("unblock_failed", {
+        summary: "Device is currently disconnected or unavailable (disconnected)",
+      }),
+    );
+    expect(disconnected.severity).toBe("warning");
+    expect(disconnected.title).toBe("Allowed in Policy — Device Currently Disconnected");
   });
 
   it("falls back to blocked/port_enabled booleans for older backends", () => {

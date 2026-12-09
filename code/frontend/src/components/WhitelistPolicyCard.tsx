@@ -2,6 +2,7 @@ import { Eye, Plus, Scale, Shield, ShieldCheck } from "lucide-react";
 import type { PolicyMode, WhitelistEntry } from "../types/api";
 import { formatHex, formatPolicyModeLabel } from "../utils/format";
 import { CustomMenu, type MenuOptionItem } from "./CustomMenu";
+import { ScrollRegion } from "./ScrollRegion";
 
 interface WhitelistPolicyCardProps {
   policyMode: PolicyMode;
@@ -50,7 +51,6 @@ export function WhitelistPolicyCard({
         <div className="whitelist-toolbar">
           <CustomMenu
             id="policy-menu-wrap"
-            ariaLabel="Security policy mode"
             selectedValue={policyMode}
             items={POLICY_ITEMS}
             onSelect={(value) => {
@@ -81,7 +81,7 @@ export function WhitelistPolicyCard({
         </div>
       </div>
 
-      <section className="table-responsive" aria-label="Trusted USB device whitelist">
+      <ScrollRegion label="Trusted USB device whitelist">
         <table className="audit-data-table" id="whitelist-table">
           <thead>
             <tr>
@@ -121,7 +121,6 @@ export function WhitelistPolicyCard({
                         VID: {formatHex(entry.vendor_id)} &nbsp;|&nbsp; PID:{" "}
                         {formatHex(entry.product_id)} &nbsp;|&nbsp; SN:{" "}
                         {entry.serial_number || "ANY"}
-                        {entry.device_class ? ` | Class: ${entry.device_class}` : ""}
                       </div>
                     </td>
                     <td className="wl-entry-notes">{entry.notes || "Authorized device"}</td>
@@ -141,7 +140,7 @@ export function WhitelistPolicyCard({
             )}
           </tbody>
         </table>
-      </section>
+      </ScrollRegion>
     </section>
   );
 }

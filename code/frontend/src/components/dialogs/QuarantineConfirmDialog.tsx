@@ -3,6 +3,7 @@ import { useEffect, useRef, useState } from "react";
 import { ApiError } from "../../api/client";
 import type { QuarantineRecord } from "../../types/api";
 import { formatBytes } from "../../utils/format";
+import { scanClassificationPresentation } from "../../utils/status";
 import { ModalDialog, useRetainedValue } from "../ModalDialog";
 
 /**
@@ -37,10 +38,26 @@ export function describeQuarantineError(
 export function validateRestoreTargetDir(value: string): string | null {
   const trimmed = value.trim();
   if (!trimmed) return null;
-  const isWindowsAbs = /^[a-zA-Z]:[\\/]/.test(trimmed) || /^\\\\[^\\]+\\[^\\]+/.test(trimmed);
-  const isPosixAbs = trimmed.startsWith("/");
-  if (!isWindowsAbs && !isPosixAbs) {
-    return "Enter an absolute directory path (for example E:\\Recovered or /media/usb/recovered).";
+  if (trimmed.includes("\0")) {
+    return "Restore directory contains invalid characters.";
+  }
+  // Reject all UNC, network, extended-length, NT, and device paths (\\..., //..., \\?\, //?/, \??\, etc.)
+  if (
+    trimmed.startsWith("\\\\") ||
+    trimmed.startsWith("//") ||
+    trimmed.startsWith("\\??\\") ||
+    trimmed.startsWith("/??/") ||
+    /^[\\/]{2}/.test(trimmed)
+  ) {
+    return "Restore directory must be a local drive path; UNC, network, extended-length, and device paths are not allowed.";
+  }
+  const isWindowsDriveAbs = /^[a-zA-Z]:[\\/]/.test(trimmed);
+  if (isWindowsDriveAbs && trimmed.includes("/") && trimmed.includes("\\")) {
+    return "Restore directory must not mix forward and backslashes.";
+  }
+  const isPosixAbs = /^\/(?!\/)/.test(trimmed);
+  if (!isWindowsDriveAbs && !isPosixAbs) {
+    return "Enter a local absolute directory path (for example E:\\Recovered or /media/usb/recovered).";
   }
   if (/(^|[\\/])\.\.([\\/]|$)/.test(trimmed)) {
     return 'The destination path must not contain ".." segments.';
@@ -166,7 +183,9 @@ export function QuarantineConfirmDialog({
         </div>
         <div className="detail-meta-cell">
           <div className="detail-label">CLASSIFICATION</div>
-          <div className="detail-value">{record.threat_classification}</div>
+          <div className="detail-value">
+            {scanClassificationPresentation(record.threat_classification).label}
+          </div>
           <span className="file-sub-meta">Confidence: {record.confidence}</span>
         </div>
         <div className="detail-meta-cell">
@@ -201,8 +220,9 @@ export function QuarantineConfirmDialog({
             </span>
           ) : null}
           <span className="field-hint" id="quarantine-restore-target-hint">
-            Must be an existing absolute directory outside the quarantine vault, the application
-            data folder, and system directories. The backend re-validates the destination.
+            Must be an existing local drive directory (UNC, network, and device paths are not
+            allowed) outside the quarantine vault, the application data folder, and system
+            directories. The backend re-validates the destination.
           </span>
         </div>
       ) : null}
