@@ -1,8 +1,9 @@
 import { AlertTriangle, CheckCircle2, RefreshCw, ShieldCheck } from "lucide-react";
-import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useRef, useState } from "react";
 import { apiClient } from "../../api/client";
 import type { SummaryDeviceItem, WhitelistEntry } from "../../types/api";
 import { extractParam, extractSerial, formatHex, resolveDeviceCategory } from "../../utils/format";
+import { useSegmentedGlider } from "../../utils/useSegmentedGlider";
 import { DeviceIcon } from "../DeviceIcon";
 import { ModalDialog } from "../ModalDialog";
 
@@ -228,36 +229,7 @@ export function WhitelistDialog({
     }
   }, [open, loadConnected]);
 
-  // Segmented-control glider: measured after layout and re-measured whenever the
-  // switcher resizes (the native dialog is still display:none during the first
-  // layout effect, which used to leave the glider at width 0).
-  useLayoutEffect(() => {
-    if (!open) return;
-    const container = switcherRef.current;
-    const glider = gliderRef.current;
-    if (!container || !glider) return;
-    const sync = () => {
-      const activeBtn = container.querySelector<HTMLButtonElement>(`[data-wl-mode="${mode}"]`);
-      if (!activeBtn || activeBtn.offsetWidth === 0) {
-        glider.style.opacity = "0";
-        return;
-      }
-      glider.style.opacity = "1";
-      glider.style.width = `${activeBtn.offsetWidth}px`;
-      glider.style.transform = `translateX(${activeBtn.offsetLeft}px)`;
-    };
-    sync();
-    const frame = window.requestAnimationFrame(sync);
-    let observer: ResizeObserver | null = null;
-    if (typeof ResizeObserver !== "undefined") {
-      observer = new ResizeObserver(sync);
-      observer.observe(container);
-    }
-    return () => {
-      window.cancelAnimationFrame(frame);
-      observer?.disconnect();
-    };
-  }, [mode, open]);
+  useSegmentedGlider(switcherRef, gliderRef, `[data-wl-mode="${mode}"]`, open);
 
   const selectMode = (next: "connected" | "manual") => {
     setMode(next);
@@ -406,7 +378,7 @@ export function WhitelistDialog({
         </div>
 
         {mode === "connected" ? (
-          <div id="wl-connected-section" className="wl-connected-section">
+          <div id="wl-connected-section" className="wl-connected-section is-tab-switching">
             <div className="field-hint">
               Choose an attached USB device below to auto-populate its hardware fingerprint:
             </div>
